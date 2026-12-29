@@ -16,6 +16,9 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#if defined(__APPLE__) && !defined(st_mtim)
+#define st_mtim st_mtimespec
+#endif
 #include <unistd.h>
 #include <algorithm>
 #include <thread>
@@ -1706,8 +1709,16 @@ struct HostVfsBuilder {
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
         if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
-            inc_dirs.push_back("/usr/include");
+            const char* sysroot = getenv("GPUCC_SYSROOT");
+            if (sysroot && sysroot[0]) {
+                std::string sr = sysroot;
+                if (!sr.empty() && sr.back() == '/') sr.pop_back();
+                inc_dirs.push_back(norm_path(sr + "/usr/include/x86_64-linux-gnu"));
+                inc_dirs.push_back(norm_path(sr + "/usr/include"));
+            } else {
+                inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+                inc_dirs.push_back("/usr/include");
+            }
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {

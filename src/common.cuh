@@ -1,11 +1,52 @@
 #pragma once
+#ifdef GPUCC_METAL
+#include "metal_runtime.h"
+#ifndef __host__
+#define __host__
+#endif
+#ifndef __device__
+#define __device__
+#endif
+#ifndef __forceinline__
+#define __forceinline__ inline
+#endif
+#ifndef __noinline__
+#define __noinline__
+#endif
+#ifndef __global__
+#define __global__
+#endif
+#define cudaSuccess metalSuccess
+#define cudaError_t metalError_t
+#define cudaMemcpyHostToDevice metalMemcpyHostToDevice
+#define cudaMemcpyDeviceToHost metalMemcpyDeviceToHost
+#define cudaMemcpyDeviceToDevice metalMemcpyDeviceToDevice
+#define cudaMemcpyHostToHost metalMemcpyHostToHost
+template <typename T>
+inline metalError_t cudaMalloc(T** p, size_t n) { return metal_malloc(reinterpret_cast<void**>(p), n); }
+template <typename T>
+inline metalError_t cudaMallocHost(T** p, size_t n) { return metal_malloc_host(reinterpret_cast<void**>(p), n); }
+#define cudaFree metal_free
+#define cudaFreeHost metal_free_host
+#define cudaMemcpy metal_memcpy
+#define cudaMemcpyAsync(d,s,n,k,...) metal_memcpy_async((d),(s),(n),(k))
+#define cudaMemset metal_memset
+#define cudaMemsetAsync(d,v,n,...) metal_memset_async((d),(v),(n))
+#define cudaMemGetInfo metal_mem_get_info
+#define cudaGetErrorString metalGetErrorString
+#define cudaDeviceSynchronize metal_sync
+#define cudaDeviceReset() metalSuccess
+#define cudaLimitStackSize 0
+#define cudaDeviceSetLimit(a,b) metalSuccess
+#define cudaEvent_t MetalEvent
+#define cudaEventCreate metal_event_create
+#define cudaEventDestroy(e) metal_event_destroy(&(e))
+#define cudaEventRecord(e, ...) metal_event_record(&(e))
+#define cudaEventSynchronize(e) metal_event_sync(&(e))
+#define cudaEventElapsedTime(ms, s, e) metal_event_elapsed_ms((ms), &(s), &(e))
+#define CUDA_CHECK(call) METAL_CHECK(call)
+#else
 #include <cuda_runtime.h>
-#include <stdint.h>
-#include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
     if (_err != cudaSuccess) { \
@@ -13,6 +54,12 @@
         exit(1); \
     } \
 } while (0)
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 struct GpuDevInfo {
     int    sm_count;
@@ -21,6 +68,15 @@ struct GpuDevInfo {
     size_t vram_bytes;
 };
 
+#ifdef GPUCC_METAL
+inline const GpuDevInfo& gpu_dev_info() {
+    static GpuDevInfo info = []() {
+        MetalDevInfo p = metal_dev_info_get();
+        return GpuDevInfo{p.sm_count, p.cc_major, p.cc_minor, p.vram_bytes};
+    }();
+    return info;
+}
+#else
 inline const GpuDevInfo& gpu_dev_info() {
     static GpuDevInfo info = []() {
         int dev = 0;
@@ -45,6 +101,7 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
             cudaSharedmemCarveoutMaxL1);
     }
 }
+#endif
 
 // ============================================================
 // Architecture Selection

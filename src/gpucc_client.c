@@ -8,6 +8,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
 #define DCMD_COMPILE 1u
@@ -22,6 +25,12 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_NO_INPROC_ASM",
     "GPUCC_NO_TAIL_SCHED",
     "GPUCC_DISK_THREADS",
+#ifdef __APPLE__
+    "GPUCC_SYSROOT",
+    "GPUCC_LINKER",
+    "GPUCC_SHADER_DIR",
+    "GPUCC_INCLUDE_DIR",
+#endif
 };
 
 typedef struct {
@@ -143,9 +152,15 @@ static int resolve_daemon_exe(char *out, size_t out_sz) {
         return 1;
     }
     char self_path[4096];
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)sizeof(self_path);
+    if (_NSGetExecutablePath(self_path, &sz) != 0) return 0;
+    self_path[sizeof(self_path) - 1] = '\0';
+#else
     ssize_t el = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
     if (el <= 0) return 0;
     self_path[el] = '\0';
+#endif
     char *slash = strrchr(self_path, '/');
     if (slash) {
         size_t dir_len = (size_t)(slash - self_path + 1);
@@ -176,7 +191,11 @@ int main(int argc, char **argv) {
         if (env_s && env_s[0]) {
             sock_path = env_s;
         } else {
+#ifdef __APPLE__
+            snprintf(default_sock, sizeof(default_sock), "/tmp/gpucc_metal_%u.sock", (unsigned)getuid());
+#else
             snprintf(default_sock, sizeof(default_sock), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
+#endif
             sock_path = default_sock;
         }
     }

@@ -1,0 +1,768 @@
+#include "compiler_api.hpp"
+#include "metal_runtime.h"
+#include "metal_primitives.h"
+#include <algorithm>
+#include <vector>
+#include <cstring>
+#include <cstdio>
+
+// Host mirrors of Metal shader POD structs (sizes must match byte-for-byte!)
+static constexpr uint32_t PP_BLOOM_WORDS    = 2048u;
+static constexpr uint32_t PP_HASH_CAP       = 8192u;
+static constexpr uint32_t PP_MAX_INC_DEPTH  = 32u;
+static constexpr uint32_t PP_MAX_IF_DEPTH   = 128u;
+static constexpr uint32_t PP_MAX_PARAMS     = 64u;
+static constexpr uint32_t PP_MAX_HIDESET    = 16u;
+static constexpr uint32_t PP_MAX_EXP_FRAMES = 32u;
+static constexpr uint32_t LEX_CHUNK         = 32u;
+static constexpr uint32_t LEX_BLOCK         = 128u;
+static constexpr uint32_t IDX_THREADS       = 256u;
+static constexpr uint32_t IDX_EPT           = 16u;
+static constexpr uint32_t IDX_TILE          = IDX_THREADS * IDX_EPT;
+
+struct PpMacroDef {
+    uint64_t name_hash;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t body_off;
+    uint32_t body_len;
+    uint32_t param_off;
+    int16_t  num_params;
+    uint8_t  flags;
+    uint8_t  _pad;
+    uint32_t def_epoch;
+    uint32_t undef_epoch;
+    uint16_t next;
+    uint16_t _pad2;
+};
+
+struct PpParamSpan {
+    uint32_t off;
+    uint32_t len;
+    uint64_t hash;
+};
+
+struct PpChunk {
+    uint32_t tu_id;
+    uint32_t gap_off;
+    uint32_t gap_len;
+    uint32_t epoch;
+    uint32_t base_line;
+    uint32_t file_id;
+    uint32_t out_off;
+    uint32_t out_len;
+    uint32_t flags;
+};
+
+struct PpIncFrame {
+    int32_t  file_id;
+    uint32_t pos;
+    uint32_t len;
+    uint32_t line;
+    uint32_t if_sp_base;
+    uint8_t  in_bcom;
+    uint8_t  _pad[3];
+};
+
+struct PpIfFrame {
+    uint8_t parent_active;
+    uint8_t cur_active;
+    uint8_t taken;
+    uint8_t saw_else;
+};
+
+struct PpTuMem {
+    PpMacroDef*  macros;
+    uint32_t     max_macros;
+    uint16_t*    hash_head;
+    PpParamSpan* params;
+    uint32_t     max_params;
+    char*        text;
+    uint32_t     text_cap;
+    uint32_t*    bloom;
+    uint32_t*    once_bits;
+    uint32_t     once_words;
+    char*        gap_buf;
+    uint32_t     gap_cap;
+    PpChunk*     chunks;
+    uint32_t     max_chunks;
+    PpIncFrame*  inc_stk;
+    PpIfFrame*   if_stk;
+    char*        line_buf;
+    uint32_t     line_cap;
+    char*        tmp_buf;
+    uint32_t     tmp_cap;
+    uint32_t     num_macros;
+    uint32_t     num_params;
+    uint32_t     text_pos;
+    uint32_t     gap_pos;
+    uint32_t     num_chunks;
+    uint32_t     epoch;
+    uint32_t     counter;
+    int32_t      err_code;
+    uint32_t     _pad;
+};
+
+struct PpExpFrame {
+    uint32_t src_off;
+    uint32_t src_len;
+    uint32_t pos;
+    uint32_t hides[PP_MAX_HIDESET];
+    uint8_t  num_hides;
+    uint8_t  mode;
+    uint8_t  _pad[2];
+    uint32_t arg_out_start;
+    uint32_t arg_out_pos;
+    int32_t  call_idx;
+};
+
+struct PpPendingCall {
+    uint32_t mid;
+    uint32_t nfixed;
+    uint32_t next_arg;
+    uint32_t max_arg;
+    uint32_t saved_hides[PP_MAX_HIDESET];
+    uint8_t  saved_nh;
+    uint8_t  is_var;
+    uint8_t  caller_mode;
+    uint8_t  _pad;
+    int32_t  caller_cidx;
+    uint32_t caller_arg_start;
+    uint32_t caller_arg_pos;
+    uint32_t arg_offs[PP_MAX_PARAMS * 2];
+    uint32_t arg_exp_offs[PP_MAX_PARAMS * 2];
+    uint8_t  arg_need_exp[PP_MAX_PARAMS];
+};
+
+struct PpWorkerScratch {
+    char*          work_buf;
+    uint32_t       work_cap;
+    char*          out_buf;
+    uint32_t       out_cap;
+    PpExpFrame*    frames;
+    PpPendingCall* calls;
+    uint32_t       counter;
+};
+
+// ============================================================
+// Kernel Arg Structs (must match .metal files identically!)
+// ============================================================
+struct PpPass1Args {
+    GpuVfs           vfs;
+    TuDesc*          d_tus;
+    PpTuMem*         d_tumems;
+    PpWorkerScratch* d_ws;
+    uint32_t         num_tus;
+    uint32_t         _pad;
+};
+
+struct PpPass2Args {
+    GpuVfs           vfs;
+    const PpTuMem*   d_tumems;
+    PpChunk*         d_flat_chunks;
+    PpWorkerScratch* d_ws;
+    char*            d_stage_buf;
+    uint32_t*        d_stage_bump_16;
+    uint32_t*        d_next_chunk;
+    uint32_t         total_chunks;
+    uint32_t         stage_cap_16;
+};
+
+struct PpCompactChunksArgs {
+    const PpTuMem*  d_tumems;
+    const uint32_t* d_tu_coff;
+    PpChunk*        d_flat_chunks;
+    uint32_t        num_tus;
+    uint32_t        _pad;
+};
+
+struct PpGatherArgs {
+    const PpChunk*  d_flat_chunks;
+    const uint32_t* d_chunk_dst_off;
+    const char*     d_stage_buf;
+    char*           d_out_src;
+    const uint32_t* d_tu_coff;
+    TuDesc*         d_tus;
+    uint32_t        total_chunks;
+    uint32_t        num_tus;
+};
+
+struct LexDfaArgs {
+    const char* d_src;
+    uint64_t*   d_chunk_trans;
+    uint32_t    n;
+    uint32_t    num_chunks;
+};
+
+struct LexFindStartsArgs {
+    const char*     d_src;
+    const uint64_t* d_chunk_prefix;
+    uint32_t*       d_chunk_starts;
+    uint32_t        n;
+    uint32_t        num_chunks;
+};
+
+struct LexCountArgs {
+    const char*     d_src;
+    const uint32_t* d_chunk_starts;
+    uint32_t*       d_chunk_counts;
+    uint32_t        n;
+    uint32_t        num_chunks;
+};
+
+struct LexEmitArgs {
+    const char*     d_src;
+    const uint32_t* d_chunk_starts;
+    const uint32_t* d_chunk_offsets;
+    uint8_t*        d_kind;
+    uint32_t*       d_off;
+    uint32_t*       d_len;
+    uint16_t*       d_flags;
+    uint32_t        n;
+    uint32_t        num_chunks;
+};
+
+struct LexClassifyArgs {
+    const char*     d_src;
+    uint8_t*        d_kind;
+    const uint32_t* d_off;
+    const uint32_t* d_len;
+    uint64_t*       d_val;
+    uint16_t*       d_flags;
+    uint32_t        total_tokens;
+    uint32_t        _pad;
+};
+
+struct IdxBlockReduceArgs {
+    const uint8_t* d_kind;
+    int32_t*       d_blk_delta;
+    uint32_t*      d_blk_bcnt;
+    uint32_t*      d_eof_idx;
+    uint32_t*      d_num_eofs;
+    uint32_t       total_tokens;
+    uint32_t       eof_cap;
+};
+
+struct IdxFillTuArgs {
+    const uint32_t* d_eof_idx;
+    const uint8_t*  d_kind;
+    const int32_t*  d_blk_delta_pre;
+    TuDesc*         d_tus;
+    int32_t*        d_tu_base_depth;
+    uint32_t        num_tus;
+    uint32_t        total_tokens;
+};
+
+struct IdxFusedEmitArgs {
+    const uint8_t*  d_kind;
+    const uint32_t* d_eof_idx;
+    const int32_t*  d_blk_delta_pre;
+    const uint32_t* d_blk_bcnt_pre;
+    const int32_t*  d_tu_base_depth;
+    int32_t*        d_depth;
+    uint32_t*       d_match;
+    uint32_t*       d_keys_u32;
+    uint64_t*       d_keys_u64;
+    uint32_t*       d_vals_in;
+    uint32_t        total_tokens;
+    uint32_t        total_eofs;
+    uint32_t        num_tus;
+    uint32_t        use_u32_keys;
+};
+
+struct IdxLinkArgs {
+    const uint32_t* d_keys_u32;
+    const uint64_t* d_keys_u64;
+    const uint32_t* d_sorted_vals;
+    const uint8_t*  d_kind;
+    uint32_t*       d_match;
+    uint32_t        num_braces;
+    uint32_t        use_u32_keys;
+};
+
+// ============================================================
+// Pass 1..3: Metal GPU Preprocessor Launcher
+// ============================================================
+static void run_metal_preprocessor(
+    const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
+    TokenStreamSoA& ts, double& out_ms)
+{
+    MetalEvent e0, e1;
+    METAL_CHECK(metal_event_record(&e0));
+
+    const bool tr = (getenv("GPUCC_TRACE") != nullptr);
+    const bool single_heavy = (num_tus <= 16u && vfs.data_size > 1000000u);
+    const uint32_t MAX_MACROS = single_heavy ? 32768u : 16384u;
+    const uint32_t MAX_PARAMS = single_heavy ? 65536u : 32768u;
+    const uint32_t TEXT_CAP   = single_heavy ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
+    const uint32_t GAP_CAP    = single_heavy ? (24u * 1024u * 1024u) : (4u * 1024u * 1024u);
+    const uint32_t MAX_CHUNKS = single_heavy ? 32768u : 8192u;
+    const uint32_t ONCE_WORDS = (vfs.num_files + 31u) / 32u + 16u;
+    const uint32_t LINE_CAP   = 262144u;
+    const uint32_t TMP_CAP    = 262144u;
+
+    PpMacroDef*  d_macros = nullptr;
+    uint16_t*    d_hash   = nullptr;
+    PpParamSpan* d_params = nullptr;
+    char*        d_text   = nullptr;
+    uint32_t*    d_bloom  = nullptr;
+    uint32_t*    d_once   = nullptr;
+    char*        d_gap    = nullptr;
+    PpChunk*     d_chunks = nullptr;
+    PpIncFrame*  d_inc    = nullptr;
+    PpIfFrame*   d_if     = nullptr;
+    char*        d_line   = nullptr;
+    char*        d_tmp    = nullptr;
+    PpTuMem*     d_tumems = nullptr;
+
+    METAL_CHECK(metal_malloc_typed(&d_macros, (size_t)num_tus * MAX_MACROS * sizeof(PpMacroDef)));
+    METAL_CHECK(metal_malloc_typed(&d_hash,   (size_t)num_tus * PP_HASH_CAP * sizeof(uint16_t)));
+    METAL_CHECK(metal_malloc_typed(&d_params, (size_t)num_tus * MAX_PARAMS * sizeof(PpParamSpan)));
+    METAL_CHECK(metal_malloc_typed(&d_text,   (size_t)num_tus * TEXT_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_bloom,  (size_t)num_tus * PP_BLOOM_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_once,   (size_t)num_tus * ONCE_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_gap,    (size_t)num_tus * GAP_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_chunks, (size_t)num_tus * MAX_CHUNKS * sizeof(PpChunk)));
+    METAL_CHECK(metal_malloc_typed(&d_inc,    (size_t)num_tus * PP_MAX_INC_DEPTH * sizeof(PpIncFrame)));
+    METAL_CHECK(metal_malloc_typed(&d_if,     (size_t)num_tus * PP_MAX_IF_DEPTH * sizeof(PpIfFrame)));
+    METAL_CHECK(metal_malloc_typed(&d_line,   (size_t)num_tus * LINE_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_tmp,    (size_t)num_tus * TMP_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_tumems, (size_t)num_tus * sizeof(PpTuMem)));
+
+    std::vector<PpTuMem> h_tm(num_tus);
+    for (uint32_t t = 0; t < num_tus; t++) {
+        PpTuMem& m = h_tm[t];
+        memset(&m, 0, sizeof(m));
+        m.macros     = d_macros + (size_t)t * MAX_MACROS;
+        m.max_macros = MAX_MACROS;
+        m.hash_head  = d_hash   + (size_t)t * PP_HASH_CAP;
+        m.params     = d_params + (size_t)t * MAX_PARAMS;
+        m.max_params = MAX_PARAMS;
+        m.text       = d_text   + (size_t)t * TEXT_CAP;
+        m.text_cap   = TEXT_CAP;
+        m.bloom      = d_bloom  + (size_t)t * PP_BLOOM_WORDS;
+        m.once_bits  = d_once   + (size_t)t * ONCE_WORDS;
+        m.once_words = ONCE_WORDS;
+        m.gap_buf    = d_gap    + (size_t)t * GAP_CAP;
+        m.gap_cap    = GAP_CAP;
+        m.chunks     = d_chunks + (size_t)t * MAX_CHUNKS;
+        m.max_chunks = MAX_CHUNKS;
+        m.inc_stk    = d_inc    + (size_t)t * PP_MAX_INC_DEPTH;
+        m.if_stk     = d_if     + (size_t)t * PP_MAX_IF_DEPTH;
+        m.line_buf   = d_line   + (size_t)t * LINE_CAP;
+        m.line_cap   = LINE_CAP;
+        m.tmp_buf    = d_tmp    + (size_t)t * TMP_CAP;
+        m.tmp_cap    = TMP_CAP;
+    }
+    METAL_CHECK(metal_memcpy(d_tumems, h_tm.data(), (size_t)num_tus * sizeof(PpTuMem), metalMemcpyHostToDevice));
+
+    // Allocate worker scratches for Pass 1 & Pass 2
+    const uint32_t num_workers = std::max(num_tus, std::min(256u, (uint32_t)gpu_dev_info().sm_count * 4u));
+    const uint32_t WORK_CAP = 512u * 1024u;
+    const uint32_t OUT_CAP  = 256u * 1024u;
+    char*            d_w_work  = nullptr;
+    char*            d_w_out   = nullptr;
+    PpExpFrame*      d_w_fr    = nullptr;
+    PpPendingCall*   d_w_calls = nullptr;
+    PpWorkerScratch* d_ws      = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_w_work,  (size_t)num_workers * WORK_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_w_out,   (size_t)num_workers * OUT_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_w_fr,    (size_t)num_workers * PP_MAX_EXP_FRAMES * sizeof(PpExpFrame)));
+    METAL_CHECK(metal_malloc_typed(&d_w_calls, (size_t)num_workers * 16u * sizeof(PpPendingCall)));
+    METAL_CHECK(metal_malloc_typed(&d_ws,      (size_t)num_workers * sizeof(PpWorkerScratch)));
+
+    std::vector<PpWorkerScratch> h_ws(num_workers);
+    for (uint32_t w = 0; w < num_workers; w++) {
+        h_ws[w].work_buf = d_w_work  + (size_t)w * WORK_CAP;
+        h_ws[w].work_cap = WORK_CAP;
+        h_ws[w].out_buf  = d_w_out   + (size_t)w * OUT_CAP;
+        h_ws[w].out_cap  = OUT_CAP;
+        h_ws[w].frames   = d_w_fr    + (size_t)w * PP_MAX_EXP_FRAMES;
+        h_ws[w].calls    = d_w_calls + (size_t)w * 16u;
+        h_ws[w].counter  = w * 100000u;
+    }
+    METAL_CHECK(metal_memcpy(d_ws, h_ws.data(), (size_t)num_workers * sizeof(PpWorkerScratch), metalMemcpyHostToDevice));
+
+    // Pass 1: Parallel per-TU skeleton
+    uint32_t p1_blk = (num_tus < 32u) ? num_tus : 32u;
+    uint32_t p1_grd = (num_tus + p1_blk - 1u) / p1_blk;
+    PpPass1Args p1a{vfs, d_tus, d_tumems, d_ws, num_tus, 0u};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", p1_grd, p1_blk, p1a));
+    METAL_CHECK(metal_sync());
+
+    // Read per-TU chunk counts & macro/error diagnostics
+    METAL_CHECK(metal_memcpy(h_tm.data(), d_tumems, (size_t)num_tus * sizeof(PpTuMem), metalMemcpyDeviceToHost));
+    std::vector<uint32_t> h_tu_coff(num_tus + 1u, 0u);
+    for (uint32_t t = 0; t < num_tus; t++) {
+        if (tr) {
+            fprintf(stderr, "[TRACE-PP] tu=%u macros=%u params=%u text=%.1fKB gap=%.1fKB chunks=%u err=%d\n",
+                    t, h_tm[t].num_macros, h_tm[t].num_params,
+                    h_tm[t].text_pos / 1024.0, h_tm[t].gap_pos / 1024.0,
+                    h_tm[t].num_chunks, h_tm[t].err_code);
+        }
+        if (h_tm[t].err_code != 0) {
+            fprintf(stderr, "[METAL PP ERROR] tu=%u err_code=%d (macros=%u text=%u gap=%u chunks=%u)\n",
+                    t, h_tm[t].err_code, h_tm[t].num_macros, h_tm[t].text_pos, h_tm[t].gap_pos, h_tm[t].num_chunks);
+        }
+        h_tu_coff[t + 1u] = h_tu_coff[t] + h_tm[t].num_chunks;
+    }
+    uint32_t total_chunks = h_tu_coff[num_tus];
+
+    uint32_t* d_tu_coff = nullptr;
+    PpChunk*  d_flat_chunks = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_tu_coff, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_memcpy(d_tu_coff, h_tu_coff.data(), (size_t)(num_tus + 1u) * sizeof(uint32_t), metalMemcpyHostToDevice));
+    METAL_CHECK(metal_malloc_typed(&d_flat_chunks, (size_t)(total_chunks ? total_chunks : 1u) * sizeof(PpChunk)));
+
+    if (total_chunks > 0u) {
+        PpCompactChunksArgs ca{d_tumems, d_tu_coff, d_flat_chunks, num_tus, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_compact_chunks", num_tus, 128u, ca));
+
+        // Pass 2: Parallel chunk macro expansion
+        uint64_t stage_bytes = std::max<uint64_t>(64ULL * 1024ULL * 1024ULL, (uint64_t)vfs.data_size * 4ULL + (uint64_t)num_tus * 1024ULL * 1024ULL);
+        if (stage_bytes > (2ULL << 30)) stage_bytes = (2ULL << 30);
+        uint32_t stage_cap_16 = (uint32_t)(stage_bytes >> 4);
+        char* d_stage = nullptr;
+        uint32_t* d_bumps = nullptr;
+        METAL_CHECK(metal_malloc_typed(&d_stage, (size_t)stage_cap_16 << 4));
+        METAL_CHECK(metal_malloc_typed(&d_bumps, 4u * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_bumps, 0, 4u * sizeof(uint32_t)));
+
+        uint32_t p2_w = std::min(num_workers, total_chunks);
+        uint32_t p2_blk = (p2_w < 32u) ? p2_w : 32u;
+        uint32_t p2_grd = (p2_w + p2_blk - 1u) / p2_blk;
+        PpPass2Args p2a{vfs, d_tumems, d_flat_chunks, d_ws, d_stage, d_bumps, d_bumps + 1, total_chunks, stage_cap_16};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_expand_chunks", p2_grd, p2_blk, p2a));
+        METAL_CHECK(metal_sync());
+
+        // Pass 3: Compute output offsets & gather into TokenStreamSoA.d_src
+        std::vector<PpChunk> h_fc(total_chunks);
+        METAL_CHECK(metal_memcpy(h_fc.data(), d_flat_chunks, (size_t)total_chunks * sizeof(PpChunk), metalMemcpyDeviceToHost));
+        std::vector<uint32_t> h_dst_off(total_chunks + 1u, 0u);
+        std::vector<TuDesc> h_tus(num_tus);
+        METAL_CHECK(metal_memcpy(h_tus.data(), d_tus, (size_t)num_tus * sizeof(TuDesc), metalMemcpyDeviceToHost));
+
+        uint32_t cursor = 0u;
+        for (uint32_t t = 0; t < num_tus; t++) {
+            uint32_t cs = h_tu_coff[t], ce = h_tu_coff[t + 1u];
+            h_tus[t].pp_off = cursor;
+            for (uint32_t c = cs; c < ce; c++) {
+                h_dst_off[c] = cursor;
+                cursor += h_fc[c].out_len;
+                if (c + 1u == ce) cursor += 1u; // trailing '\0' TU separator
+            }
+            if (cs == ce) {
+                cursor += 1u; // empty TU separator
+            }
+            h_tus[t].pp_len = cursor - h_tus[t].pp_off;
+        }
+        h_dst_off[total_chunks] = cursor;
+        uint32_t total_pp_bytes = cursor;
+
+        if (total_pp_bytes + 64u > ts.src_cap) {
+            if (ts.d_src) METAL_CHECK(metal_free(ts.d_src));
+            ts.src_cap = total_pp_bytes + (total_pp_bytes >> 2) + 65536u;
+            METAL_CHECK(metal_malloc_typed(&ts.d_src, ts.src_cap));
+        }
+        ts.src_size = total_pp_bytes;
+        METAL_CHECK(metal_memset(ts.d_src, 0, total_pp_bytes + 16u));
+
+        uint32_t* d_dst_off = nullptr;
+        METAL_CHECK(metal_malloc_typed(&d_dst_off, (size_t)(total_chunks + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_memcpy(d_dst_off, h_dst_off.data(), (size_t)(total_chunks + 1u) * sizeof(uint32_t), metalMemcpyHostToDevice));
+        METAL_CHECK(metal_memcpy(d_tus, h_tus.data(), (size_t)num_tus * sizeof(TuDesc), metalMemcpyHostToDevice));
+
+        PpGatherArgs ga{d_flat_chunks, d_dst_off, d_stage, ts.d_src, d_tu_coff, d_tus, total_chunks, num_tus};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_gather_chunks", total_chunks, 128u, ga));
+        METAL_CHECK(metal_sync());
+
+        METAL_CHECK(metal_free(d_dst_off));
+        METAL_CHECK(metal_free(d_stage));
+        METAL_CHECK(metal_free(d_bumps));
+    } else {
+        uint32_t total_pp_bytes = num_tus;
+        if (total_pp_bytes + 64u > ts.src_cap) {
+            if (ts.d_src) METAL_CHECK(metal_free(ts.d_src));
+            ts.src_cap = total_pp_bytes + 65536u;
+            METAL_CHECK(metal_malloc_typed(&ts.d_src, ts.src_cap));
+        }
+        ts.src_size = total_pp_bytes;
+        METAL_CHECK(metal_memset(ts.d_src, 0, total_pp_bytes + 16u));
+    }
+
+    METAL_CHECK(metal_free(d_flat_chunks));
+    METAL_CHECK(metal_free(d_tu_coff));
+    METAL_CHECK(metal_free(d_ws));
+    METAL_CHECK(metal_free(d_w_calls));
+    METAL_CHECK(metal_free(d_w_fr));
+    METAL_CHECK(metal_free(d_w_out));
+    METAL_CHECK(metal_free(d_w_work));
+    METAL_CHECK(metal_free(d_tumems));
+    METAL_CHECK(metal_free(d_tmp));
+    METAL_CHECK(metal_free(d_line));
+    METAL_CHECK(metal_free(d_if));
+    METAL_CHECK(metal_free(d_inc));
+    METAL_CHECK(metal_free(d_chunks));
+    METAL_CHECK(metal_free(d_gap));
+    METAL_CHECK(metal_free(d_once));
+    METAL_CHECK(metal_free(d_bloom));
+    METAL_CHECK(metal_free(d_text));
+    METAL_CHECK(metal_free(d_params));
+    METAL_CHECK(metal_free(d_hash));
+    METAL_CHECK(metal_free(d_macros));
+
+    METAL_CHECK(metal_event_record(&e1));
+    float ms = 0.0f;
+    METAL_CHECK(metal_event_elapsed_ms(&ms, &e0, &e1));
+    out_ms = ms;
+}
+
+// ============================================================
+// Stage 2: Metal GPU 9-State DFA Monoid Lexer Launcher
+// ============================================================
+static void run_metal_lexer(
+    TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus,
+    double& out_dfa_ms, double& out_tok_ms)
+{
+    (void)d_tus; (void)num_tus;
+    uint32_t n = ts.src_size;
+    uint32_t num_chunks = (n + LEX_CHUNK - 1u) / LEX_CHUNK;
+    if (num_chunks == 0u) num_chunks = 1u;
+
+    uint64_t* d_trans   = nullptr;
+    uint64_t* d_prefix  = nullptr;
+    uint32_t* d_starts  = nullptr;
+    uint32_t* d_counts  = nullptr;
+    uint32_t* d_offsets = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_trans,   (size_t)num_chunks * sizeof(uint64_t)));
+    METAL_CHECK(metal_malloc_typed(&d_prefix,  (size_t)num_chunks * sizeof(uint64_t)));
+    METAL_CHECK(metal_malloc_typed(&d_starts,  (size_t)num_chunks * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_counts,  (size_t)(num_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_offsets, (size_t)(num_chunks + 1u) * sizeof(uint32_t)));
+
+    MetalEvent e0, e1, e2;
+    uint32_t bgrid = (num_chunks + LEX_BLOCK - 1u) / LEX_BLOCK;
+    uint32_t grid  = (num_chunks + 255u) / 256u;
+
+    METAL_CHECK(metal_event_record(&e0));
+    LexDfaArgs da{ts.d_src, d_trans, n, num_chunks};
+    METAL_CHECK(metal_launch("gpu_lexer", "k_dfa_chunk_reduce", bgrid, LEX_BLOCK, da));
+    metal_exclusive_scan_dfa(d_trans, d_prefix, num_chunks);
+    LexFindStartsArgs fa{ts.d_src, d_prefix, d_starts, n, num_chunks};
+    METAL_CHECK(metal_launch("gpu_lexer", "k_lex_find_starts", grid, 256u, fa));
+    METAL_CHECK(metal_event_record(&e1));
+
+    LexCountArgs ca{ts.d_src, d_starts, d_counts, n, num_chunks};
+    METAL_CHECK(metal_launch("gpu_lexer", "k_lex_count_chunks", grid, 256u, ca));
+    METAL_CHECK(metal_memset(d_counts + num_chunks, 0, sizeof(uint32_t)));
+    metal_exclusive_sum_u32(d_counts, d_offsets, num_chunks + 1u);
+
+    uint32_t total_tokens = 0u;
+    METAL_CHECK(metal_memcpy(&total_tokens, d_offsets + num_chunks, sizeof(uint32_t), metalMemcpyDeviceToHost));
+    ts.total_tokens = total_tokens;
+
+    if (total_tokens > ts.cap_tokens) {
+        if (ts.d_kind)  METAL_CHECK(metal_free(ts.d_kind));
+        if (ts.d_off)   METAL_CHECK(metal_free(ts.d_off));
+        if (ts.d_len)   METAL_CHECK(metal_free(ts.d_len));
+        if (ts.d_val)   METAL_CHECK(metal_free(ts.d_val));
+        if (ts.d_flags) METAL_CHECK(metal_free(ts.d_flags));
+        if (ts.d_match) METAL_CHECK(metal_free(ts.d_match));
+        if (ts.d_depth) METAL_CHECK(metal_free(ts.d_depth));
+        if (ts.d_line)  METAL_CHECK(metal_free(ts.d_line));
+        ts.cap_tokens = total_tokens + (total_tokens >> 3) + 65536u;
+        METAL_CHECK(metal_malloc_typed(&ts.d_kind,  (size_t)ts.cap_tokens * sizeof(uint8_t)));
+        METAL_CHECK(metal_malloc_typed(&ts.d_off,   (size_t)ts.cap_tokens * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc_typed(&ts.d_len,   (size_t)ts.cap_tokens * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc_typed(&ts.d_val,   (size_t)ts.cap_tokens * sizeof(uint64_t)));
+        METAL_CHECK(metal_malloc_typed(&ts.d_flags, (size_t)ts.cap_tokens * sizeof(uint16_t)));
+        METAL_CHECK(metal_malloc_typed(&ts.d_match, (size_t)ts.cap_tokens * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc_typed(&ts.d_depth, (size_t)ts.cap_tokens * sizeof(int32_t)));
+        ts.d_line = nullptr;
+    }
+
+    if (total_tokens > 0u) {
+        LexEmitArgs ea{ts.d_src, d_starts, d_offsets, ts.d_kind, ts.d_off, ts.d_len, ts.d_flags, n, num_chunks};
+        METAL_CHECK(metal_launch("gpu_lexer", "k_lex_emit_chunks", bgrid, LEX_BLOCK, ea));
+        uint32_t tgrid = (total_tokens + 255u) / 256u;
+        LexClassifyArgs cla{ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, 0u};
+        METAL_CHECK(metal_launch("gpu_lexer", "k_lex_classify_tokens", tgrid, 256u, cla));
+    }
+    METAL_CHECK(metal_event_record(&e2));
+
+    float ms1 = 0.0f, ms2 = 0.0f;
+    METAL_CHECK(metal_event_elapsed_ms(&ms1, &e0, &e1));
+    METAL_CHECK(metal_event_elapsed_ms(&ms2, &e1, &e2));
+    out_dfa_ms = ms1;
+    out_tok_ms = ms2;
+
+    METAL_CHECK(metal_free(d_trans));
+    METAL_CHECK(metal_free(d_prefix));
+    METAL_CHECK(metal_free(d_starts));
+    METAL_CHECK(metal_free(d_counts));
+    METAL_CHECK(metal_free(d_offsets));
+}
+
+// ============================================================
+// Stage 3: Metal GPU Structural Brace Indexer Launcher
+// ============================================================
+static void run_metal_structural_indexer(
+    TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, double& out_ms)
+{
+    uint32_t N = ts.total_tokens;
+    if (N == 0u) { out_ms = 0.0; return; }
+
+    MetalEvent e0, e1;
+    METAL_CHECK(metal_event_record(&e0));
+
+    uint32_t num_blocks = (N + IDX_TILE - 1u) / IDX_TILE;
+    uint32_t eof_cap = num_tus + 4096u;
+
+    int32_t*  d_blk_delta     = nullptr;
+    int32_t*  d_blk_delta_pre = nullptr;
+    uint32_t* d_blk_bcnt      = nullptr;
+    uint32_t* d_blk_bcnt_pre  = nullptr;
+    uint32_t* d_eof_raw       = nullptr;
+    uint32_t* d_eof_sorted    = nullptr;
+    uint32_t* d_num_eofs      = nullptr;
+    int32_t*  d_tu_base_depth = nullptr;
+
+    METAL_CHECK(metal_malloc_typed(&d_blk_delta,     (size_t)(num_blocks + 1u) * sizeof(int32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_blk_delta_pre, (size_t)(num_blocks + 1u) * sizeof(int32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_blk_bcnt,      (size_t)(num_blocks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_blk_bcnt_pre,  (size_t)(num_blocks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_eof_raw,       (size_t)eof_cap * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_eof_sorted,    (size_t)eof_cap * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_num_eofs,      2u * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_tu_base_depth, (size_t)(num_tus + 1u) * sizeof(int32_t)));
+
+    METAL_CHECK(metal_memset(d_num_eofs, 0, sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_blk_delta + num_blocks, 0, sizeof(int32_t)));
+    METAL_CHECK(metal_memset(d_blk_bcnt  + num_blocks, 0, sizeof(uint32_t)));
+
+    IdxBlockReduceArgs bra{ts.d_kind, d_blk_delta, d_blk_bcnt, d_eof_raw, d_num_eofs, N, eof_cap};
+    METAL_CHECK(metal_launch("gpu_struct_index", "k_idx_block_reduce", num_blocks, IDX_THREADS, bra));
+
+    metal_exclusive_sum_u32((const uint32_t*)d_blk_delta, (uint32_t*)d_blk_delta_pre, num_blocks + 1u);
+    metal_exclusive_sum_u32(d_blk_bcnt, d_blk_bcnt_pre, num_blocks + 1u);
+
+    uint32_t total_eofs = 0u, num_braces = 0u;
+    METAL_CHECK(metal_memcpy(&total_eofs, d_num_eofs, sizeof(uint32_t), metalMemcpyDeviceToHost));
+    METAL_CHECK(metal_memcpy(&num_braces, d_blk_bcnt_pre + num_blocks, sizeof(uint32_t), metalMemcpyDeviceToHost));
+    if (total_eofs > eof_cap) total_eofs = eof_cap;
+
+    uint32_t* d_eofs_final = d_eof_sorted;
+    if (total_eofs > 1u) {
+        metal_radix_sort_keys_u32(d_eof_raw, d_eof_sorted, total_eofs);
+    } else if (total_eofs == 1u) {
+        d_eofs_final = d_eof_raw;
+    } else {
+        METAL_CHECK(metal_memset(d_eof_sorted, 0, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
+    }
+
+    IdxFillTuArgs fta{d_eofs_final, ts.d_kind, d_blk_delta_pre, d_tus, d_tu_base_depth, num_tus, N};
+    METAL_CHECK(metal_launch("gpu_struct_index", "k_idx_fill_tu_and_base_depth", (num_tus + 63u) / 64u, 64u, fta));
+
+    bool use_u32_keys = (num_tus < 65536u && total_eofs < 65536u);
+    uint32_t* d_vals_in  = nullptr;
+    uint32_t* d_vals_out = nullptr;
+    uint32_t b_alloc = num_braces ? num_braces : 1u;
+    METAL_CHECK(metal_malloc_typed(&d_vals_in,  (size_t)b_alloc * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_vals_out, (size_t)b_alloc * sizeof(uint32_t)));
+
+    if (use_u32_keys) {
+        uint32_t* d_keys_in  = nullptr;
+        uint32_t* d_keys_out = nullptr;
+        METAL_CHECK(metal_malloc_typed(&d_keys_in,  (size_t)b_alloc * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc_typed(&d_keys_out, (size_t)b_alloc * sizeof(uint32_t)));
+        IdxFusedEmitArgs fea{ts.d_kind, d_eofs_final, d_blk_delta_pre, d_blk_bcnt_pre, d_tu_base_depth,
+                             ts.d_depth, ts.d_match, d_keys_in, nullptr, d_vals_in,
+                             N, total_eofs, num_tus, 1u};
+        METAL_CHECK(metal_launch("gpu_struct_index", "k_idx_fused_emit", num_blocks, IDX_THREADS, fea));
+        if (num_braces >= 2u) {
+            int tu_bits = 1;
+            uint32_t max_tu = std::max(total_eofs, num_tus);
+            while ((1u << tu_bits) <= max_tu && tu_bits < 16) tu_bits++;
+            int end_bit = 16 + tu_bits;
+            metal_radix_sort_pairs_u32(d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces, false, 0, end_bit);
+            IdxLinkArgs la{d_keys_out, nullptr, d_vals_out, ts.d_kind, ts.d_match, num_braces, 1u};
+            METAL_CHECK(metal_launch("gpu_struct_index", "k_link_matched_braces", (num_braces + 255u) / 256u, 256u, la));
+        }
+        METAL_CHECK(metal_free(d_keys_in));
+        METAL_CHECK(metal_free(d_keys_out));
+    } else {
+        uint64_t* d_keys_in  = nullptr;
+        uint64_t* d_keys_out = nullptr;
+        METAL_CHECK(metal_malloc_typed(&d_keys_in,  (size_t)b_alloc * sizeof(uint64_t)));
+        METAL_CHECK(metal_malloc_typed(&d_keys_out, (size_t)b_alloc * sizeof(uint64_t)));
+        IdxFusedEmitArgs fea{ts.d_kind, d_eofs_final, d_blk_delta_pre, d_blk_bcnt_pre, d_tu_base_depth,
+                             ts.d_depth, ts.d_match, nullptr, d_keys_in, d_vals_in,
+                             N, total_eofs, num_tus, 0u};
+        METAL_CHECK(metal_launch("gpu_struct_index", "k_idx_fused_emit", num_blocks, IDX_THREADS, fea));
+        if (num_braces >= 2u) {
+            metal_radix_sort_pairs_u64(d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_braces, false, 0, 64);
+            IdxLinkArgs la{nullptr, d_keys_out, d_vals_out, ts.d_kind, ts.d_match, num_braces, 0u};
+            METAL_CHECK(metal_launch("gpu_struct_index", "k_link_matched_braces", (num_braces + 255u) / 256u, 256u, la));
+        }
+        METAL_CHECK(metal_free(d_keys_in));
+        METAL_CHECK(metal_free(d_keys_out));
+    }
+
+    METAL_CHECK(metal_event_record(&e1));
+    float ms = 0.0f;
+    METAL_CHECK(metal_event_elapsed_ms(&ms, &e0, &e1));
+    out_ms = ms;
+
+    METAL_CHECK(metal_free(d_vals_in));
+    METAL_CHECK(metal_free(d_vals_out));
+    METAL_CHECK(metal_free(d_blk_delta));
+    METAL_CHECK(metal_free(d_blk_delta_pre));
+    METAL_CHECK(metal_free(d_blk_bcnt));
+    METAL_CHECK(metal_free(d_blk_bcnt_pre));
+    METAL_CHECK(metal_free(d_eof_raw));
+    METAL_CHECK(metal_free(d_eof_sorted));
+    METAL_CHECK(metal_free(d_num_eofs));
+    METAL_CHECK(metal_free(d_tu_base_depth));
+}
+
+// ============================================================
+// Public compiler_api.hpp Frontend Entry Points
+// ============================================================
+void gpu_run_frontend(
+    const GpuVfs& vfs,
+    TuDesc* d_tus, uint32_t num_tus,
+    TokenStreamSoA& ts,
+    CompileProfile& prof,
+    const int8_t* /*d_tu_pch_id*/)
+{
+    bool tr = (getenv("GPUCC_TRACE") != nullptr);
+    if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
+    run_metal_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms);
+    prof.total_pp_bytes = ts.src_size;
+    if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
+    run_metal_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
+    if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
+    run_metal_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
+    prof.total_tokens = ts.total_tokens;
+    if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
+}
+
+void gpu_run_frontend_pchs(
+    const GpuVfs& vfs,
+    TuDesc* d_pch_tus, uint32_t num_pchs,
+    TokenStreamSoA& pch_ts,
+    double& out_ms)
+{
+    CompileProfile p{};
+    gpu_run_frontend(vfs, d_pch_tus, num_pchs, pch_ts, p, nullptr);
+    out_ms = p.gpu_preprocess_ms + p.gpu_lex_dfa_ms + p.gpu_lex_tok_ms + p.gpu_struct_idx_ms;
+}
+
+void gpu_pp_refresh_pch_states(
+    const GpuVfs&, const std::vector<int32_t>&, double& out_ms)
+{
+    out_ms = 0.0;
+}
+
+void gpu_frontend_invalidate_pp_cache() {}
+void gpu_frontend_release_cache() {}
