@@ -1027,6 +1027,64 @@ static_assert(sizeof(FuncJob) == 52, "FuncJob size mismatch");
 static_assert(sizeof(IrOp) == 16, "IrOp size mismatch");
 static_assert(sizeof(IrFuncMeta) == 16, "IrFuncMeta size mismatch");
 
+static constexpr uint32_t LEAN_MAX_IR_OPS  = 3072u;
+static constexpr uint32_t LEAN_MAX_SCOPES  = 24u;
+static constexpr uint32_t LEAN_MAX_PATCHES = 64u;
+static constexpr uint32_t LEAN_MAX_LOOPS   = 12u;
+static constexpr uint32_t LEAN_MAX_LABELS  = 24u;
+static constexpr uint32_t LEAN_MAX_GOTOS   = 48u;
+static constexpr uint32_t LEAN_MAX_TOKS    = 2048u;
+static constexpr uint32_t LEAN_MAX_CASES   = 96u;
+
+struct LeanLoop {
+    uint32_t brk_s;
+    uint32_t cnt_s;
+    uint8_t  is_sw;
+    uint8_t  pad[3];
+};
+
+struct LeanCase {
+    int64_t  val;
+    uint32_t pos;
+    uint32_t pad;
+};
+
+struct LeanWarpBuf {
+    IrOp     ops[LEAN_MAX_IR_OPS];
+    uint32_t sbase[LEAN_MAX_SCOPES];
+    uint32_t ret_p[LEAN_MAX_PATCHES];
+    uint32_t brk_p[LEAN_MAX_PATCHES];
+    uint32_t cnt_p[LEAN_MAX_PATCHES];
+    LeanLoop loops[LEAN_MAX_LOOPS];
+    uint64_t lbl_nh[LEAN_MAX_LABELS];
+    uint32_t lbl_pos[LEAN_MAX_LABELS];
+    uint64_t goto_nh[LEAN_MAX_GOTOS];
+    uint32_t goto_ir[LEAN_MAX_GOTOS];
+    LeanCase sw_cases[LEAN_MAX_CASES];
+};
+
+struct ArchDParseLeanArgs {
+    uint64_t d_ts;
+    uint64_t d_pch_ts;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_sorted_job_idx;
+    uint64_t d_next_lean;
+    uint64_t d_job_par_id;
+    uint64_t d_lean_bufs;
+    uint64_t d_ir_arena;
+    uint64_t d_ir_bump;
+    uint64_t d_meta;
+    uint64_t d_lean_stats;
+    uint32_t num_jobs;
+    uint32_t ir_arena_cap;
+    uint32_t max_toks;
+    uint32_t _pad;
+};
+
+static_assert(sizeof(LeanWarpBuf) == 52560, "LeanWarpBuf size mismatch");
+static_assert(sizeof(ArchDParseLeanArgs) == 112, "ArchDParseLeanArgs size mismatch");
+
 } // namespace mtl_d
 
 static inline double now_ms() {
@@ -1061,6 +1119,7 @@ struct ArchDPool {
     MetalPoolBuf sym_to_job, job_alive, bfs_queue, q_tail, live_tu_cnt, live_tu_off;
     MetalPoolBuf ir_arena, ir_meta, ir_to_byte, code_arena, reloc_arena, bumps, scratches;
     MetalPoolBuf par_funcs, par_chunks, job_par_id, par_ctrl, fallback_jids, post_alive;
+    MetalPoolBuf lean_bufs, lean_stats;
     MetalPoolBuf mo_out, mo_szs, mo_offs, mo_buf, func_rel_off;
     MetalPoolBuf elf_out, elf_szs, elf_offs, elf_buf, sym_map;
 
@@ -1079,6 +1138,7 @@ struct ArchDPool {
         code_arena.release(); reloc_arena.release(); bumps.release(); scratches.release();
         par_funcs.release(); par_chunks.release(); job_par_id.release(); par_ctrl.release();
         fallback_jids.release(); post_alive.release();
+        lean_bufs.release(); lean_stats.release();
         mo_out.release(); mo_szs.release(); mo_offs.release(); mo_buf.release(); func_rel_off.release();
         elf_out.release(); elf_szs.release(); elf_offs.release(); elf_buf.release(); sym_map.release();
     }
@@ -1832,22 +1892,50 @@ void gpu_run_backend_arch_d(
 
     void* d_scratches = g_arch_d_pool.scratches.ensure((size_t)num_workers * sizeof(mtl_d::FuncScratch));
 
-    // D1: Parse to Compact Micro-Op IR (with Intra-Function Parallel Splitting!)
+    // D1: Parse to Compact Micro-Op IR (Lean Fast-Path + Intra-Function Parallel Splitting!)
     t0 = now_ms();
     const bool tr_par = (getenv("GPUCC_TRACE") != nullptr);
+    const bool show_lean_stats = tr_par || (getenv("GPUCC_LEAN_STATS") != nullptr);
     const bool enable_par_split = (getenv("GPUCC_NO_PAR_SPLIT") == nullptr) && (total_funcs > 0u);
+    const bool enable_lean = (getenv("GPUCC_NO_LEAN") == nullptr) && (total_funcs > 0u);
     bool ran_par = false;
-    if (enable_par_split) {
-        uint32_t cand_n = std::min(mtl_d::PAR_MAX_FUNCS, total_funcs);
-        void* d_par_funcs     = g_arch_d_pool.par_funcs.ensure((size_t)mtl_d::PAR_MAX_FUNCS * sizeof(mtl_d::ParFuncDesc));
-        void* d_par_chunks    = g_arch_d_pool.par_chunks.ensure((size_t)mtl_d::PAR_MAX_CHUNKS * sizeof(mtl_d::ParChunkResult));
-        void* d_job_par_id    = g_arch_d_pool.job_par_id.ensure((size_t)job_alloc * sizeof(uint32_t));
-        void* d_par_ctrl      = g_arch_d_pool.par_ctrl.ensure(8u * sizeof(uint32_t));
-        void* d_fallback_jids = g_arch_d_pool.fallback_jids.ensure((size_t)mtl_d::PAR_MAX_FUNCS * sizeof(uint32_t));
-        METAL_CHECK(metal_memset(d_job_par_id, 0xFF, (size_t)job_alloc * sizeof(uint32_t)));
-        METAL_CHECK(metal_memset(d_par_ctrl,   0x00, 8u * sizeof(uint32_t)));
+    void* d_job_par_id = nullptr;
+    void* d_lean_stats = nullptr;
+    uint32_t lean_ok = 0u;
 
-        // D1a: Plan splits over largest functions
+    if (total_funcs > 0u && (enable_par_split || enable_lean)) {
+        d_job_par_id = g_arch_d_pool.job_par_id.ensure((size_t)job_alloc * sizeof(uint32_t));
+        METAL_CHECK(metal_memset(d_job_par_id, 0xFF, (size_t)job_alloc * sizeof(uint32_t)));
+    }
+    void* d_par_funcs = nullptr;
+    void* d_par_chunks = nullptr;
+    void* d_par_ctrl = nullptr;
+    void* d_fallback_jids = nullptr;
+    uint32_t cand_n = 0u;
+    if (enable_par_split) {
+        cand_n          = std::min(mtl_d::PAR_MAX_FUNCS, total_funcs);
+        d_par_funcs     = g_arch_d_pool.par_funcs.ensure((size_t)mtl_d::PAR_MAX_FUNCS * sizeof(mtl_d::ParFuncDesc));
+        d_par_chunks    = g_arch_d_pool.par_chunks.ensure((size_t)mtl_d::PAR_MAX_CHUNKS * sizeof(mtl_d::ParChunkResult));
+        d_par_ctrl      = g_arch_d_pool.par_ctrl.ensure(8u * sizeof(uint32_t));
+        d_fallback_jids = g_arch_d_pool.fallback_jids.ensure((size_t)mtl_d::PAR_MAX_FUNCS * sizeof(uint32_t));
+        METAL_CHECK(metal_memset(d_par_ctrl, 0x00, 8u * sizeof(uint32_t)));
+    }
+    void* d_lean_bufs = nullptr;
+    uint32_t lean_workers = 0u;
+    uint32_t lean_max_toks = mtl_d::LEAN_MAX_TOKS;
+    if (enable_lean) {
+        if (const char* emt = getenv("GPUCC_LEAN_MAX_TOKS")) {
+            int v = atoi(emt);
+            if (v >= 32 && v <= 4096) lean_max_toks = (uint32_t)v;
+        }
+        lean_workers = num_workers;
+        d_lean_bufs  = g_arch_d_pool.lean_bufs.ensure((size_t)lean_workers * sizeof(mtl_d::LeanWarpBuf));
+        d_lean_stats = g_arch_d_pool.lean_stats.ensure(20u * sizeof(uint32_t));
+        METAL_CHECK(metal_memset(d_lean_stats, 0x00, 20u * sizeof(uint32_t)));
+    }
+
+    // Batch D1a (k_par_plan_splits) + D1-lean (k_arch_d_parse_lean) in ONE command buffer (zero sync bubble!)
+    if (enable_par_split) {
         mtl_d::ParPlanArgs pla{};
         pla.d_ts = (uint64_t)d_ts;
         pla.d_pch_ts = (uint64_t)d_pch_ts;
@@ -1862,16 +1950,40 @@ void gpu_run_backend_arch_d(
         pla.par_min_region = 1200u;
         pla.max_par_chunks = mtl_d::PAR_MAX_CHUNKS;
         METAL_CHECK(metal_launch(lib_name, "k_par_plan_splits", cand_n, 1, pla));
-        METAL_CHECK(metal_sync());
+    }
+    if (enable_lean) {
+        mtl_d::ArchDParseLeanArgs la{};
+        la.d_ts = (uint64_t)d_ts;
+        la.d_pch_ts = (uint64_t)d_pch_ts;
+        la.d_envs = (uint64_t)d_envs;
+        la.d_jobs = (uint64_t)d_jobs;
+        la.d_sorted_job_idx = (uint64_t)d_vals_out;
+        la.d_next_lean = (uint64_t)d_lean_stats + 18ull * sizeof(uint32_t);
+        la.d_job_par_id = (uint64_t)d_job_par_id;
+        la.d_lean_bufs = (uint64_t)d_lean_bufs;
+        la.d_ir_arena = (uint64_t)d_ir_arena;
+        la.d_ir_bump = (uint64_t)d_bumps + 4ull;
+        la.d_meta = (uint64_t)d_ir_meta;
+        la.d_lean_stats = (uint64_t)d_lean_stats;
+        la.num_jobs = total_funcs;
+        la.ir_arena_cap = IR_ARENA_CAP;
+        la.max_toks = lean_max_toks;
+        la._pad = 0u;
+        METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_lean" : "k_arch_d_parse_lean", lean_workers, 1, la));
+    }
 
+    if (enable_par_split) {
         uint32_t h_ctrl[8] = {};
         METAL_CHECK(metal_memcpy(h_ctrl, d_par_ctrl, sizeof(h_ctrl), metalMemcpyDeviceToHost));
         uint32_t n_par_funcs  = std::min(h_ctrl[0], mtl_d::PAR_MAX_FUNCS);
         uint32_t n_par_chunks = std::min(h_ctrl[1], mtl_d::PAR_MAX_CHUNKS);
+        if (enable_lean) {
+            METAL_CHECK(metal_memcpy(&lean_ok, d_lean_stats, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        }
 
         if (n_par_funcs > 0u && n_par_chunks > 0u) {
             ran_par = true;
-            // D1b: Compile skeletons in parallel
+            // Batch D1b (skeletons) -> D1c (chunks + remaining unsplit/non-lean) -> D1d (stitch) with ZERO sync bubbles!
             mtl_d::ArchDParseSkelArgs sa{};
             sa.d_ts = (uint64_t)d_ts;
             sa.d_pch_ts = (uint64_t)d_pch_ts;
@@ -1885,9 +1997,7 @@ void gpu_run_backend_arch_d(
             sa.n_par_funcs = n_par_funcs;
             sa.ir_arena_cap = IR_ARENA_CAP;
             METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_skeletons" : "k_arch_d_parse_skeletons", n_par_funcs, 1, sa));
-            METAL_CHECK(metal_sync());
 
-            // D1c: Steal parallel chunks first, then all remaining unsplit functions
             mtl_d::ArchDParseChunksRestArgs cra{};
             cra.d_ts = (uint64_t)d_ts;
             cra.d_pch_ts = (uint64_t)d_pch_ts;
@@ -1908,9 +2018,7 @@ void gpu_run_backend_arch_d(
             cra.ir_arena_cap = IR_ARENA_CAP;
             cra._pad = 0u;
             METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_chunks_and_rest" : "k_arch_d_parse_chunks_and_rest", num_workers, 1, cra));
-            METAL_CHECK(metal_sync());
 
-            // D1d: Parallel stitch skeleton + chunks into contiguous IR
             mtl_d::ParStitchArgs sta{};
             sta.d_src = (uint64_t)ts.d_src;
             sta.d_envs = (uint64_t)d_envs;
@@ -1925,9 +2033,8 @@ void gpu_run_backend_arch_d(
             sta.n_par_funcs = n_par_funcs;
             sta.ir_arena_cap = IR_ARENA_CAP;
             METAL_CHECK(metal_launch(lib_name, "k_par_stitch", n_par_funcs, 128, sta));
-            METAL_CHECK(metal_sync());
 
-            // D1e: Fallback compile any aborted split functions unsplit
+            // D1e: Fallback compile any aborted split functions unsplit (metal_memcpy syncs D1b-D1d!)
             uint32_t n_fb = 0u;
             METAL_CHECK(metal_memcpy(&n_fb, (uint8_t*)d_par_ctrl + 20u, sizeof(uint32_t), metalMemcpyDeviceToHost));
             if (n_fb > mtl_d::PAR_MAX_FUNCS) n_fb = mtl_d::PAR_MAX_FUNCS;
@@ -1958,23 +2065,64 @@ void gpu_run_backend_arch_d(
     }
 
     if (!ran_par && total_funcs > 0u) {
-        mtl_d::ArchDParseToIrArgs pa{};
-        pa.d_ts = (uint64_t)d_ts;
-        pa.d_pch_ts = (uint64_t)d_pch_ts;
-        pa.d_envs = (uint64_t)d_envs;
-        pa.d_jobs = (uint64_t)d_jobs;
-        pa.d_sorted_job_idx = (uint64_t)d_vals_out;
-        pa.d_next_job = (uint64_t)d_bumps + 0ull;
-        pa.d_scratches = (uint64_t)d_scratches;
-        pa.d_ir_arena = (uint64_t)d_ir_arena;
-        pa.d_ir_bump = (uint64_t)d_bumps + 4ull;
-        pa.d_meta = (uint64_t)d_ir_meta;
-        pa.num_jobs = total_funcs;
-        pa.ir_arena_cap = IR_ARENA_CAP;
-        METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_to_ir" : "k_arch_d_parse_to_ir", num_workers, 1, pa));
-        METAL_CHECK(metal_sync());
+        if (enable_lean) {
+            if (!enable_par_split) {
+                METAL_CHECK(metal_memcpy(&lean_ok, d_lean_stats, sizeof(uint32_t), metalMemcpyDeviceToHost));
+            }
+            if (lean_ok < total_funcs) {
+                uint32_t rem = total_funcs - lean_ok;
+                uint32_t rem_w = std::min(rem, num_workers);
+                mtl_d::ArchDParseChunksRestArgs cra{};
+                cra.d_ts = (uint64_t)d_ts;
+                cra.d_pch_ts = (uint64_t)d_pch_ts;
+                cra.d_envs = (uint64_t)d_envs;
+                cra.d_jobs = (uint64_t)d_jobs;
+                cra.d_sorted_job_idx = (uint64_t)d_vals_out;
+                cra.d_job_par_id = (uint64_t)d_job_par_id;
+                cra.d_next_chunk = (uint64_t)d_bumps + 24ull;
+                cra.d_next_job = (uint64_t)d_bumps + 0ull;
+                cra.d_scratches = (uint64_t)d_scratches;
+                cra.d_ir_arena = (uint64_t)d_ir_arena;
+                cra.d_ir_bump = (uint64_t)d_bumps + 4ull;
+                cra.d_meta = (uint64_t)d_ir_meta;
+                cra.d_par_funcs = 0ull;
+                cra.d_par_chunks = 0ull;
+                cra.n_par_chunks = 0u;
+                cra.num_jobs = total_funcs;
+                cra.ir_arena_cap = IR_ARENA_CAP;
+                cra._pad = 0u;
+                METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_chunks_and_rest" : "k_arch_d_parse_chunks_and_rest", rem_w, 1, cra));
+                METAL_CHECK(metal_sync());
+            }
+        } else {
+            mtl_d::ArchDParseToIrArgs pa{};
+            pa.d_ts = (uint64_t)d_ts;
+            pa.d_pch_ts = (uint64_t)d_pch_ts;
+            pa.d_envs = (uint64_t)d_envs;
+            pa.d_jobs = (uint64_t)d_jobs;
+            pa.d_sorted_job_idx = (uint64_t)d_vals_out;
+            pa.d_next_job = (uint64_t)d_bumps + 0ull;
+            pa.d_scratches = (uint64_t)d_scratches;
+            pa.d_ir_arena = (uint64_t)d_ir_arena;
+            pa.d_ir_bump = (uint64_t)d_bumps + 4ull;
+            pa.d_meta = (uint64_t)d_ir_meta;
+            pa.num_jobs = total_funcs;
+            pa.ir_arena_cap = IR_ARENA_CAP;
+            METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_to_ir" : "k_arch_d_parse_to_ir", num_workers, 1, pa));
+            METAL_CHECK(metal_sync());
+        }
     }
     prof.gpu_func_parse_ir_ms = now_ms() - t0;
+
+    if (enable_lean && show_lean_stats) {
+        uint32_t h_ls[20] = {};
+        METAL_CHECK(metal_memcpy(h_ls, d_lean_stats, sizeof(h_ls), metalMemcpyDeviceToHost));
+        double pct = total_funcs ? (100.0 * double(h_ls[0]) / double(total_funcs)) : 0.0;
+        fprintf(stderr, "[TRACE-LEAN] compiled=%u/%u (%.1f%%) attempted=%u pre_skip=%u bails={sig:%u exp:%u norm:%u esz:%u ld:%u decl:%u lval:%u ovf:%u prim:%u sym:%u call:%u post:%u un:%u bin:%u ct:%u}\n",
+                h_ls[0], total_funcs, pct, h_ls[1], h_ls[19],
+                h_ls[3], h_ls[4], h_ls[5], h_ls[6], h_ls[7], h_ls[8], h_ls[9], h_ls[10],
+                h_ls[11], h_ls[12], h_ls[13], h_ls[14], h_ls[15], h_ls[16], h_ls[17]);
+    }
 
     {
         uint32_t ir_bump_chk = 0u;

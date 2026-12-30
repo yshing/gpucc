@@ -1115,3 +1115,13 @@ kernel void k_arch_d_lower_x86(
                        a.d_reloc_arena, a.d_reloc_bump, a.reloc_arena_cap);
     }
 }
+
+#include "gpu_parse_lean.metal.h"
+
+kernel void k_arch_d_parse_lean(
+    constant ArchDParseLeanArgs& a [[buffer(0)]],
+    uint wid [[threadgroup_position_in_grid]])
+{
+    threadgroup LeanHotTg s_hot;
+    lp_parse_worker<false>(a, wid, &s_hot);
+}

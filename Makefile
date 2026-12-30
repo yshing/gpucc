@@ -11,7 +11,8 @@ METAL_HEADERS := src/metal/metal_compat.metal.h src/metal/common_types.metal.h \
                  src/metal/gpu_x86_enc.metal.h src/metal/gpu_types.metal.h \
                  src/metal/gpu_decl_pass.metal.h src/metal/gpu_decl_kernels.metal.h \
                  src/metal/gpu_func_codegen.metal.h \
-                 src/metal/gpu_ir.metal.h src/metal/gpu_par_split.metal.h \
+                 src/metal/gpu_ir.metal.h src/metal/gpu_parse_lean.metal.h \
+                 src/metal/gpu_par_split.metal.h \
                  src/metal/gpu_elf.metal.h \
                  src/metal/gpu_arm64_enc.metal.h src/metal/gpu_arm64_lower.metal.h \
                  src/metal/gpu_macho.metal.h
