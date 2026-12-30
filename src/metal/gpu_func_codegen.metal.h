@@ -246,8 +246,6 @@ struct FuncTgCache {
     int16_t         local_hash[256];
     SymCacheEntry   sym_cache[FC_SYM_CACHE_SIZE];
     FieldCacheEntry field_cache[FC_FIELD_CACHE_SIZE];
-    FuncVmFrame     vm_stack[FC_TG_VM];
-    ExprVal         val_stack[FC_TG_VALS];
     uint32_t        cache_epoch;
     uint32_t        dev_lh_synced;
 
@@ -584,34 +582,27 @@ struct FuncCompilerT {
 
     inline void vm_push(const FuncVmFrame fr) {
         if (vm_sp < FC_MAX_VM) {
-            if (UseTgCache && vm_sp < FC_TG_VM) tg->vm_stack[vm_sp] = fr;
-            else sc->vm_stack[vm_sp] = fr;
-            vm_sp++;
+            sc->vm_stack[vm_sp++] = fr;
         } else {
             err_code = -10;
         }
     }
     inline FuncVmFrame vm_pop() {
-        vm_sp--;
-        return (UseTgCache && vm_sp < FC_TG_VM) ? tg->vm_stack[vm_sp] : sc->vm_stack[vm_sp];
+        return sc->vm_stack[--vm_sp];
     }
     inline void val_push(const ExprVal ev) {
         if (val_sp < FC_MAX_VALS) {
-            if (UseTgCache && val_sp < FC_TG_VALS) tg->val_stack[val_sp] = ev;
-            else sc->val_stack[val_sp] = ev;
-            val_sp++;
+            sc->val_stack[val_sp++] = ev;
         } else {
             err_code = -11;
         }
     }
     inline ExprVal val_pop() {
         if (val_sp == 0u) return ExprVal{TID_I32, 0u, 0u, 0u, 0u};
-        val_sp--;
-        return (UseTgCache && val_sp < FC_TG_VALS) ? tg->val_stack[val_sp] : sc->val_stack[val_sp];
+        return sc->val_stack[--val_sp];
     }
     inline ExprVal val_top() const {
-        uint32_t i = val_sp - 1u;
-        return (UseTgCache && i < FC_TG_VALS) ? tg->val_stack[i] : sc->val_stack[i];
+        return sc->val_stack[val_sp - 1u];
     }
 
     inline int32_t find_global_sym_cached(uint64_t h, device const char* nm, uint32_t nl) const {

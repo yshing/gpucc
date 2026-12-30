@@ -467,6 +467,9 @@ metalError_t metal_dispatch(
             c.active_cb = [c.queue commandBuffer];
             c.active_enc = [c.active_cb computeCommandEncoder];
             c.active_pso = nil;
+        } else if (!c.active_enc) {
+            c.active_enc = [c.active_cb computeCommandEncoder];
+            c.active_pso = nil;
         }
         if (c.active_pso != pso) {
             [c.active_enc setComputePipelineState:pso];
@@ -494,6 +497,43 @@ metalError_t metal_sync(void) {
 
 metalError_t metal_begin_batch(void) { return metalSuccess; }
 metalError_t metal_end_batch(void) { return metal_sync(); }
+
+metalError_t metal_begin_concurrent(void) {
+    MetalCtx& c = ctx();
+    std::lock_guard<std::mutex> lk(c.mutex);
+    init_locked(c);
+    @autoreleasepool {
+        commit_rset_if_dirty_locked(c);
+        if (c.active_enc) {
+            [c.active_enc endEncoding];
+            c.active_enc = nil;
+            c.active_pso = nil;
+        }
+        if (!c.active_cb) {
+            c.active_cb = [c.queue commandBuffer];
+        }
+        c.active_enc = [c.active_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        c.active_pso = nil;
+    }
+    return metalSuccess;
+}
+
+metalError_t metal_end_concurrent(void) {
+    MetalCtx& c = ctx();
+    std::lock_guard<std::mutex> lk(c.mutex);
+    if (!c.initialized) return metalSuccess;
+    @autoreleasepool {
+        if (c.active_enc) {
+            [c.active_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [c.active_enc endEncoding];
+            c.active_enc = nil;
+            c.active_pso = nil;
+        }
+    }
+    // Residency-set gpuAddress pointers bypass Metal's automatic hazard tracker;
+    // drain the concurrent CB before starting dependent work (~0.05 ms).
+    return sync_locked(c);
+}
 
 metalError_t metal_event_create(MetalEvent* ev) {
     if (ev) ev->timestamp_ms = 0.0;

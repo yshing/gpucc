@@ -176,8 +176,7 @@ struct ParPlanArgs {
 
 kernel void k_par_plan_splits(
     constant ParPlanArgs& a [[buffer(0)]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint bid [[threadgroup_position_in_grid]])
 {
     threadgroup uint32_t s_cs[1024];
     threadgroup uint32_t s_ce[1024];
@@ -185,7 +184,7 @@ kernel void k_par_plan_splits(
     threadgroup uint32_t s_if_ce[512];
     threadgroup uint8_t  s_fl[1024];
 
-    if (tid != 0u || bid >= a.cand_n) return;
+    if (bid >= a.cand_n) return;
 
     uint32_t jid = a.d_sorted_job_idx ? a.d_sorted_job_idx[bid] : bid;
     FuncJob fj = a.d_jobs[jid];

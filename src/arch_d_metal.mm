@@ -2000,24 +2000,11 @@ void gpu_run_backend_arch_d(
         METAL_CHECK(metal_memset(d_lean_stats, 0x00, 20u * sizeof(uint32_t)));
     }
 
-    // Batch D1a (k_par_plan_splits) + D1-lean (k_arch_d_parse_lean) in ONE command buffer (zero sync bubble!)
-    if (enable_par_split) {
-        mtl_d::ParPlanArgs pla{};
-        pla.d_ts = (uint64_t)d_ts;
-        pla.d_pch_ts = (uint64_t)d_pch_ts;
-        pla.d_jobs = (uint64_t)d_jobs;
-        pla.d_sorted_job_idx = (uint64_t)d_vals_out;
-        pla.d_par_funcs = (uint64_t)d_par_funcs;
-        pla.d_par_chunks = (uint64_t)d_par_chunks;
-        pla.d_job_par_id = (uint64_t)d_job_par_id;
-        pla.d_par_ctrl = (uint64_t)d_par_ctrl;
-        pla.cand_n = cand_n;
-        pla.par_min_toks = 2000u;
-        pla.par_min_region = 1200u;
-        pla.max_par_chunks = mtl_d::PAR_MAX_CHUNKS;
-        METAL_CHECK(metal_launch(lib_name, "k_par_plan_splits", cand_n, 1, pla));
-    }
-    if (enable_lean) {
+    double d1_plan_ms = 0.0, d1_skel_lean_ms = 0.0, d1_chunks_ms = 0.0, d1_stitch_ms = 0.0, d1_fb_ms = 0.0;
+    bool launched_lean = false;
+    auto launch_lean = [&]() {
+        if (!enable_lean || launched_lean) return;
+        launched_lean = true;
         mtl_d::ArchDParseLeanArgs la{};
         la.d_ts = (uint64_t)d_ts;
         la.d_pch_ts = (uint64_t)d_pch_ts;
@@ -2036,20 +2023,35 @@ void gpu_run_backend_arch_d(
         la.max_toks = lean_max_toks;
         la._pad = 0u;
         METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_lean" : "k_arch_d_parse_lean", lean_workers, 1, la));
-    }
+    };
 
     if (enable_par_split) {
+        double tp0 = now_ms();
+        mtl_d::ParPlanArgs pla{};
+        pla.d_ts = (uint64_t)d_ts;
+        pla.d_pch_ts = (uint64_t)d_pch_ts;
+        pla.d_jobs = (uint64_t)d_jobs;
+        pla.d_sorted_job_idx = (uint64_t)d_vals_out;
+        pla.d_par_funcs = (uint64_t)d_par_funcs;
+        pla.d_par_chunks = (uint64_t)d_par_chunks;
+        pla.d_job_par_id = (uint64_t)d_job_par_id;
+        pla.d_par_ctrl = (uint64_t)d_par_ctrl;
+        pla.cand_n = cand_n;
+        pla.par_min_toks = 2000u;
+        pla.par_min_region = 1200u;
+        pla.max_par_chunks = mtl_d::PAR_MAX_CHUNKS;
+        METAL_CHECK(metal_launch(lib_name, "k_par_plan_splits", cand_n, 1, pla));
+
         uint32_t h_ctrl[8] = {};
         METAL_CHECK(metal_memcpy(h_ctrl, d_par_ctrl, sizeof(h_ctrl), metalMemcpyDeviceToHost));
+        if (tr_par) d1_plan_ms = now_ms() - tp0;
         uint32_t n_par_funcs  = std::min(h_ctrl[0], mtl_d::PAR_MAX_FUNCS);
         uint32_t n_par_chunks = std::min(h_ctrl[1], mtl_d::PAR_MAX_CHUNKS);
-        if (enable_lean) {
-            METAL_CHECK(metal_memcpy(&lean_ok, d_lean_stats, sizeof(uint32_t), metalMemcpyDeviceToHost));
-        }
 
         if (n_par_funcs > 0u && n_par_chunks > 0u) {
             ran_par = true;
-            // Batch D1b (skeletons) -> D1c (chunks + remaining unsplit/non-lean) -> D1d (stitch) with ZERO sync bubbles!
+            // Overlap D1b (skeletons, n_par_funcs TGs) + D1-lean (disjoint non-split jobs) in ONE concurrent encoder!
+            double ts0 = now_ms();
             mtl_d::ArchDParseSkelArgs sa{};
             sa.d_ts = (uint64_t)d_ts;
             sa.d_pch_ts = (uint64_t)d_pch_ts;
@@ -2062,8 +2064,21 @@ void gpu_run_backend_arch_d(
             sa.d_par_funcs = (uint64_t)d_par_funcs;
             sa.n_par_funcs = n_par_funcs;
             sa.ir_arena_cap = IR_ARENA_CAP;
-            METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_skeletons" : "k_arch_d_parse_skeletons", n_par_funcs, 1, sa));
+            if (enable_lean) {
+                METAL_CHECK(metal_begin_concurrent());
+                METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_skeletons" : "k_arch_d_parse_skeletons", n_par_funcs, 1, sa));
+                launch_lean();
+                METAL_CHECK(metal_end_concurrent());
+            } else {
+                METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_skeletons" : "k_arch_d_parse_skeletons", n_par_funcs, 1, sa));
+            }
+            if (tr_par) {
+                METAL_CHECK(metal_sync());
+                d1_skel_lean_ms = now_ms() - ts0;
+            }
 
+            // Fresh serial encoder barrier guarantees skeletons + lean complete before chunks_and_rest (ZERO CPU sync!)
+            double tc0 = now_ms();
             mtl_d::ArchDParseChunksRestArgs cra{};
             cra.d_ts = (uint64_t)d_ts;
             cra.d_pch_ts = (uint64_t)d_pch_ts;
@@ -2084,7 +2099,12 @@ void gpu_run_backend_arch_d(
             cra.ir_arena_cap = IR_ARENA_CAP;
             cra._pad = 0u;
             METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_chunks_and_rest" : "k_arch_d_parse_chunks_and_rest", num_workers, 1, cra));
+            if (tr_par) {
+                METAL_CHECK(metal_sync());
+                d1_chunks_ms = now_ms() - tc0;
+            }
 
+            double tst0 = now_ms();
             mtl_d::ParStitchArgs sta{};
             sta.d_src = (uint64_t)ts.d_src;
             sta.d_envs = (uint64_t)d_envs;
@@ -2103,8 +2123,10 @@ void gpu_run_backend_arch_d(
             // D1e: Fallback compile any aborted split functions unsplit (metal_memcpy syncs D1b-D1d!)
             uint32_t n_fb = 0u;
             METAL_CHECK(metal_memcpy(&n_fb, (uint8_t*)d_par_ctrl + 20u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+            if (tr_par) d1_stitch_ms = now_ms() - tst0;
             if (n_fb > mtl_d::PAR_MAX_FUNCS) n_fb = mtl_d::PAR_MAX_FUNCS;
             if (n_fb > 0u) {
+                double tfb0 = now_ms();
                 mtl_d::ArchDParseFallbackArgs fba{};
                 fba.d_ts = (uint64_t)d_ts;
                 fba.d_pch_ts = (uint64_t)d_pch_ts;
@@ -2119,11 +2141,13 @@ void gpu_run_backend_arch_d(
                 fba.ir_arena_cap = IR_ARENA_CAP;
                 METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_fallback" : "k_arch_d_parse_fallback", n_fb, 1, fba));
                 METAL_CHECK(metal_sync());
+                if (tr_par) d1_fb_ms = now_ms() - tfb0;
             }
 
             if (tr_par) {
-                fprintf(stderr, "[TRACE-PAR] funcs=%u chunks=%u (sw=%u if=%u seq=%u) fb=%u\n",
-                        n_par_funcs, n_par_chunks, h_ctrl[2], h_ctrl[3], h_ctrl[4], n_fb);
+                fprintf(stderr, "[TRACE-PAR] funcs=%u chunks=%u (sw=%u if=%u seq=%u) fb=%u | plan=%.2fms skel+lean=%.2fms chunks=%.2fms stitch=%.2fms fb=%.2fms\n",
+                        n_par_funcs, n_par_chunks, h_ctrl[2], h_ctrl[3], h_ctrl[4], n_fb,
+                        d1_plan_ms, d1_skel_lean_ms, d1_chunks_ms, d1_stitch_ms, d1_fb_ms);
             }
         } else if (tr_par) {
             fprintf(stderr, "[TRACE-PAR] funcs=0 chunks=0\n");
@@ -2132,9 +2156,8 @@ void gpu_run_backend_arch_d(
 
     if (!ran_par && total_funcs > 0u) {
         if (enable_lean) {
-            if (!enable_par_split) {
-                METAL_CHECK(metal_memcpy(&lean_ok, d_lean_stats, sizeof(uint32_t), metalMemcpyDeviceToHost));
-            }
+            launch_lean();
+            METAL_CHECK(metal_memcpy(&lean_ok, d_lean_stats, sizeof(uint32_t), metalMemcpyDeviceToHost));
             if (lean_ok < total_funcs) {
                 uint32_t rem = total_funcs - lean_ok;
                 uint32_t rem_w = std::min(rem, num_workers);

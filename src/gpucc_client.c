@@ -25,6 +25,10 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_NO_INPROC_ASM",
     "GPUCC_NO_TAIL_SCHED",
     "GPUCC_DISK_THREADS",
+    "GPUCC_NO_LEAN",
+    "GPUCC_NO_PAR_SPLIT",
+    "GPUCC_LEAN_STATS",
+    "GPUCC_LEAN_MAX_TOKS",
 #ifdef __APPLE__
     "GPUCC_SYSROOT",
     "GPUCC_LINKER",

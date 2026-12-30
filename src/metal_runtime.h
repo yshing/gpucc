@@ -65,6 +65,8 @@ metalError_t metal_dispatch(
 metalError_t metal_sync(void);
 metalError_t metal_begin_batch(void);
 metalError_t metal_end_batch(void);
+metalError_t metal_begin_concurrent(void);
+metalError_t metal_end_concurrent(void);
 
 // Events / timing
 metalError_t metal_event_create(MetalEvent* ev);

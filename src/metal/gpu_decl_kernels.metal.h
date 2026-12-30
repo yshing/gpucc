@@ -75,11 +75,10 @@ struct DeclPassArgs {
 
 kernel void k_decl_pass(
     constant DeclPassArgs& a [[buffer(0)]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint bid [[threadgroup_position_in_grid]])
 {
     threadgroup DeclHotCacheTG s_hot;
-    if (tid != 0u || bid >= a.num_tus) return;
+    if (bid >= a.num_tus) return;
     for (uint32_t i = 0u; i < DHC_TG_SYM_CAP; i++) s_hot.sym_meta[i] = 0u;
     for (uint32_t i = 0u; i < DHC_TG_TAG_CAP; i++) s_hot.tag_len[i]  = 0u;
     uint32_t tu = a.d_tu_order ? a.d_tu_order[bid] : bid;

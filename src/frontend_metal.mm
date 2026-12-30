@@ -1327,7 +1327,7 @@ static void run_metal_preprocessor(
                     d_defs, d_vparams, d_vmd_text, d_pool_cnt + 0, d_predef_ids, d_pool_cnt + 3,
                     active_pch_tm, active_pch_tm ? d_tu_pch_id : nullptr,
                     num_tus, MAX_DEFS};
-    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", num_tus, 128u, p1a));
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", num_tus, 1u, p1a));
     METAL_CHECK(metal_sync());
     if (save_as_pchs && num_tus > 0u) {
         save_metal_pch_tumems(d_tumems, num_tus, ONCE_WORDS, MAX_VERS);
@@ -1898,7 +1898,7 @@ void gpu_pp_refresh_pch_states(
                     g_pp_cache.d_defs, g_pp_cache.d_vparams, g_pp_cache.d_vmd_text,
                     g_pp_cache.d_pool_cnt + 0, g_pp_cache.d_predef_ids, g_pp_cache.d_pool_cnt + 3,
                     nullptr, nullptr, K, g_pp_cache.max_defs};
-    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", K, 128u, p1a));
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", K, 1u, p1a));
     METAL_CHECK(metal_sync());
     save_metal_pch_tumems(d_tumems, K, ONCE_WORDS, MAX_VERS);
 

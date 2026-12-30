@@ -4299,11 +4299,10 @@ struct PpPass1Args {
 
 kernel void k_pp_tu_skeleton(
     constant PpPass1Args& a [[buffer(0)]],
-    uint tu [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint tu [[threadgroup_position_in_grid]])
 {
-    threadgroup uint32_t s_bloom[PP_BLOOM_WORDS];   // 8 KB
-    threadgroup uint16_t s_hash_head[PP_HASH_CAP];  // 16 KB (total 24 KB <= 32 KB)
+    alignas(16) threadgroup uint32_t s_bloom[PP_BLOOM_WORDS];   // 8 KB
+    alignas(16) threadgroup uint16_t s_hash_head[PP_HASH_CAP];  // 16 KB (total 24 KB <= 32 KB)
 
     if (tu >= a.num_tus) return;
     device PpTuMem& tm = a.d_tumems[tu];
@@ -4311,24 +4310,27 @@ kernel void k_pp_tu_skeleton(
     int8_t pid = (a.d_tu_pch_id != nullptr && a.d_pch_tumems != nullptr) ? a.d_tu_pch_id[tu] : int8_t(-1);
     if (pid >= 0) {
         device const PpTuMem& psrc = a.d_pch_tumems[(uint32_t)pid];
-        for (uint32_t i = tid; i < PP_HASH_CAP; i += 128u) {
-            uint16_t hv = psrc.hash_head[i];
-            s_hash_head[i] = hv;
-            tm.hash_head[i] = hv;
+        device const uint4* psrc_h4 = (device const uint4*)psrc.hash_head;
+        device uint4* tm_h4         = (device uint4*)tm.hash_head;
+        threadgroup uint4* s_h4     = (threadgroup uint4*)s_hash_head;
+        for (uint32_t i = 0u; i < (PP_HASH_CAP / 8u); i++) {
+            uint4 hv = psrc_h4[i];
+            s_h4[i] = hv;
+            tm_h4[i] = hv;
         }
-        for (uint32_t i = tid; i < PP_BLOOM_WORDS; i += 128u) {
-            uint32_t bv = psrc.bloom[i];
-            s_bloom[i] = bv;
-            tm.bloom[i] = bv;
+        device const uint4* psrc_b4 = (device const uint4*)psrc.bloom;
+        device uint4* tm_b4         = (device uint4*)tm.bloom;
+        threadgroup uint4* s_b4     = (threadgroup uint4*)s_bloom;
+        for (uint32_t i = 0u; i < (PP_BLOOM_WORDS / 4u); i++) {
+            uint4 bv = psrc_b4[i];
+            s_b4[i] = bv;
+            tm_b4[i] = bv;
         }
         uint32_t cow = (psrc.once_words < tm.once_words) ? psrc.once_words : tm.once_words;
-        for (uint32_t i = tid; i < cow; i += 128u) tm.once_bits[i] = psrc.once_bits[i];
-        for (uint32_t i = cow + tid; i < tm.once_words; i += 128u) tm.once_bits[i] = 0u;
+        for (uint32_t i = 0u; i < cow; i++) tm.once_bits[i] = psrc.once_bits[i];
+        for (uint32_t i = cow; i < tm.once_words; i++) tm.once_bits[i] = 0u;
         uint32_t cnv = (psrc.num_vers < tm.max_vers) ? psrc.num_vers : tm.max_vers;
-        for (uint32_t i = tid; i < cnv; i += 128u) tm.vers[i] = psrc.vers[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid != 0u) return;
+        for (uint32_t i = 0u; i < cnv; i++) tm.vers[i] = psrc.vers[i];
 
         device PpWorkerScratch& ws = a.d_ws[tu];
         tm.num_vers = cnv;
@@ -4353,18 +4355,21 @@ kernel void k_pp_tu_skeleton(
         return;
     }
 
-    for (uint32_t i = tid; i < PP_HASH_CAP; i += 128u) {
-        s_hash_head[i] = PP_HASH_EMPTY;
-        tm.hash_head[i] = PP_HASH_EMPTY;
+    const uint4 empty4 = uint4(0xFFFFFFFFu);
+    device uint4* tm_h4     = (device uint4*)tm.hash_head;
+    threadgroup uint4* s_h4 = (threadgroup uint4*)s_hash_head;
+    for (uint32_t i = 0u; i < (PP_HASH_CAP / 8u); i++) {
+        s_h4[i] = empty4;
+        tm_h4[i] = empty4;
     }
-    for (uint32_t i = tid; i < PP_BLOOM_WORDS; i += 128u) {
-        s_bloom[i] = 0u;
-        tm.bloom[i] = 0u;
+    const uint4 zero4 = uint4(0u);
+    device uint4* tm_b4     = (device uint4*)tm.bloom;
+    threadgroup uint4* s_b4 = (threadgroup uint4*)s_bloom;
+    for (uint32_t i = 0u; i < (PP_BLOOM_WORDS / 4u); i++) {
+        s_b4[i] = zero4;
+        tm_b4[i] = zero4;
     }
-    for (uint32_t i = tid; i < tm.once_words; i += 128u) tm.once_bits[i] = 0u;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid != 0u) return;
+    for (uint32_t i = 0u; i < tm.once_words; i++) tm.once_bits[i] = 0u;
 
     device PpWorkerScratch& ws = a.d_ws[tu];
     tm.num_vers = 0u;

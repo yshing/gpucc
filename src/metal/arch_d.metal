@@ -718,11 +718,10 @@ struct ArchDParseSkelArgs {
 
 kernel void k_arch_d_parse_skeletons(
     constant ArchDParseSkelArgs& a [[buffer(0)]],
-    uint pfid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint pfid [[threadgroup_position_in_grid]])
 {
     threadgroup FuncTgCache s_tg;
-    if (tid != 0u || pfid >= a.n_par_funcs) return;
+    if (pfid >= a.n_par_funcs) return;
     s_tg.init();
     device ParFuncDesc& pd = a.d_par_funcs[pfid];
     uint32_t jid = pd.jid;
@@ -793,11 +792,9 @@ struct ArchDParseChunksRestArgs {
 
 kernel void k_arch_d_parse_chunks_and_rest(
     constant ArchDParseChunksRestArgs& a [[buffer(0)]],
-    uint wid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint wid [[threadgroup_position_in_grid]])
 {
     threadgroup FuncTgCache s_tg;
-    if (tid != 0u) return;
     s_tg.init();
     device FuncScratch* my_sc = &a.d_scratches[wid];
 
@@ -908,11 +905,10 @@ struct ArchDParseFallbackArgs {
 
 kernel void k_arch_d_parse_fallback(
     constant ArchDParseFallbackArgs& a [[buffer(0)]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
+    uint bid [[threadgroup_position_in_grid]])
 {
     threadgroup FuncTgCache s_tg;
-    if (tid != 0u || bid >= a.n_fb) return;
+    if (bid >= a.n_fb) return;
     s_tg.init();
     uint32_t jid = a.d_fallback_jids[bid];
     device FuncJob& fj = a.d_jobs[jid];
