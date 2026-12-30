@@ -518,7 +518,7 @@ inline bool pp_arg_might_expand(device const PpTuMem& tm, device const char* s, 
     return false;
 }
 
-inline uint32_t pp_substitute_func_call(
+GPUCC_NOINLINE uint32_t pp_substitute_func_call(
     device const PpTuMem& tm,
     thread const PpSharedPool& pool,
     device const PpPendingCall& pc,
@@ -710,7 +710,27 @@ inline uint32_t pp_substitute_func_call(
 // ============================================================
 // Iterative Macro Expander (C99 §6.10.3 exact, ZERO recursion!)
 // ============================================================
-inline uint32_t pp_expand_iterative(
+GPUCC_NOINLINE uint32_t pp_emit_gpucc_stem(
+    device const VfsFileEntry* d_files, device const char* d_paths, uint32_t num_files,
+    uint32_t file_id, device char* out, uint32_t opos, uint32_t cap)
+{
+    if (opos < cap) out[opos++] = '"';
+    if (file_id < num_files) {
+        VfsFileEntry fe = d_files[file_id];
+        device const char* fp = d_paths + fe.path_off;
+        uint32_t s0 = 0u, e0 = fe.path_len;
+        for (uint32_t q = 0u; q < fe.path_len; q++) if (fp[q] == '/') s0 = q + 1u;
+        for (uint32_t q = fe.path_len; q > s0; q--) if (fp[q - 1u] == '.') { e0 = q - 1u; break; }
+        for (uint32_t q = s0; q < e0 && opos + 1u < cap; q++) {
+            char fc = fp[q];
+            out[opos++] = (fc == '-') ? '_' : fc;
+        }
+    }
+    if (opos < cap) out[opos++] = '"';
+    return opos;
+}
+
+GPUCC_NOINLINE uint32_t pp_expand_iterative(
     device const PpTuMem& tm,
     thread const PpSharedPool& pool,
     thread const GpuVfs& vfs,
@@ -919,6 +939,11 @@ inline uint32_t pp_expand_iterative(
                         }
                     }
                     if (cur_opos < cur_cap) cur_out[cur_opos++] = '"';
+                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    continue;
+                }
+                if (id_l == 14u && dev_streq_cstr(cur_s + id_s, 14u, "__GPUCC_STEM__")) {
+                    cur_opos = pp_emit_gpucc_stem(vfs.d_files, vfs.d_paths, vfs.num_files, file_id, cur_out, cur_opos, cur_cap);
                     fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
                     continue;
                 }
@@ -1303,7 +1328,7 @@ inline bool pp_if_apply_top(
     return true;
 }
 
-inline int64_t pp_eval_if_expr(
+GPUCC_NOINLINE int64_t pp_eval_if_expr(
     device const PpTuMem& tm,
     thread const PpSharedPool& pool,
     thread const GpuVfs& vfs,
@@ -1384,7 +1409,8 @@ inline int64_t pp_eval_if_expr(
                     uint32_t ml = p - ms;
                     if (par) { while (p < n && is_space_ch((uchar)s[p])) p++; if (p < n && s[p] == ')') p++; }
                     bool is_def = (ml > 0u && pp_find_macro(tm, pool, s + ms, ml, mh ? mh : 1ull, tm.epoch) >= 0) ||
-                                  (ml == 8u && (dev_streq_cstr(s + ms, 8u, "__LINE__") || dev_streq_cstr(s + ms, 8u, "__FILE__")));
+                                  (ml == 8u && (dev_streq_cstr(s + ms, 8u, "__LINE__") || dev_streq_cstr(s + ms, 8u, "__FILE__"))) ||
+                                  (ml == 14u && dev_streq_cstr(s + ms, 14u, "__GPUCC_STEM__"));
                     if (vsp < 48) { vals[vsp] = is_def ? 1 : 0; isu[vsp] = 0u; vsp++; }
                     expect_val = false;
                     continue;
@@ -1933,7 +1959,8 @@ inline bool pp_eval_if_fast(
                         p++;
                     }
                     bool is_def = (pp_find_macro_tg(tm, pool, s_bloom, s_hash_head, s + ms, ml, mh ? mh : 1ull, epoch) >= 0) ||
-                                  (ml == 8u && (dev_streq_cstr(s + ms, 8u, "__LINE__") || dev_streq_cstr(s + ms, 8u, "__FILE__")));
+                                  (ml == 8u && (dev_streq_cstr(s + ms, 8u, "__LINE__") || dev_streq_cstr(s + ms, 8u, "__FILE__"))) ||
+                                  (ml == 14u && dev_streq_cstr(s + ms, 14u, "__GPUCC_STEM__"));
                     if (vsp >= 48) return false;
                     vals[vsp] = is_def ? 1 : 0; isu[vsp] = 0u; vsp++;
                     expect_val = false;
@@ -1944,7 +1971,8 @@ inline bool pp_eval_if_fast(
                     while (lp < n && is_space_ch((uchar)s[lp])) lp++;
                     if ((lp < n && s[lp] == '(') ||
                         (nl == 8u && (dev_streq_cstr(s + ns, 8u, "__LINE__") || dev_streq_cstr(s + ns, 8u, "__FILE__"))) ||
-                        (nl == 11u && dev_streq_cstr(s + ns, 11u, "__COUNTER__"))) {
+                        (nl == 11u && dev_streq_cstr(s + ns, 11u, "__COUNTER__")) ||
+                        (nl == 14u && dev_streq_cstr(s + ns, 14u, "__GPUCC_STEM__"))) {
                         return false;
                     }
                 }
@@ -3676,20 +3704,17 @@ kernel void k_pp_tu_skeleton(
     }
 
     GpuVfs local_vfs = a.vfs;
-    // 2. Process -include forced headers
-    for (uint32_t k = 0u; k < local_vfs.num_force_inc; k++) {
-        int32_t ffid = local_vfs.force_inc_fids[k];
-        if (ffid >= 0 && (uint32_t)ffid < local_vfs.num_files) {
-            pp_process_file_stream(tm, pool, s_bloom, s_hash_head, local_vfs, a.d_dirs, a.d_file_index, tu, ffid, ws);
+    // 2. Process -include forced headers followed by the TU source file (single call site!)
+    uint32_t total_steps = local_vfs.num_force_inc + 1u;
+    for (uint32_t step = 0u; step < total_steps; step++) {
+        int32_t cfid = (step < local_vfs.num_force_inc)
+                       ? local_vfs.force_inc_fids[step]
+                       : a.d_tus[tu].vfs_file_id;
+        if (cfid >= 0 && (uint32_t)cfid < local_vfs.num_files) {
+            pp_process_file_stream(tm, pool, s_bloom, s_hash_head, local_vfs, a.d_dirs, a.d_file_index, tu, cfid, ws);
+        } else if (step == local_vfs.num_force_inc) {
+            tm.err_code = 1;
         }
-    }
-
-    // 3. Process the TU source file itself
-    int32_t fid = a.d_tus[tu].vfs_file_id;
-    if (fid >= 0 && (uint32_t)fid < local_vfs.num_files) {
-        pp_process_file_stream(tm, pool, s_bloom, s_hash_head, local_vfs, a.d_dirs, a.d_file_index, tu, fid, ws);
-    } else {
-        tm.err_code = 1;
     }
 
     if (tm.err_code != 0) a.d_tus[tu].error_code = tm.err_code;

@@ -350,6 +350,32 @@ struct AsmScratch {
     uint8_t  pad[3];
 };
 
+struct InlineCallFrame {
+    uint32_t saved_pos;
+    uint32_t saved_end;
+    uint32_t saved_ret_tid;
+    uint32_t saved_ret_base;
+    uint32_t saved_fn_lbase;
+    uint32_t saved_inline_id;
+    int32_t  saved_sret;
+    uint32_t callee_tid;
+    uint32_t callee_rtid;
+    uint32_t callee_bs;
+    uint32_t callee_be;
+    uint32_t nparams;
+    uint32_t nargs;
+    uint32_t cur_arg;
+    uint32_t pstart;
+    uint32_t pad0;
+    uint32_t arg_s[16];
+    uint32_t arg_e[16];
+    int32_t  pslot[16];
+    uint32_t ptids[16];
+    int64_t  pcval[16];
+    int32_t  pksym[16];
+    uint8_t  pknown[16];
+};
+
 struct FuncScratch {
     int16_t           local_hash[256];
     uint32_t          scope_base[64];
@@ -371,6 +397,7 @@ struct FuncScratch {
     CallState         call_stack[16];
     DeclScratch       dscr;
     AsmScratch        asm_st;
+    InlineCallFrame   inline_stack[6];
 };
 
 struct IrOp {
@@ -536,6 +563,14 @@ struct ArchDParseChunksRestArgs {
     uint32_t num_jobs;
     uint32_t ir_arena_cap;
     uint32_t _pad;
+};
+
+struct ClassifyInlinesArgs {
+    uint64_t d_ts;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint32_t num_jobs;
+    uint32_t pad;
 };
 
 struct ArchDParseFallbackArgs {
@@ -1272,6 +1307,17 @@ void gpu_run_backend_arch_d(
     }
     METAL_CHECK(metal_sync());
     prof.gpu_func_sort_ms = now_ms() - t0;
+
+    if (!is_arm64 && (compile_flags & CF_KERNEL_MODEL) != 0u && total_funcs > 0u) {
+        mtl_d::ClassifyInlinesArgs cia{};
+        cia.d_ts = (uint64_t)d_ts;
+        cia.d_envs = (uint64_t)d_envs;
+        cia.d_jobs = (uint64_t)d_jobs;
+        cia.num_jobs = total_funcs;
+        cia.pad = 0u;
+        METAL_CHECK(metal_launch(lib_name, "k_arch_d_classify_inlines", (total_funcs + 127u) / 128u, 128, cia));
+        METAL_CHECK(metal_sync());
+    }
 
     metal_free(d_raw_jobs); metal_free(d_fcnt); metal_free(d_foff); metal_free(d_decl_scratches);
     metal_free(d_keys_in); metal_free(d_keys_out); metal_free(d_vals_in);

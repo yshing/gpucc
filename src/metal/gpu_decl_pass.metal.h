@@ -450,6 +450,20 @@ GPUCC_NOINLINE void skip_gnu_attrs(
                                     if (tk == TK_LPAREN) d2++; else if (tk == TK_RPAREN) d2--;
                                 }
                             }
+                        } else if (attr && (dev_streq_cstr(an, alen, "cleanup") || dev_streq_cstr(an, alen, "__cleanup__"))) {
+                            if (cur.match(TK_LPAREN)) {
+                                if (cur.kind() == TK_IDENT) {
+                                    attr->cleanup_hash = cur.tok_val();
+                                    attr->cleanup_off  = cur.tok_off();
+                                    attr->cleanup_len  = cur.tok_len();
+                                    cur.pos++;
+                                }
+                                int d2 = 1;
+                                while (cur.pos < cur.end && d2 > 0) {
+                                    uint8_t tk = cur.kinds[cur.pos++];
+                                    if (tk == TK_LPAREN) d2++; else if (tk == TK_RPAREN) d2--;
+                                }
+                            }
                         } else if (attr && (dev_streq_cstr(an, alen, "mode") || dev_streq_cstr(an, alen, "__mode__"))) {
                             if (cur.match(TK_LPAREN)) {
                                 if (cur.kind() == TK_IDENT) {
@@ -961,20 +975,33 @@ GPUCC_NOINLINE int64_t eval_const_expr_iter(
             }
             if (k == TK_IDENT) {
                 int64_t iv = 0;
+                bool matched_inl2 = false;
                 if (ltabs) {
                     int32_t lv = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
-                    if (lv >= 0 && ltabs->locals[lv].kind == 3u) iv = ltabs->locals[lv].enum_val;
-                    else if (lv >= 0 && ltabs->locals[lv].known_kind == 1u) iv = ltabs->locals[lv].enum_val;
-                    else {
+                    if (lv >= 0 && (ltabs->locals[lv].kind == 3u || ltabs->locals[lv].known_kind == 1u)) {
+                        iv = ltabs->locals[lv].enum_val;
+                    } else {
                         int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
                         if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) iv = env.syms[sid].val;
+                        else if (sid >= 0 && env.syms[sid].kind == SYM_FUNC && env.syms[sid].is_inline_asm == 2u && cur.kind(1u) == TK_LPAREN) {
+                            uint64_t uv = ((uint64_t)env.syms[sid].body_end << 32) | (uint64_t)env.syms[sid].body_start;
+                            iv = (int64_t)uv;
+                            matched_inl2 = true;
+                        }
                     }
                 } else {
                     int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
                     if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) iv = env.syms[sid].val;
+                    else if (sid >= 0 && env.syms[sid].kind == SYM_FUNC && env.syms[sid].is_inline_asm == 2u && cur.kind(1u) == TK_LPAREN) {
+                        uint64_t uv = ((uint64_t)env.syms[sid].body_end << 32) | (uint64_t)env.syms[sid].body_start;
+                        iv = (int64_t)uv;
+                        matched_inl2 = true;
+                    }
                 }
                 if (vsp < 48) { vals[vsp] = iv; vct[vsp] = 0u; vsp++; }
-                cur.pos++; expect_val = false; continue;
+                cur.pos++;
+                if (matched_inl2 && cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                expect_val = false; continue;
             }
             break;
         }
@@ -2782,6 +2809,217 @@ GPUCC_NOINLINE bool try_defer_func_decl(
 // ============================================================
 // Top-Level TU Declaration Pass (single thread per TU, ZERO recursion!)
 // ============================================================
+// Fast native GPU handlers for Linux 6.12 EXPORT_SYMBOL* and .initcall* file-scope asm(...)!
+static inline void asm_sec_skip_ws(device const char* txt, uint32_t len, thread uint32_t& p) {
+    while (p < len && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\n' || txt[p] == '\r')) p++;
+}
+static inline void asm_sec_skip_sep(device const char* txt, uint32_t len, thread uint32_t& p) {
+    while (p < len && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\n' || txt[p] == '\r' || txt[p] == ';')) p++;
+}
+static inline bool asm_sec_match_lit(device const char* txt, uint32_t len, thread uint32_t& p, constant const char* lit) {
+    uint32_t q = p;
+    for (uint32_t i = 0u; lit[i] != '\0'; i++) {
+        if (q >= len || txt[q] != lit[i]) return false;
+        q++;
+    }
+    p = q;
+    return true;
+}
+static inline bool asm_sec_parse_qstr(device const char* txt, uint32_t len, thread uint32_t& p, thread uint32_t& out_s, thread uint32_t& out_l) {
+    asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != '"') return false;
+    p++;
+    out_s = p;
+    while (p < len && txt[p] != '"') {
+        if (txt[p] == '\\') return false;
+        p++;
+    }
+    if (p >= len) return false;
+    out_l = p - out_s;
+    p++;
+    return true;
+}
+
+GPUCC_NOINLINE bool try_emit_export_symbol_dev(
+    device TuEnv& env, device const char* d_src, device const char* txt, uint32_t len)
+{
+    uint32_t p = 0u;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".section")) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, "\".export_symbol\"")) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != ',') return false;
+    p++; asm_sec_skip_ws(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, "\"a\"")) return false;
+    asm_sec_skip_sep(txt, len, p);
+
+    uint32_t lbl_s = p;
+    if (!asm_sec_match_lit(txt, len, p, "__export_symbol_")) return false;
+    uint32_t sym_s = p;
+    while (p < len && (is_ident_cont_ch((uchar)txt[p]) || txt[p] == '$' || txt[p] == '.')) p++;
+    uint32_t sym_l = p - sym_s;
+    uint32_t lbl_l = p - lbl_s;
+    if (sym_l == 0u) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != ':') return false;
+    p++;
+    asm_sec_skip_sep(txt, len, p);
+
+    uint32_t lic_s = 0u, lic_l = 0u, ns_s = 0u, ns_l = 0u;
+    if (!asm_sec_match_lit(txt, len, p, ".asciz") || !asm_sec_parse_qstr(txt, len, p, lic_s, lic_l)) return false;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".asciz") || !asm_sec_parse_qstr(txt, len, p, ns_s, ns_l)) return false;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".balign")) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, "8")) return false;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".quad")) return false;
+    asm_sec_skip_ws(txt, len, p);
+    uint32_t sym2_s = p;
+    while (p < len && (is_ident_cont_ch((uchar)txt[p]) || txt[p] == '$' || txt[p] == '.')) p++;
+    uint32_t sym2_l = p - sym2_s;
+    if (sym2_l != sym_l || !dev_streq(txt + sym_s, sym_l, txt + sym2_s, sym2_l)) return false;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".previous")) return false;
+    asm_sec_skip_sep(txt, len, p);
+    if (p != len) return false;
+
+    uint64_t sh = fnv1a_hash(txt + sym_s, sym_l);
+    int32_t tsid = tu_find_sym(env, d_src, env.sym_hash, sh, txt + sym_s, sym_l);
+    if (tsid < 0 || !env.cdata_items || env.num_cdata_items >= env.max_cdata_items) return false;
+    if (env.num_data_relocs >= env.max_data_relocs) return false;
+
+    uint32_t sec_nm_off = tu_alloc_synth(env, 15u);
+    if (sec_nm_off == UINT32_MAX) return false;
+    constant const char* s_es = ".export_symbol";
+    for (uint32_t i = 0u; i < 14u; i++) env.synth_names[sec_nm_off + i] = s_es[i];
+    env.synth_names[sec_nm_off + 14u] = '\0';
+    uint8_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, 14u, false, true, false, 8u);
+    if (vsec < SEC_FIRST_CUSTOM) return false;
+
+    uint32_t str_bytes = (lic_l + 1u) + (ns_l + 1u);
+    uint32_t ref_off   = (str_bytes + 7u) & ~7u;
+    uint32_t total_sz  = ref_off + 8u;
+    uint32_t doff = tu_alloc_data(env, total_sz, 8u);
+    if (doff == UINT32_MAX) return false;
+    for (uint32_t i = 0u; i < total_sz; i++) env.data[doff + i] = 0u;
+    for (uint32_t i = 0u; i < lic_l; i++) env.data[doff + i] = (uint8_t)txt[lic_s + i];
+    env.data[doff + lic_l] = 0u;
+    for (uint32_t i = 0u; i < ns_l; i++) env.data[doff + lic_l + 1u + i] = (uint8_t)txt[ns_s + i];
+    env.data[doff + lic_l + 1u + ns_l] = 0u;
+
+    uint32_t ridx = env.num_data_relocs++;
+    env.data_relocs[ridx] = RelocRec{doff + ref_off, (uint32_t)tsid, 0, R_X86_64_64, REL_SYM, vsec, 0u};
+    env.syms[tsid].is_referenced |= 4u;
+
+    uint32_t l_off = tu_alloc_synth(env, lbl_l + 1u);
+    if (l_off == UINT32_MAX) return false;
+    for (uint32_t i = 0u; i < lbl_l; i++) env.synth_names[l_off + i] = txt[lbl_s + i];
+    env.synth_names[l_off + lbl_l] = '\0';
+
+    SymRec es = {};
+    es.name_hash  = fnv1a_hash(txt + lbl_s, lbl_l);
+    es.name_off   = 0x80000000u | l_off;
+    es.name_len   = lbl_l;
+    es.kind       = SYM_VAR;
+    es.linkage    = LINK_STATIC;
+    es.section    = vsec;
+    es.is_defined = 1u;
+    es.type_id    = TID_U8;
+    es.val        = (int64_t)doff;
+    int32_t esid = tu_add_sym(env, env.sym_hash, es);
+    if (esid < 0) return false;
+
+    uint32_t cd_i = env.num_cdata_items++;
+    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, total_sz, 8u, 0u, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0u, 0u, 0u}};
+    return true;
+}
+
+GPUCC_NOINLINE bool try_emit_initcall_dev(
+    device TuEnv& env, device const char* d_src, device const char* txt, uint32_t len)
+{
+    uint32_t p = 0u;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".section")) return false;
+    uint32_t sec_s = 0u, sec_l = 0u;
+    if (!asm_sec_parse_qstr(txt, len, p, sec_s, sec_l) || sec_l < 10u) return false;
+    if (!dev_streq_cstr(txt + sec_s, 9u, ".initcall")) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != ',') return false;
+    p++; asm_sec_skip_ws(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, "\"a\"")) return false;
+    asm_sec_skip_sep(txt, len, p);
+
+    uint32_t lbl_s = p;
+    while (p < len && (is_ident_cont_ch((uchar)txt[p]) || txt[p] == '$' || txt[p] == '.')) p++;
+    uint32_t lbl_l = p - lbl_s;
+    if (lbl_l == 0u) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != ':') return false;
+    p++;
+    asm_sec_skip_sep(txt, len, p);
+
+    if (!asm_sec_match_lit(txt, len, p, ".long")) return false;
+    asm_sec_skip_ws(txt, len, p);
+    uint32_t sym_s = p;
+    while (p < len && (is_ident_cont_ch((uchar)txt[p]) || txt[p] == '$' || txt[p] == '.')) p++;
+    uint32_t sym_l = p - sym_s;
+    if (sym_l == 0u) return false;
+    asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != '-') return false;
+    p++; asm_sec_skip_ws(txt, len, p);
+    if (p >= len || txt[p] != '.') return false;
+    p++;
+    asm_sec_skip_sep(txt, len, p);
+    if (!asm_sec_match_lit(txt, len, p, ".previous")) return false;
+    asm_sec_skip_sep(txt, len, p);
+    if (p != len) return false;
+
+    uint64_t sh = fnv1a_hash(txt + sym_s, sym_l);
+    int32_t tsid = tu_find_sym(env, d_src, env.sym_hash, sh, txt + sym_s, sym_l);
+    if (tsid < 0 || !env.cdata_items || env.num_cdata_items >= env.max_cdata_items) return false;
+    if (env.num_data_relocs >= env.max_data_relocs) return false;
+
+    uint32_t sec_nm_off = tu_alloc_synth(env, sec_l + 1u);
+    if (sec_nm_off == UINT32_MAX) return false;
+    for (uint32_t i = 0u; i < sec_l; i++) env.synth_names[sec_nm_off + i] = txt[sec_s + i];
+    env.synth_names[sec_nm_off + sec_l] = '\0';
+    uint8_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, sec_l, false, true, false, 4u);
+    if (vsec < SEC_FIRST_CUSTOM) return false;
+
+    uint32_t doff = tu_alloc_data(env, 4u, 4u);
+    if (doff == UINT32_MAX) return false;
+    for (uint32_t i = 0u; i < 4u; i++) env.data[doff + i] = 0u;
+
+    uint32_t ridx = env.num_data_relocs++;
+    env.data_relocs[ridx] = RelocRec{doff, (uint32_t)tsid, 0, R_X86_64_PC32, REL_SYM, vsec, 0u};
+    env.syms[tsid].is_referenced |= 4u;
+
+    uint32_t l_off = tu_alloc_synth(env, lbl_l + 1u);
+    if (l_off == UINT32_MAX) return false;
+    for (uint32_t i = 0u; i < lbl_l; i++) env.synth_names[l_off + i] = txt[lbl_s + i];
+    env.synth_names[l_off + lbl_l] = '\0';
+
+    SymRec ic = {};
+    ic.name_hash  = fnv1a_hash(txt + lbl_s, lbl_l);
+    ic.name_off   = 0x80000000u | l_off;
+    ic.name_len   = lbl_l;
+    ic.kind       = SYM_VAR;
+    ic.linkage    = LINK_STATIC;
+    ic.section    = vsec;
+    ic.is_defined = 1u;
+    ic.type_id    = TID_I32;
+    ic.val        = (int64_t)doff;
+    int32_t icsid = tu_add_sym(env, env.sym_hash, ic);
+    if (icsid < 0) return false;
+
+    uint32_t cd_i = env.num_cdata_items++;
+    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)icsid, doff, 4u, 4u, 0u, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0u, 0u, 0u}};
+    return true;
+}
+
 GPUCC_NOINLINE void run_tu_decl_pass_dev(
     device const TokenStreamSoA& ts,
     device TuDesc& td,
@@ -2834,7 +3072,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         }
                         cur.pos++;
                     }
-                    if (dec_len > 0u && env.num_top_asms < 64u) {
+                    if (dec_len > 0u) {
                         uint32_t aoff = tu_alloc_asm_text(env, dec_len + 2u);
                         if (aoff != UINT32_MAX) {
                             cur.pos = a_s;
@@ -2852,10 +3090,18 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                             }
                             env.asm_text[aoff + w++] = '\n';
                             env.asm_text[aoff + w] = '\0';
-                            uint32_t ti = env.num_top_asms++;
-                            env.top_asm_offs[ti] = aoff;
-                            env.top_asm_lens[ti] = w;
-                            env.has_real_asm = 1u;
+                            bool handled_gpu = try_emit_export_symbol_dev(env, cur.src, env.asm_text + aoff, w) ||
+                                               try_emit_initcall_dev(env, cur.src, env.asm_text + aoff, w);
+                            if (handled_gpu) {
+                                env.asm_text_used = aoff;
+                            } else if (env.num_top_asms < 64u) {
+                                uint32_t ti = env.num_top_asms++;
+                                env.top_asm_offs[ti] = aoff;
+                                env.top_asm_lens[ti] = w;
+                                env.has_real_asm = 1u;
+                            } else {
+                                env.asm_text_used = aoff;
+                            }
                         }
                     }
                 }
@@ -2970,13 +3216,18 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         cur.pos = body_e + 1u;
                     }
                     if (sid >= 0 && n_jobs < max_jobs_per_tu) {
+                        uint32_t tlen = body_e - body_s + 1u;
+                        if (link == LINK_STATIC &&
+                            (tlen == 2u || (tlen == 4u && ts.d_kind[body_s + 1u] == TK_RETURN && ts.d_kind[body_s + 2u] == TK_SEMI))) {
+                            env.syms[sid].is_inline_asm = 3u;
+                        }
                         FuncJob fj = {};
                         fj.tu_id      = td.tu_id;
                         fj.sym_id     = (uint32_t)sid;
                         fj.type_id    = decl_tid;
                         fj.body_start = body_s;
                         fj.body_end   = body_e;
-                        fj.tok_len    = body_e - body_s + 1u;
+                        fj.tok_len    = tlen;
                         fj.func_flags = ((dflags & SF_USED) ? 32u : 0u);
                         my_jobs[n_jobs++] = fj;
                     }

@@ -228,6 +228,7 @@ static bool resolve_target_arm64(const CliOpts& opt) {
     if (opt.target == "x86_64-linux" || opt.target == "x86_64-linux-gnu") {
         return false;
     }
+    if (opt.compile_flags & CF_KERNEL_MODEL) return false;
     const char* sr = getenv("GPUCC_SYSROOT");
     const char* lk = getenv("GPUCC_LINKER");
     if ((sr && sr[0]) || (lk && lk[0]) || !opt.sysroot.empty()) return false;
