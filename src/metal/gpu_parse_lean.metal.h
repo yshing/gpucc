@@ -981,6 +981,40 @@ struct LeanCompilerT {
                         pos++;
                         lp_expect(TK_LPAREN);
                         if (bail) break;
+                        // Bail on compile-time dead-branch guard patterns (`expr & 0`, `0 & expr`,
+                        // `0 && expr`, `expr && 0`, `nonzero || expr`, `expr || nonzero`) so the
+                        // full parser's constant-condition pruner eliminates unreachable calls
+                        // (e.g. Linux `!IS_DAX(inode)` when `S_DAX == 0`).
+                        {
+                            uint32_t cs = pos, ce = pos;
+                            int32_t pd = 1;
+                            while (ce < end && pd > 0) {
+                                uint8_t tk = kinds[ce];
+                                if (tk == TK_LPAREN) pd++;
+                                else if (tk == TK_RPAREN) { pd--; if (pd == 0) break; }
+                                ce++;
+                            }
+                            for (uint32_t p = cs; p < ce; p++) {
+                                uint8_t pk = kinds[p];
+                                if (pk == TK_AMP) {
+                                    if ((p + 1u < ce && kinds[p + 1u] == TK_INT && vals[p + 1u] == 0ull) ||
+                                        (p > cs && kinds[p - 1u] == TK_INT && vals[p - 1u] == 0ull)) {
+                                        lp_fail(15u); break;
+                                    }
+                                } else if (pk == TK_LAND) {
+                                    if ((p + 1u < ce && kinds[p + 1u] == TK_INT && vals[p + 1u] == 0ull) ||
+                                        (p > cs && kinds[p - 1u] == TK_INT && vals[p - 1u] == 0ull)) {
+                                        lp_fail(15u); break;
+                                    }
+                                } else if (pk == TK_LOR) {
+                                    if ((p + 1u < ce && kinds[p + 1u] == TK_INT && vals[p + 1u] != 0ull) ||
+                                        (p > cs && kinds[p - 1u] == TK_INT && vals[p - 1u] != 0ull)) {
+                                        lp_fail(15u); break;
+                                    }
+                                }
+                            }
+                            if (bail) break;
+                        }
                         lp_vm_push(LeanVmFrame{LP_STMT, 1u, TK_IF, 0u, rt_ops, 0u, 0u, 0u, 0});
                         lp_vm_push(LeanVmFrame{LP_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0});
                         break;
