@@ -487,9 +487,9 @@ static void run_metal_preprocessor(
 
     const bool tr = (getenv("GPUCC_TRACE") != nullptr);
     const bool single_heavy = (num_tus <= 16u && vfs.data_size > 1000000u);
-    const uint32_t MAX_VERS   = single_heavy ? 32768u : 16384u;
+    const uint32_t MAX_VERS   = 65534u;
     const uint32_t GAP_CAP    = single_heavy ? (4u * 1024u * 1024u) : (1024u * 1024u);
-    const uint32_t MAX_CHUNKS = single_heavy ? 32768u : 8192u;
+    const uint32_t MAX_CHUNKS = single_heavy ? 32768u : 16384u;
     const uint32_t ONCE_WORDS = (vfs.num_files + 31u) / 32u + 16u;
     const uint32_t LINE_CAP   = 262144u;
     const uint32_t TMP_CAP    = 262144u;
@@ -693,8 +693,8 @@ static void run_metal_preprocessor(
 
     // Allocate worker scratches for Pass 1 & Pass 2 (160 workers = 4 TGs/core x 8KB s_bloom = 32KB/core!)
     const uint32_t num_workers = std::max(num_tus, std::min(160u, (uint32_t)gpu_dev_info().sm_count * 4u));
-    const uint32_t WORK_CAP  = 256u * 1024u;
-    const uint32_t OUT_CAP   = 256u * 1024u;
+    const uint32_t WORK_CAP  = 512u * 1024u;
+    const uint32_t OUT_CAP   = 512u * 1024u;
     const uint32_t CLEAN_CAP = 128u * 1024u;
     char*            d_w_work  = nullptr;
     char*            d_w_out   = nullptr;
@@ -831,7 +831,7 @@ static void run_metal_preprocessor(
     if (total_chunks > 0u) {
         // Pass 2: Core-saturating parallel chunk macro expansion (TG s_bloom + Shared Pool!)
         double tp2 = now_ms();
-        uint64_t stage_bytes = std::max<uint64_t>(64ULL * 1024ULL * 1024ULL, (uint64_t)vfs.data_size * 4ULL + (uint64_t)num_tus * 1024ULL * 1024ULL);
+        uint64_t stage_bytes = std::max<uint64_t>(64ULL * 1024ULL * 1024ULL, (uint64_t)vfs.data_size * 4ULL + (uint64_t)num_tus * 4ULL * 1024ULL * 1024ULL);
         if (stage_bytes > (2ULL << 30)) stage_bytes = (2ULL << 30);
         uint32_t stage_cap_16 = (uint32_t)(stage_bytes >> 4);
         char* d_stage = nullptr;
@@ -846,6 +846,13 @@ static void run_metal_preprocessor(
                         total_chunks, stage_cap_16, MAX_DEFS, 0u};
         METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_expand_chunks", p2_w, 1u, p2a));
         METAL_CHECK(metal_sync());
+        uint32_t h_stage_used = 0u;
+        METAL_CHECK(metal_memcpy(&h_stage_used, d_bumps, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        if (h_stage_used >= stage_cap_16) {
+            fprintf(stderr, "[GPUCC ERROR] PP stage buffer overflow (%u >= %u units of 16B); reduce --batch-size\n",
+                    h_stage_used, stage_cap_16);
+            exit(1);
+        }
         p2_ms = now_ms() - tp2;
 
         // Pass 3: Compute output offsets & gather into TokenStreamSoA.d_src

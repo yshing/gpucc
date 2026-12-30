@@ -392,7 +392,7 @@ struct FuncScratch {
     ExprVal           val_stack[256];
     CallState         call_stack[16];
     DeclScratch       dscr;
-    AsmScratch        asm_st;
+    AsmScratch        asm_st[2];
     InlineCallFrame   inline_stack[6];
 };
 

@@ -302,7 +302,12 @@ inline uint32_t tu_make_ptr(device TuEnv& env, uint32_t base) {
         uint32_t cached = env.single_threaded
             ? env.types[base].ptr_tid
             : atomic_load_explicit((device atomic_uint*)&env.types[base].ptr_tid, memory_order_relaxed);
-        if (cached != UINT32_MAX && cached < env.max_types) return cached;
+        if (cached != UINT32_MAX && cached < env.max_types) {
+            if (env.single_threaded) return cached;
+            __threadfence();
+            TypeRec ct = env.types[cached];
+            if (ct.kind == TY_PTR && ct.size == 8u && ct.base == base) return cached;
+        }
     }
     TypeRec t = {};
     t.kind = TY_PTR; t.is_unsigned = 1u; t.is_complete = 1u; t.size = 8u; t.align = 8u; t.base = base;
@@ -313,7 +318,11 @@ inline uint32_t tu_make_ptr(device TuEnv& env, uint32_t base) {
         } else {
             __threadfence();
             uint32_t prev = atomicCAS(&env.types[base].ptr_tid, UINT32_MAX, id);
-            if (prev != UINT32_MAX && prev < env.max_types) return prev;
+            if (prev != UINT32_MAX && prev < env.max_types) {
+                __threadfence();
+                TypeRec pt = env.types[prev];
+                if (pt.kind == TY_PTR && pt.size == 8u && pt.base == base) return prev;
+            }
         }
     }
     return id;
@@ -550,6 +559,7 @@ inline int32_t tu_find_sym(
     int32_t ro_hit = tu_find_sym_ro(env, src, htab, h, name, len);
     if (ro_hit >= 0) return ro_hit;
     int32_t idx = atomic_load_explicit((device atomic_int*)&htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1u))], memory_order_relaxed);
+    if (idx >= 0) __threadfence();
     int steps = 0;
     while (idx >= 0 && (uint32_t)idx < env.max_syms && steps++ < 4096) {
         SymRec s = env.syms[idx];
@@ -558,6 +568,7 @@ inline int32_t tu_find_sym(
             return idx;
         }
         idx = atomic_load_explicit((device atomic_int*)&env.syms[idx].next_hash, memory_order_relaxed);
+        if (idx >= 0) __threadfence();
     }
     return -1;
 }

@@ -773,6 +773,7 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
 
     while (sp > 0 && iter_guard < 3000000) {
         iter_guard++;
+        if (sp == 1 && call_sp == 0) wb_pos = src_len;
         device PpExpFrame& fr = ws.frames[sp - 1];
         device char* cur_out = (fr.mode == 0u) ? out : ws.work_buf;
         uint32_t cur_cap = (fr.mode == 0u) ? out_cap : (wb_limit + ((uint32_t)fr.call_idx + 1u) * PP_ARG_SLOT_SZ);
@@ -3453,7 +3454,7 @@ inline void pp_process_file_stream(
         if (d.kind == VDIR_OTHER) continue;
 
         if (d.kind == VDIR_ELIF || d.kind == VDIR_ELIF_0 || d.kind == VDIR_ELIF_1 || d.kind == VDIR_ELSE) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (paren_depth == 0) pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp > (int)ifr.if_sp_base) {
                 device PpIfFrame& fr = tm.if_stk[if_sp - 1];
                 fr.cur_active = 0u;
@@ -3468,13 +3469,13 @@ inline void pp_process_file_stream(
             continue;
         }
         if (d.kind == VDIR_ENDIF) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (paren_depth == 0) pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp > (int)ifr.if_sp_base) if_sp--;
             continue;
         }
 
         if (d.kind == VDIR_IF_0 || d.kind == VDIR_IF_1) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (paren_depth == 0) pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
             bool cond = (d.kind == VDIR_IF_1);
             tm.if_stk[if_sp++] = PpIfFrame{1u, uint8_t(cond ? 1 : 0), uint8_t(cond ? 1 : 0), 0u};
@@ -3488,7 +3489,7 @@ inline void pp_process_file_stream(
         }
 
         if (d.kind == VDIR_IFDEF || d.kind == VDIR_IFNDEF) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (paren_depth == 0) pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
             bool defined = (d.arg_len > 0u) &&
                 (pp_find_macro_tg(tm, pool, s_bloom, s_hash_head, vfs.d_data + d.arg_off, d.arg_len, d.arg_hash, tm.epoch) >= 0);
@@ -3504,7 +3505,7 @@ inline void pp_process_file_stream(
         }
 
         if (d.kind == VDIR_IF) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (paren_depth == 0) pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
             bool cond = false;
             int64_t fval = 0;

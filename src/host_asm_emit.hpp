@@ -866,9 +866,6 @@ static inline bool can_assemble_mini_func_inproc(const MiniGasWavePack& pack, co
     const size_t asz = pack.asms.size();
     const IrOp* ops = pack.ops.data() + fd.op_off;
     for (uint32_t i = 0; i < fd.op_len; i++) {
-#ifdef GPUCC_METAL
-        if (ops[i].op == IR_JT_BR) return false;
-#endif
         if (ops[i].op == IR_INLINE_ASM) {
             uint32_t aoff = (uint32_t)(ops[i].imm & 0xFFFFFFFFULL);
             uint32_t alen = (uint32_t)(ops[i].imm >> 32);
@@ -1073,6 +1070,14 @@ static inline bool assemble_mini_funcs_inproc(
                 case IR_SETCC:    enc.setcc(o.r1, o.r2); break;
                 case IR_JMP:      enc.jmp_rel32(); break;
                 case IR_JCC:      enc.jcc_rel32(o.r1); break;
+#ifdef GPUCC_METAL
+                case IR_JT_BR:
+                    enc.emit8(0x48); enc.emit8(0x8D); enc.emit8(0x0D); enc.emit32(9u);
+                    enc.emit8(0x48); enc.emit8(0x8D); enc.emit8(0x0C); enc.emit8(0x81);
+                    enc.emit8(0x48); enc.emit8(0x01); enc.emit8(0xC1);
+                    enc.emit8(0xFF); enc.emit8(0xE1);
+                    break;
+#endif
                 case IR_CALL_SYM: enc.call_sym(elf.intern_sym(sv_from_packed(o.imm))); break;
                 case IR_CALL_R64: enc.call_r64(o.r1); break;
                 case IR_REP_MOVSB: enc.rep_movsb(); break;

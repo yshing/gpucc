@@ -12,10 +12,278 @@
 //   D4: ELF64 emission kernels (from gpu_elf.metal.h)
 // ============================================================
 
+struct ReachSeedArgs {
+    device const TokenStreamSoA* d_ts;
+    device const FuncJob*        d_flat_raw;
+    device const uint32_t*       d_tu_offsets;
+    device const uint32_t*       d_tu_counts;
+    device TuEnv*                d_envs;
+    device uint32_t*             d_sym_to_job;
+    device uint32_t*             d_job_alive;
+    device uint32_t*             d_bfs_queue;
+    device uint32_t*             d_q_tail;
+    uint32_t                     num_tus;
+    uint32_t                     max_syms_tu;
+};
+
+kernel void k_arch_d_reach_seed(
+    constant ReachSeedArgs& a [[buffer(0)]],
+    uint tu  [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    if (tu >= a.num_tus) return;
+    device TuEnv& env = a.d_envs[tu];
+    uint32_t nsyms = (env.num_syms <= a.max_syms_tu) ? env.num_syms : a.max_syms_tu;
+    device uint32_t* my_s2j = a.d_sym_to_job + (size_t)tu * a.max_syms_tu;
+    for (uint32_t i = tid; i < nsyms; i += bsz) my_s2j[i] = UINT32_MAX;
+
+    // Mark symbols referenced by global data relocations (vtables, function tables, EXPORT_SYMBOL, initcalls)
+    uint32_t nrel = env.num_data_relocs;
+    if (nrel > env.max_data_relocs) nrel = env.max_data_relocs;
+    for (uint32_t i = tid; i < nrel; i += bsz) {
+        RelocRec r = env.data_relocs[i];
+        if (r.target_kind == REL_SYM && r.target_id < nsyms) {
+            env.syms[r.target_id].is_referenced |= 1u;
+        }
+    }
+    // Also mark targets of __attribute__((alias("...")))
+    device const char* f_src = a.d_ts ? a.d_ts->d_src : (device const char*)0;
+    for (uint32_t i = tid; i < nsyms; i += bsz) {
+        SymRec s = env.syms[i];
+        if (s.is_alias != 0u && s.alias_len > 0u) {
+            device const char* anm = tu_str_ptr(env, f_src, s.alias_off);
+            if (((s.alias_off & 0x80000000u) != 0u) || f_src != (device const char*)0) {
+                uint64_t ah = fnv1a_hash(anm, s.alias_len);
+                int32_t tsid = tu_find_sym_ro(env, f_src, env.sym_hash, ah, anm, s.alias_len);
+                if (tsid >= 0 && (uint32_t)tsid < nsyms) env.syms[tsid].is_referenced |= 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    uint32_t rs  = a.d_tu_offsets[tu];
+    uint32_t cnt = a.d_tu_counts[tu];
+    for (uint32_t i = tid; i < cnt; i += bsz) {
+        uint32_t jid = rs + i;
+        FuncJob fj = a.d_flat_raw[jid];
+        if (fj.sym_id < nsyms) my_s2j[fj.sym_id] = jid;
+        bool alive = ((fj.func_flags & 1u) == 0u);
+        if (!alive && fj.sym_id < nsyms) {
+            alive = (env.syms[fj.sym_id].is_referenced != 0u);
+        }
+        a.d_job_alive[jid] = alive ? 1u : 0u;
+        if (alive) {
+            uint32_t qpos = atomicAdd(a.d_q_tail, 1u);
+            a.d_bfs_queue[qpos] = jid;
+        }
+    }
+}
+
+struct ReachExpandArgs {
+    device const TokenStreamSoA* d_ts;
+    device const FuncJob*        d_flat_raw;
+    device TuEnv*                d_envs;
+    device const uint32_t*       d_sym_to_job;
+    device const uint32_t*       d_front_curr;
+    device uint32_t*             d_job_alive;
+    device uint32_t*             d_bfs_queue;
+    device uint32_t*             d_q_tail;
+    uint32_t                     front_cnt;
+    uint32_t                     max_syms_tu;
+};
+
+static inline uint64_t ci_fnv1a_cstr(constant const char* s) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint32_t i = 0u; s[i] != '\0'; i++) { h ^= (uchar)s[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+kernel void k_arch_d_reach_expand(
+    constant ReachExpandArgs& a [[buffer(0)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    if (bid >= a.front_cnt) return;
+    uint32_t jid = a.d_front_curr[bid];
+    FuncJob fj = a.d_flat_raw[jid];
+    if (fj.body_start + tid > fj.body_end) return;
+
+    uint32_t tu_id = fj.tu_id;
+    device TuEnv& env = a.d_envs[tu_id];
+    device const uint8_t*  f_kind = a.d_ts->d_kind;
+    device const uint32_t* f_off  = a.d_ts->d_off;
+    device const uint32_t* f_len  = a.d_ts->d_len;
+    device const uint64_t* f_val  = a.d_ts->d_val;
+    device const char*     f_src  = a.d_ts->d_src;
+    device const uint32_t* my_s2j = a.d_sym_to_job + (size_t)tu_id * a.max_syms_tu;
+    uint32_t nsyms = (env.num_syms <= a.max_syms_tu) ? env.num_syms : a.max_syms_tu;
+    uint32_t bs = fj.body_start, be = fj.body_end;
+
+    for (uint32_t p = bs + tid; p <= be; p += bsz) {
+        uint8_t tk = f_kind[p];
+        uint64_t h = 0ull;
+        uint32_t len = 0u;
+        device const char* cmp_t = nullptr;
+        bool is_builtin_fn = false;
+        if (tk == TK_IDENT) {
+            if (p > bs) {
+                uint8_t prev = f_kind[p - 1u];
+                if (prev == TK_DOT || prev == TK_ARROW) continue;
+            }
+            // Skip direct call inside `0 && ( callee(...) )` (e.g. RCU_LOCKDEP_WARN)
+            if (p >= bs + 3u && f_kind[p - 1u] == TK_LPAREN && f_kind[p - 2u] == TK_LAND &&
+                f_kind[p - 3u] == TK_INT && f_val[p - 3u] == 0ull) {
+                continue;
+            }
+            if (p >= bs + 4u && f_kind[p - 1u] == TK_BANG && f_kind[p - 2u] == TK_LPAREN &&
+                f_kind[p - 3u] == TK_LAND && f_kind[p - 4u] == TK_INT && f_val[p - 4u] == 0ull) {
+                continue;
+            }
+            h   = f_val[p];
+            len = f_len[p];
+            cmp_t = f_src + f_off[p];
+        } else if (tk == TK_BUILTIN_MEMCPY || tk == TK_BUILTIN_MEMSET ||
+                   tk == TK_BUILTIN_MEMMOVE || tk == TK_BUILTIN_MEMCMP || tk == TK_BUILTIN_STRLEN) {
+            is_builtin_fn = true;
+            if (tk == TK_BUILTIN_MEMCPY)       { h = ci_fnv1a_cstr("memcpy");  len = 6u; }
+            else if (tk == TK_BUILTIN_MEMSET)  { h = ci_fnv1a_cstr("memset");  len = 6u; }
+            else if (tk == TK_BUILTIN_MEMMOVE) { h = ci_fnv1a_cstr("memmove"); len = 7u; }
+            else if (tk == TK_BUILTIN_MEMCMP)  { h = ci_fnv1a_cstr("memcmp");  len = 6u; }
+            else                               { h = ci_fnv1a_cstr("strlen");  len = 6u; }
+        } else {
+            continue;
+        }
+        int32_t cur = env.sym_hash[(uint32_t)(h & (TU_SYM_HASH_CAP - 1u))];
+        int steps = 0;
+        while (cur >= 0 && (uint32_t)cur < nsyms && steps++ < 4096) {
+            SymRec s = env.syms[cur];
+            if (s.name_hash == h && s.name_len == len) {
+                uint32_t tjid = my_s2j[cur];
+                if (tjid != UINT32_MAX) {
+                    bool is_direct_call = is_builtin_fn || (p + 1u <= be && f_kind[p + 1u] == TK_LPAREN);
+                    if (is_direct_call && (a.d_job_alive[tjid] & 5u) == 5u) break;
+                    bool eq = is_builtin_fn;
+                    if (!eq) {
+                        device const char* sname = tu_str_ptr(env, f_src, s.name_off);
+                        eq = dev_streq(sname, len, cmp_t, len);
+                    }
+                    if (eq) {
+                        if (is_direct_call) {
+                            if ((a.d_job_alive[tjid] & 4u) == 0u) atomicOr(&a.d_job_alive[tjid], 4u);
+                        } else {
+                            if (env.syms[cur].is_referenced == 0u) env.syms[cur].is_referenced = 1u;
+                        }
+                        if ((a.d_job_alive[tjid] & 1u) == 0u && (atomicOr(&a.d_job_alive[tjid], 1u) & 1u) == 0u) {
+                            uint32_t qpos = atomicAdd(a.d_q_tail, 1u);
+                            a.d_bfs_queue[qpos] = tjid;
+                        }
+                        break;
+                    }
+                }
+            }
+            cur = s.next_hash;
+        }
+    }
+}
+
+struct ReachPruneCountArgs {
+    device const FuncJob*  d_flat_raw;
+    device const uint32_t* d_tu_offsets;
+    device const uint32_t* d_tu_counts;
+    device TuEnv*          d_envs;
+    device uint32_t*       d_job_alive;
+    device uint32_t*       d_live_tu_cnt;
+    uint32_t               num_tus;
+    uint32_t               pad;
+};
+
+kernel void k_arch_d_reach_prune_count(
+    constant ReachPruneCountArgs& a [[buffer(0)]],
+    uint tu  [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    if (tu >= a.num_tus) return;
+    threadgroup uint32_t s_cnt;
+    if (tid == 0u) s_cnt = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t rs  = a.d_tu_offsets[tu];
+    uint32_t rc  = a.d_tu_counts[tu];
+    device TuEnv& env = a.d_envs[tu];
+    uint32_t local = 0u;
+    for (uint32_t i = tid; i < rc; i += bsz) {
+        uint32_t jid = rs + i;
+        uint32_t alive = a.d_job_alive[jid];
+        FuncJob fj = a.d_flat_raw[jid];
+        uint32_t sid = fj.sym_id;
+        if ((alive & 1u) != 0u) {
+            bool is_inline_only = ((fj.func_flags & 2u) != 0u) && (env.syms[sid].is_referenced == 0u);
+            if (!is_inline_only) {
+                a.d_job_alive[jid] = 2u;
+                local++;
+            } else {
+                env.syms[sid].linkage = LINK_LOCAL;
+                env.syms[sid].is_defined = 0u;
+            }
+        } else {
+            env.syms[sid].linkage = LINK_LOCAL;
+            env.syms[sid].is_defined = 0u;
+        }
+    }
+    uint32_t ssum = simd_sum(local);
+    if ((tid & 31u) == 0u && ssum > 0u) atomicAdd(&s_cnt, ssum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) a.d_live_tu_cnt[tu] = s_cnt;
+}
+
+struct ReachCompactArgs {
+    device const FuncJob*  d_flat_raw;
+    device const uint32_t* d_tu_offsets;
+    device const uint32_t* d_tu_counts;
+    device const uint32_t* d_live_tu_off;
+    device const uint32_t* d_live_tu_cnt;
+    device const uint32_t* d_job_alive;
+    device TuDesc*         d_tus;
+    device FuncJob*        d_live_jobs;
+    device uint32_t*       d_sort_keys;
+    device uint32_t*       d_sort_vals;
+    uint32_t               num_tus;
+    uint32_t               pad;
+};
+
+kernel void k_arch_d_reach_compact(
+    constant ReachCompactArgs& a [[buffer(0)]],
+    uint tu  [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (tu >= a.num_tus || tid != 0u) return;
+    uint32_t rs      = a.d_tu_offsets[tu];
+    uint32_t rc      = a.d_tu_counts[tu];
+    uint32_t dst_cur = a.d_live_tu_off[tu];
+    uint32_t lcnt    = a.d_live_tu_cnt[tu];
+    a.d_tus[tu].func_start = dst_cur;
+    a.d_tus[tu].func_count = lcnt;
+    if (lcnt == 0u) return;
+    for (uint32_t i = 0u; i < rc; i++) {
+        if (a.d_job_alive[rs + i] == 2u) {
+            FuncJob fj = a.d_flat_raw[rs + i];
+            a.d_live_jobs[dst_cur] = fj;
+            a.d_sort_keys[dst_cur] = fj.tok_len;
+            a.d_sort_vals[dst_cur] = dst_cur;
+            dst_cur++;
+        }
+    }
+}
+
 struct ClassifyInlinesArgs {
     device const TokenStreamSoA* d_ts;
     device TuEnv*                d_envs;
     device FuncJob*              d_jobs;
+    device const uint32_t*       d_bfs_queue;
+    device const uint32_t*       d_job_alive;
     uint32_t                     num_jobs;
     uint32_t                     pad;
 };
@@ -30,15 +298,27 @@ static inline bool ci_has_sub(device const char* s, uint32_t n, constant const c
     return false;
 }
 
+static inline bool ci_has_sub_dev(device const char* s, uint32_t n, device const char* sub, uint32_t m) {
+    if (m > n) return false;
+    for (uint32_t i = 0u; i + m <= n; i++) {
+        bool ok = true;
+        for (uint32_t j = 0u; j < m; j++) { if (s[i + j] != sub[j]) { ok = false; break; } }
+        if (ok) return true;
+    }
+    return false;
+}
+
 kernel void k_arch_d_classify_inlines(
     constant ClassifyInlinesArgs& a [[buffer(0)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= a.num_jobs) return;
-    device FuncJob& fj = a.d_jobs[gid];
+    uint32_t jid = a.d_bfs_queue ? a.d_bfs_queue[gid] : gid;
+    if (a.d_job_alive && (a.d_job_alive[jid] & 4u) == 0u) return;
+    device FuncJob& fj = a.d_jobs[jid];
     device TuEnv& env = a.d_envs[fj.tu_id];
     uint32_t sid = fj.sym_id;
-    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0u) return;
+    if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0u || env.syms[sid].is_weak != 0u) return;
 
     device const uint8_t*  f_kind = a.d_ts->d_kind;
     device const uint32_t* f_off  = a.d_ts->d_off;
@@ -136,62 +416,147 @@ kernel void k_arch_d_classify_inlines(
         }
     }
 
-    // 2. Trivial constant-return helper `is_inline_asm == 2`: `{ return INT/-INT/~INT/!INT/ENUMVAL/(void*)0; }`
-    if (tlen >= 4u && tlen <= 16u && f_kind[body_s] == TK_LBRACE &&
+    // 2. Constant-return helper `is_inline_asm == 2`: single-statement `{ return expr; }`
+    if (tlen >= 4u && tlen <= 6144u && f_kind[body_s] == TK_LBRACE &&
         f_kind[body_s + 1u] == TK_RETURN && f_kind[body_e - 1u] == TK_SEMI) {
         uint32_t rs = body_s + 2u, re = body_e - 1u;
-        while (re - rs >= 3u && re - rs <= 8u && f_kind[rs] == TK_LPAREN && f_kind[re - 1u] == TK_RPAREN) {
-            int d = 0; bool enc = true;
-            for (uint32_t p = rs; p < re - 1u; p++) {
-                uint8_t tk = f_kind[p];
-                if (tk == TK_LPAREN) d++; else if (tk == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
-            }
-            if (enc) { rs++; re--; } else break;
+        // Verify no other top-level semicolon inside `[rs, re)`
+        bool single_stmt = true;
+        int d_p = 0, d_b = 0;
+        for (uint32_t p = rs; p < re; p++) {
+            uint8_t tk = f_kind[p];
+            if (tk == TK_LPAREN) d_p++;
+            else if (tk == TK_RPAREN) { if (d_p > 0) d_p--; }
+            else if (tk == TK_LBRACE) d_b++;
+            else if (tk == TK_RBRACE) { if (d_b > 0) d_b--; }
+            else if (tk == TK_SEMI && d_p == 0 && d_b == 0) { single_stmt = false; break; }
         }
-        if (re - rs == 1u) {
-            uint8_t k0 = f_kind[rs];
-            if (k0 == TK_INT) {
-                uint64_t uv = f_val[rs];
+        if (single_stmt) {
+            TokCursor rcc = make_cursor(a.d_ts, body_s, body_e + 1u, nullptr);
+            int64_t cv = 0ll;
+            if (eval_const_ternary_span(rcc, env, nullptr, rs, re, cv)) {
+                uint64_t uv = (uint64_t)cv;
                 env.syms[sid].is_inline_asm = 2u;
                 env.syms[sid].body_start = (uint32_t)(uv & 0xFFFFFFFFull);
                 env.syms[sid].body_end   = (uint32_t)(uv >> 32);
                 return;
             }
-            if (k0 == TK_IDENT) {
-                int32_t esid = tu_find_sym_ro(env, f_src, env.sym_hash, f_val[rs], f_src + f_off[rs], f_len[rs]);
-                if (esid >= 0 && env.syms[esid].kind == SYM_ENUMVAL) {
-                    uint64_t uv = (uint64_t)env.syms[esid].val;
-                    env.syms[sid].is_inline_asm = 2u;
-                    env.syms[sid].body_start = (uint32_t)(uv & 0xFFFFFFFFull);
-                    env.syms[sid].body_end   = (uint32_t)(uv >> 32);
+            uint32_t ps = rs, pe = re;
+            while (pe - ps >= 3u && f_kind[ps] == TK_LPAREN && f_kind[pe - 1u] == TK_RPAREN) {
+                int d = 0; bool enc = true;
+                for (uint32_t p = ps; p < pe - 1u; p++) {
+                    uint8_t tk = f_kind[p];
+                    if (tk == TK_LPAREN) d++; else if (tk == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
                 }
-                return;
+                if (enc) { ps++; pe--; } else break;
             }
-        }
-        if (re - rs == 2u && f_kind[rs + 1u] == TK_INT) {
-            uint8_t uo = f_kind[rs];
-            uint64_t uv = f_val[rs + 1u];
-            if (uo == TK_MINUS || uo == TK_TILDE || uo == TK_BANG) {
-                uint64_t cv = (uo == TK_MINUS) ? (uint64_t)(-(int64_t)uv)
-                            : ((uo == TK_TILDE) ? ~uv : ((uv == 0ull) ? 1ull : 0ull));
+            if (pe - ps == 5u && f_kind[ps] == TK_LPAREN && f_kind[ps + 1u] == TK_VOID &&
+                f_kind[ps + 2u] == TK_STAR && f_kind[ps + 3u] == TK_RPAREN && f_kind[ps + 4u] == TK_INT) {
+                uint64_t uv = f_val[ps + 4u];
                 env.syms[sid].is_inline_asm = 2u;
-                env.syms[sid].body_start = (uint32_t)(cv & 0xFFFFFFFFull);
-                env.syms[sid].body_end   = (uint32_t)(cv >> 32);
+                env.syms[sid].body_start = (uint32_t)(uv & 0xFFFFFFFFull);
+                env.syms[sid].body_end   = (uint32_t)(uv >> 32);
                 return;
             }
+            // Iterative top-level `||` / `&&` evaluation over `[ps, pe)` (exact C precedence)
+            bool has_lor = false, has_land = false;
+            {
+                int pd = 0;
+                for (uint32_t p = ps; p < pe; p++) {
+                    uint8_t tk = f_kind[p];
+                    if (tk == TK_LPAREN || tk == TK_LBRACK || tk == TK_LBRACE) pd++;
+                    else if (tk == TK_RPAREN || tk == TK_RBRACK || tk == TK_RBRACE) { if (pd > 0) pd--; }
+                    else if (pd == 0) {
+                        if (tk == TK_LOR) has_lor = true;
+                        else if (tk == TK_LAND) has_land = true;
+                    }
+                }
+            }
+            if (has_lor || has_land) {
+                bool all_or_known = true;
+                uint32_t or_s = ps;
+                while (or_s <= pe) {
+                    int pd = 0; uint32_t or_e = pe;
+                    for (uint32_t p = or_s; p < pe; p++) {
+                        uint8_t tk = f_kind[p];
+                        if (tk == TK_LPAREN || tk == TK_LBRACK || tk == TK_LBRACE) pd++;
+                        else if (tk == TK_RPAREN || tk == TK_RBRACK || tk == TK_RBRACE) { if (pd > 0) pd--; }
+                        else if (pd == 0 && tk == TK_LOR) { or_e = p; break; }
+                    }
+                    bool any_and_false = false, all_and_known = true;
+                    uint32_t and_s = or_s;
+                    while (and_s <= or_e) {
+                        int pd2 = 0; uint32_t and_e = or_e;
+                        for (uint32_t p = and_s; p < or_e; p++) {
+                            uint8_t tk = f_kind[p];
+                            if (tk == TK_LPAREN || tk == TK_LBRACK || tk == TK_LBRACE) pd2++;
+                            else if (tk == TK_RPAREN || tk == TK_RBRACK || tk == TK_RBRACE) { if (pd2 > 0) pd2--; }
+                            else if (pd2 == 0 && tk == TK_LAND) { and_e = p; break; }
+                        }
+                        int64_t av = 0ll;
+                        if (eval_const_ternary_span(rcc, env, nullptr, and_s, and_e, av)) {
+                            if (av == 0ll) { any_and_false = true; break; }
+                        } else {
+                            all_and_known = false;
+                        }
+                        if (and_e >= or_e) break;
+                        and_s = and_e + 1u;
+                    }
+                    if (!any_and_false && all_and_known) {
+                        env.syms[sid].is_inline_asm = 2u;
+                        env.syms[sid].body_start = 1u;
+                        env.syms[sid].body_end   = 0u;
+                        return;
+                    }
+                    if (!any_and_false && !all_and_known) all_or_known = false;
+                    if (or_e >= pe) break;
+                    or_s = or_e + 1u;
+                }
+                if (all_or_known) {
+                    env.syms[sid].is_inline_asm = 2u;
+                    env.syms[sid].body_start = 0u;
+                    env.syms[sid].body_end   = 0u;
+                    return;
+                }
+            }
         }
-        if (re - rs == 5u && f_kind[rs] == TK_LPAREN && f_kind[rs + 1u] == TK_VOID &&
-            f_kind[rs + 2u] == TK_STAR && f_kind[rs + 3u] == TK_RPAREN && f_kind[rs + 4u] == TK_INT) {
-            uint64_t uv = f_val[rs + 4u];
-            env.syms[sid].is_inline_asm = 2u;
-            env.syms[sid].body_start = (uint32_t)(uv & 0xFFFFFFFFull);
-            env.syms[sid].body_end   = (uint32_t)(uv >> 32);
-            return;
+    }
+    // 2b. Guarded constant-return helper `{ if (1) return C; ... }` or `{ if (!0) return C; ... }`
+    if (is_si && tlen >= 8u && tlen <= 512u && f_kind[body_s] == TK_LBRACE &&
+        f_kind[body_s + 1u] == TK_IF && f_kind[body_s + 2u] == TK_LPAREN) {
+        uint32_t cs = body_s + 3u;
+        bool inv = false;
+        while (cs < body_e && f_kind[cs] == TK_BANG) { inv = !inv; cs++; }
+        while (cs < body_e && f_kind[cs] == TK_LPAREN) cs++;
+        if (cs < body_e && f_kind[cs] == TK_INT) {
+            uint64_t cv = inv ? (f_val[cs] == 0ull ? 1ull : 0ull) : f_val[cs];
+            uint32_t cp = cs + 1u;
+            while (cp < body_e && f_kind[cp] == TK_RPAREN) cp++;
+            if (cv != 0ull && cp + 2u < body_e && f_kind[cp] == TK_RETURN && f_kind[cp + 2u] == TK_SEMI) {
+                uint8_t rk = f_kind[cp + 1u];
+                if (rk == TK_INT) {
+                    uint64_t rv = f_val[cp + 1u];
+                    env.syms[sid].is_inline_asm = 2u;
+                    env.syms[sid].body_start = (uint32_t)(rv & 0xFFFFFFFFull);
+                    env.syms[sid].body_end   = (uint32_t)(rv >> 32);
+                    return;
+                }
+                if (rk == TK_IDENT) {
+                    int32_t esid = tu_find_sym_ro(env, f_src, env.sym_hash, f_val[cp + 1u], f_src + f_off[cp + 1u], f_len[cp + 1u]);
+                    if (esid >= 0 && env.syms[esid].kind == SYM_ENUMVAL) {
+                        uint64_t rv = (uint64_t)env.syms[esid].val;
+                        env.syms[sid].is_inline_asm = 2u;
+                        env.syms[sid].body_start = (uint32_t)(rv & 0xFFFFFFFFull);
+                        env.syms[sid].body_end   = (uint32_t)(rv >> 32);
+                        return;
+                    }
+                }
+            }
         }
     }
 
     // 3. `is_inline_asm == 4`: static inline with if(param) + asm/guard call
-    if (is_si && tlen <= 1024u && decl_tid < env.max_types) {
+    if (is_si && tlen <= 2048u && decl_tid < env.max_types) {
         TypeRec dt = env.types[decl_tid];
         if (dt.kind != TY_FUNC || dt.is_variadic || ty_is_agg(env.types[dt.base]) ||
             dt.members_count == 0u || dt.members_count > 8u) return;
@@ -546,6 +911,100 @@ kernel void k_arch_d_parse_fallback(
     fm.callee_save_base = 0;
     a.d_meta[jid] = fm;
     fj.error_code = fc.a.overflow ? -98 : fc.err_code;
+}
+
+struct PostIrPruneArgs {
+    device const TuDesc*     d_tus;
+    device TuEnv*            d_envs;
+    device FuncJob*          d_jobs;
+    device const IrFuncMeta* d_ir_meta;
+    device const IrOp*       d_ir_arena;
+    device const char*       d_src;
+    device uint32_t*         d_sym_to_job;
+    device uint32_t*         d_post_alive;
+    uint32_t                 num_tus;
+    uint32_t                 max_syms_tu;
+};
+
+kernel void k_arch_d_post_ir_prune(
+    constant PostIrPruneArgs& a [[buffer(0)]],
+    uint tu  [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    if (tu >= a.num_tus) return;
+    device TuEnv& env = a.d_envs[tu];
+    uint32_t nsyms = (env.num_syms <= a.max_syms_tu) ? env.num_syms : a.max_syms_tu;
+    device uint32_t* my_s2j = a.d_sym_to_job + (size_t)tu * a.max_syms_tu;
+    for (uint32_t i = tid; i < nsyms; i += bsz) my_s2j[i] = UINT32_MAX;
+    threadgroup_barrier(mem_flags::mem_device);
+
+    uint32_t fs = a.d_tus[tu].func_start;
+    uint32_t fc = a.d_tus[tu].func_count;
+    for (uint32_t j = tid; j < fc; j += bsz) {
+        FuncJob fj = a.d_jobs[fs + j];
+        if ((fj.func_flags & 16u) != 0u) {
+            a.d_post_alive[fs + j] = 2u; // already dead
+            continue;
+        }
+        uint32_t sid = fj.sym_id;
+        if (sid < nsyms) my_s2j[sid] = j;
+        bool is_root = true;
+        if (sid < nsyms) {
+            SymRec sr = env.syms[sid];
+            if (sr.linkage == LINK_STATIC) {
+                is_root = false;
+                if ((fj.func_flags & 32u) != 0u) is_root = true;
+                else if ((sr.is_referenced & 1u) != 0u) is_root = true;
+                else if (sr.section >= SEC_FIRST_CUSTOM && (fj.func_flags & 1u) == 0u) is_root = true;
+                else if (env.asm_text_used > 0u && sr.name_len > 0u) {
+                    device const char* fnm = tu_str_ptr(env, a.d_src, sr.name_off);
+                    if (ci_has_sub_dev(env.asm_text, env.asm_text_used, fnm, sr.name_len)) is_root = true;
+                }
+            }
+        }
+        a.d_post_alive[fs + j] = is_root ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0u) {
+        for (int iter = 0; iter < 32; iter++) {
+            bool changed = false;
+            for (uint32_t j = 0u; j < fc; j++) {
+                if (a.d_post_alive[fs + j] != 1u) continue;
+                a.d_post_alive[fs + j] = 2u;
+                IrFuncMeta fm = a.d_ir_meta[fs + j];
+                uint32_t ir_e = fm.ir_off + fm.ir_len;
+                for (uint32_t k = fm.ir_off; k < ir_e; k++) {
+                    IrOp o = a.d_ir_arena[k];
+                    if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+                        (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+                        uint32_t tsid = (uint32_t)o.imm;
+                        if (tsid < nsyms) {
+                            uint32_t tj = my_s2j[tsid];
+                            if (tj < fc && a.d_post_alive[fs + tj] == 0u) {
+                                a.d_post_alive[fs + tj] = 1u;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (uint32_t j = tid; j < fc; j += bsz) {
+        if (a.d_post_alive[fs + j] == 0u) {
+            a.d_jobs[fs + j].func_flags |= 16u;
+            uint32_t sid = a.d_jobs[fs + j].sym_id;
+            if (sid < nsyms) {
+                env.syms[sid].is_defined = 0u;
+                env.syms[sid].linkage = LINK_LOCAL;
+            }
+        }
+    }
 }
 
 struct ArchDOptRegallocArgs {

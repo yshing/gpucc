@@ -328,6 +328,11 @@ inline void tu_upsert_cdata_item(
 // ============================================================
 // GNU Attributes Skipper (zero recursion!)
 // ============================================================
+GPUCC_NOINLINE int64_t eval_const_expr_iter(
+    thread TokCursor& cur, device TuEnv& env,
+    const thread LocalTypedefTable* ltabs,
+    bool stop_at_comma);
+
 GPUCC_NOINLINE void skip_gnu_attrs(
     thread TokCursor& cur, device TuEnv& env,
     thread uint16_t& flags, thread uint16_t& align_ov,
@@ -341,12 +346,25 @@ GPUCC_NOINLINE void skip_gnu_attrs(
         if (k == TK_ALIGNAS) {
             cur.pos++;
             if (cur.match(TK_LPAREN)) {
-                if (cur.kind() == TK_INT) {
-                    uint16_t al = (uint16_t)cur.tok_val();
-                    if (al > align_ov) align_ov = al;
+                uint32_t as = cur.pos;
+                int d2 = 1;
+                while (cur.pos < cur.end && d2 > 0) {
+                    uint8_t tk = cur.kinds[cur.pos++];
+                    if (tk == TK_LPAREN) d2++; else if (tk == TK_RPAREN) d2--;
                 }
-                while (cur.pos < cur.end && cur.kind() != TK_RPAREN) cur.pos++;
-                cur.match(TK_RPAREN);
+                uint32_t ae = (d2 == 0 && cur.pos > as) ? (cur.pos - 1u) : cur.pos;
+                if (ae > as) {
+                    int64_t av = 0ll;
+                    if (as + 1u == ae && cur.kinds[as] == TK_INT) {
+                        av = (int64_t)cur.vals[as];
+                    } else {
+                        TokCursor ac = cur; ac.pos = as; ac.end = ae;
+                        av = eval_const_expr_iter(ac, env, nullptr, true);
+                    }
+                    if (av > 0ll && av <= 32768ll && (av & (av - 1ll)) == 0ll && (uint16_t)av > align_ov) {
+                        align_ov = (uint16_t)av;
+                    }
+                }
             }
             continue;
         }
@@ -414,23 +432,58 @@ GPUCC_NOINLINE void skip_gnu_attrs(
                             flags |= SF_WEAK;
                         } else if (dev_streq_cstr(an, alen, "aligned") || dev_streq_cstr(an, alen, "__aligned__")) {
                             if (cur.match(TK_LPAREN)) {
-                                if (cur.kind() == TK_INT) {
-                                    uint16_t al = (uint16_t)cur.tok_val();
-                                    if (al > align_ov) align_ov = al;
-                                }
+                                uint32_t as = cur.pos;
                                 int d2 = 1;
                                 while (cur.pos < cur.end && d2 > 0) {
                                     uint8_t tk = cur.kinds[cur.pos++];
                                     if (tk == TK_LPAREN) d2++; else if (tk == TK_RPAREN) d2--;
+                                }
+                                uint32_t ae = (d2 == 0 && cur.pos > as) ? (cur.pos - 1u) : cur.pos;
+                                if (ae > as) {
+                                    int64_t av = 0ll;
+                                    if (as + 1u == ae && cur.kinds[as] == TK_INT) {
+                                        av = (int64_t)cur.vals[as];
+                                    } else {
+                                        TokCursor ac = cur; ac.pos = as; ac.end = ae;
+                                        av = eval_const_expr_iter(ac, env, nullptr, true);
+                                    }
+                                    if (av > 0ll && av <= 32768ll && (av & (av - 1ll)) == 0ll && (uint16_t)av > align_ov) {
+                                        align_ov = (uint16_t)av;
+                                    }
                                 }
                             } else {
                                 if (16u > align_ov) align_ov = 16u;
                             }
                         } else if (attr && (dev_streq_cstr(an, alen, "section") || dev_streq_cstr(an, alen, "__section__"))) {
                             if (cur.match(TK_LPAREN)) {
-                                if (cur.kind() == TK_STR && cur.tok_len() >= 2u) {
-                                    attr->sec_off = cur.tok_off() + 1u;
-                                    attr->sec_len = cur.tok_len() - 2u;
+                                if (cur.kind() == TK_STR) {
+                                    uint32_t s0 = cur.pos;
+                                    uint32_t nstr = 0u, tot_len = 0u;
+                                    while (s0 + nstr < cur.end && cur.kinds[s0 + nstr] == TK_STR) {
+                                        uint32_t sl = cur.lens[s0 + nstr];
+                                        if (sl >= 2u) tot_len += (sl - 2u);
+                                        nstr++;
+                                    }
+                                    if (nstr == 1u && tot_len > 0u) {
+                                        attr->sec_off = cur.offs[s0] + 1u;
+                                        attr->sec_len = tot_len;
+                                    } else if (nstr > 1u && tot_len > 0u) {
+                                        uint32_t synth_off = tu_alloc_synth(env, tot_len);
+                                        if (synth_off != UINT32_MAX) {
+                                            uint32_t w = 0u;
+                                            for (uint32_t k2 = 0u; k2 < nstr; k2++) {
+                                                uint32_t so = cur.offs[s0 + k2];
+                                                uint32_t sl = cur.lens[s0 + k2];
+                                                if (sl >= 2u) {
+                                                    for (uint32_t j = 0u; j < sl - 2u; j++) {
+                                                        env.synth_names[synth_off + w++] = cur.src[so + 1u + j];
+                                                    }
+                                                }
+                                            }
+                                            attr->sec_off = synth_off | 0x80000000u;
+                                            attr->sec_len = tot_len;
+                                        }
+                                    }
                                 }
                                 int d2 = 1;
                                 while (cur.pos < cur.end && d2 > 0) {
@@ -673,6 +726,77 @@ inline uint8_t ce_ct_from_tid(device const TuEnv& env, uint32_t tid) {
     return u ? 3u : 2u; // 0=i32, 1=u32, 2=i64, 3=u64
 }
 
+// Check whether [s, e) consists only of compile-time constant tokens/enumvals/const-inline2 calls/known locals
+GPUCC_NOINLINE bool ce_span_is_pure_const(
+    const thread TokCursor& cur,
+    device const TuEnv& env,
+    const thread LocalTypedefTable* ltabs,
+    uint32_t s,
+    uint32_t e)
+{
+    if (s >= e) return false;
+    for (uint32_t p = s; p < e; p++) {
+        uint8_t k = cur.kinds[p];
+        if (k == TK_INT || k == TK_CHAR || k == TK_FLOAT || k == TK_STR ||
+            k == TK_INT_KW || k == TK_LONG || k == TK_SHORT || k == TK_CHAR_KW ||
+            k == TK_UNSIGNED || k == TK_SIGNED || k == TK_BOOL ||
+            k == TK_LPAREN || k == TK_RPAREN ||
+            k == TK_PLUS || k == TK_MINUS || k == TK_STAR || k == TK_SLASH || k == TK_PERCENT ||
+            k == TK_SHL || k == TK_SHR || k == TK_LT || k == TK_GT || k == TK_LE || k == TK_GE ||
+            k == TK_EQ || k == TK_NE || k == TK_AMP || k == TK_CARET || k == TK_PIPE ||
+            k == TK_LAND || k == TK_LOR || k == TK_BANG || k == TK_TILDE ||
+            k == TK_QUEST || k == TK_COLON) {
+            continue;
+        }
+        if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_CONSTANT_P || k == TK_BUILTIN_OFFSETOF || k == TK_BUILTIN_OBJ_SIZE) {
+            if (p + 1u < e && cur.kinds[p + 1u] == TK_LPAREN) {
+                int pd = 1; p += 2u;
+                bool has_brace = false, has_colon = false;
+                while (p < e && pd > 0) {
+                    uint8_t ik = cur.kinds[p];
+                    if (ik == TK_LBRACE) has_brace = true;
+                    else if (ik == TK_COLON) has_colon = true;
+                    if (ik == TK_LPAREN) pd++;
+                    else if (ik == TK_RPAREN) pd--;
+                    p++;
+                }
+                if ((k == TK_SIZEOF || k == TK_ALIGNOF) && has_brace && !has_colon) return false;
+                p--;
+                continue;
+            }
+            return false;
+        }
+        if (k == TK_IDENT) {
+            uint64_t h = cur.ts->d_val[p];
+            uint32_t no = cur.ts->d_off[p];
+            uint32_t nl = cur.ts->d_len[p];
+            if (ltabs) {
+                int32_t li = ltabs->find_local_var(cur.src, h, cur.src + no, nl);
+                if (li >= 0) {
+                    if (ltabs->locals[li].kind == 3u || ltabs->locals[li].known_kind == 1u) continue;
+                    return false;
+                }
+            }
+            int32_t sid = tu_find_sym_ro(env, cur.src, env.sym_hash, h, cur.src + no, nl);
+            if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) continue;
+            if (sid >= 0 && env.syms[sid].kind == SYM_FUNC && env.syms[sid].is_inline_asm == 2u &&
+                p + 1u < e && cur.kinds[p + 1u] == TK_LPAREN) {
+                int pd = 1; p += 2u;
+                while (p < e && pd > 0) {
+                    if (cur.kinds[p] == TK_LPAREN) pd++;
+                    else if (cur.kinds[p] == TK_RPAREN) pd--;
+                    p++;
+                }
+                p--;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
 GPUCC_NOINLINE bool ce_apply_top(thread int64_t* vals, thread uint8_t* vct, thread uint8_t* ops, thread int& vsp, thread int& osp) {
     if (osp <= 0) return false;
     uint8_t o = ops[--osp];
@@ -753,6 +877,7 @@ GPUCC_NOINLINE uint32_t ce_parse_simple_type(thread TokCursor& cur, device TuEnv
     while (cur.pos < cur.end) {
         uint8_t k = cur.kind();
         if (k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT || k == TK_EXTENSION) { cur.pos++; continue; }
+        if (k == TK_ATTRIBUTE) { cur.pos++; if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN); continue; }
         if (k == TK_VOID) { hv = true; cur.pos++; continue; }
         if (k == TK_BOOL) { hb = true; cur.pos++; continue; }
         if (k == TK_CHAR_KW) { hc = true; cur.pos++; continue; }
@@ -807,6 +932,139 @@ GPUCC_NOINLINE uint32_t ce_parse_simple_type(thread TokCursor& cur, device TuEnv
     }
     (void)hsg;
     return tid;
+}
+
+// Layer-0 expression type resolver for sizeof(expr) / alignof(expr) and parse_typeof_spec (ZERO recursion!)
+GPUCC_NOINLINE uint32_t ce_resolve_expr_type(
+    TokCursor tp, device TuEnv& env, const thread LocalTypedefTable* ltabs)
+{
+    for (int u = 0; u < 4 && tp.pos < tp.end && tp.kind() == TK_TYPEOF && tp.kind(1u) == TK_LPAREN; u++) {
+        tp.pos += 2u;
+    }
+    if (tp.pos + 1u < tp.end && tp.kind() == TK_GENERIC && tp.kind(1u) == TK_LPAREN) {
+        tp.pos += 2u;
+    }
+    if (tp.pos >= tp.end) return UINT32_MAX;
+    if (tp.kind() != TK_TYPEOF && is_type_start_tok(tp, env, ltabs)) {
+        uint32_t tid = ce_parse_simple_type(tp, env, ltabs);
+        while (tp.pos < tp.end && (tp.kind() == TK_STAR || tp.kind() == TK_CONST ||
+               tp.kind() == TK_VOLATILE || tp.kind() == TK_RESTRICT)) {
+            if (tp.kind() == TK_STAR) tid = tu_make_ptr(env, tid);
+            tp.pos++;
+        }
+        return tid;
+    }
+    // Track prefix */& per paren depth so `(*(&t->rseq->rseq_cs))` applies inner `&` before outer `*`!
+    uint8_t ops_stk[16]; // 0 = deref (*), 1 = addr (&)
+    int pdep_base[12];
+    int ops_cnt = 0;
+    int pdep = 0;
+    pdep_base[0] = 0;
+    while (tp.pos < tp.end && pdep < 11) {
+        uint8_t lk = tp.kind();
+        if (lk == TK_LPAREN) {
+            tp.pos++;
+            pdep++;
+            pdep_base[pdep] = ops_cnt;
+        } else if (lk == TK_STAR || lk == TK_AMP) {
+            if (ops_cnt < 16) ops_stk[ops_cnt++] = (lk == TK_AMP) ? 1u : 0u;
+            tp.pos++;
+        } else break;
+    }
+    uint32_t tid = UINT32_MAX;
+    if (pdep > 0 && tp.pos < tp.end && is_type_start_tok(tp, env, ltabs)) {
+        tid = ce_parse_simple_type(tp, env, ltabs);
+        while (tp.pos < tp.end && (tp.kind() == TK_STAR || tp.kind() == TK_CONST ||
+               tp.kind() == TK_VOLATILE || tp.kind() == TK_RESTRICT)) {
+            if (tp.kind() == TK_STAR) tid = tu_make_ptr(env, tid);
+            tp.pos++;
+        }
+        if (tp.pos < tp.end && tp.kind() == TK_RPAREN) {
+            tp.pos++;
+            pdep--;
+            int cd = 0;
+            while (tp.pos < tp.end) {
+                uint8_t ck = tp.kind();
+                if (ck == TK_LPAREN || ck == TK_LBRACK || ck == TK_LBRACE) cd++;
+                else if (ck == TK_RPAREN || ck == TK_RBRACK || ck == TK_RBRACE) {
+                    if (cd == 0) break;
+                    cd--;
+                }
+                tp.pos++;
+            }
+        }
+    } else if (tp.pos < tp.end && tp.kind() == TK_IDENT) {
+        int32_t lv = ltabs ? ltabs->find_local_var(tp.src, tp.tok_val(), tp.tok_str(), tp.tok_len()) : -1;
+        if (lv >= 0 && ltabs->locals[lv].type_id < env.max_types) {
+            tid = ltabs->locals[lv].type_id;
+        } else {
+            int32_t sid = tu_find_sym(env, tp.src, env.sym_hash, tp.tok_val(), tp.tok_str(), tp.tok_len());
+            if (sid >= 0 && env.syms[sid].type_id < env.max_types) tid = env.syms[sid].type_id;
+        }
+        tp.pos++;
+    } else if (tp.pos < tp.end && tp.kind() == TK_INT) {
+        uint16_t fl = tp.tok_flags();
+        bool is_u = (fl & TF_UNSIGNED) != 0u;
+        bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0u;
+        tid = is_l ? (is_u ? TID_U64 : TID_I64) : (is_u ? TID_U32 : TID_I32);
+        tp.pos++;
+    } else if (tp.pos < tp.end && tp.kind() == TK_CHAR) {
+        tid = TID_I32;
+        tp.pos++;
+    } else if (tp.pos < tp.end && tp.kind() == TK_FLOAT) {
+        tid = TID_F64;
+        tp.pos++;
+    }
+    while (tp.pos < tp.end && tid != UINT32_MAX && tid < env.max_types) {
+        uint8_t tk2 = tp.kind();
+        if (tk2 == TK_RPAREN) {
+            int base = pdep_base[pdep];
+            while (ops_cnt > base && tid != UINT32_MAX && tid < env.max_types) {
+                uint8_t op = ops_stk[--ops_cnt];
+                if (op == 1u) {
+                    tid = tu_make_ptr(env, tid);
+                } else if (env.types[tid].kind == TY_PTR || env.types[tid].kind == TY_ARRAY) {
+                    tid = env.types[tid].base;
+                } else {
+                    tid = UINT32_MAX;
+                }
+            }
+            if (pdep == 0) break;
+            pdep--;
+            tp.pos++;
+        } else if ((tk2 == TK_DOT || tk2 == TK_ARROW) && tp.kind(1u) == TK_IDENT) {
+            if (tk2 == TK_ARROW && (env.types[tid].kind == TY_PTR || env.types[tid].kind == TY_ARRAY)) {
+                tid = env.types[tid].base;
+            }
+            FieldRec f = {}; uint32_t ex = 0u;
+            if (tid < env.max_types && tu_find_field(env, tp.src, tid, tp.ts->d_val[tp.pos + 1u],
+                                                     tp.src + tp.ts->d_off[tp.pos + 1u], tp.ts->d_len[tp.pos + 1u], f, ex)) {
+                tid = f.type_id;
+            } else { tid = UINT32_MAX; break; }
+            tp.pos += 2u;
+        } else if (tk2 == TK_LBRACK) {
+            tp.skip_balanced(TK_LBRACK, TK_RBRACK);
+            if (env.types[tid].kind == TY_PTR || env.types[tid].kind == TY_ARRAY) {
+                tid = env.types[tid].base;
+            } else { tid = UINT32_MAX; break; }
+        } else if (tk2 == TK_LPAREN) {
+            tp.skip_balanced(TK_LPAREN, TK_RPAREN);
+            if (env.types[tid].kind == TY_PTR && env.types[tid].base < env.max_types &&
+                env.types[env.types[tid].base].kind == TY_FUNC) {
+                tid = env.types[tid].base;
+            }
+            if (env.types[tid].kind == TY_FUNC) {
+                tid = env.types[tid].base;
+            } else { tid = UINT32_MAX; break; }
+        } else break;
+    }
+    while (ops_cnt > 0 && tid != UINT32_MAX && tid < env.max_types) {
+        uint8_t op = ops_stk[--ops_cnt];
+        if (op == 1u) tid = tu_make_ptr(env, tid);
+        else if (env.types[tid].kind == TY_PTR || env.types[tid].kind == TY_ARRAY) tid = env.types[tid].base;
+        else tid = UINT32_MAX;
+    }
+    return (tid != UINT32_MAX && tid < env.max_types) ? tid : UINT32_MAX;
 }
 
 GPUCC_NOINLINE int64_t eval_const_expr_iter(
@@ -880,40 +1138,44 @@ GPUCC_NOINLINE int64_t eval_const_expr_iter(
                 uint32_t sz = 0u;
                 if (cur.kind() == TK_LPAREN) {
                     TokCursor tp = cur; tp.pos++;
-                    if (is_type_start_tok(tp, env, ltabs)) {
+                    if (tp.kind() == TK_STRUCT && tp.kind(1u) == TK_LBRACE) {
+                        tp.pos++;
+                        tp.skip_balanced(TK_LBRACE, TK_RBRACE);
+                        sz = 0u;
+                        cur.pos = tp.pos;
+                        cur.match(TK_RPAREN);
+                    } else if (tp.kind() != TK_TYPEOF && is_type_start_tok(tp, env, ltabs)) {
                         uint32_t tid = ce_parse_simple_type(tp, env, ltabs);
                         mark_if_incomplete_deferred(cur, env, tid);
                         sz = is_al ? (uint32_t)env.types[tid].align : env.types[tid].size;
                         cur.pos = tp.pos;
                         cur.match(TK_RPAREN);
-                    } else if (tp.kind() == TK_IDENT) {
-                        int32_t lv = ltabs ? ltabs->find_local_var(cur.src, tp.tok_val(), tp.tok_str(), tp.tok_len()) : -1;
-                        if (lv >= 0 && ltabs->locals[lv].type_id < env.max_types) {
-                            mark_if_incomplete_deferred(cur, env, ltabs->locals[lv].type_id);
-                            TypeRec tt = env.types[ltabs->locals[lv].type_id];
-                            sz = is_al ? (uint32_t)tt.align : tt.size;
-                        } else {
-                            int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, tp.tok_val(), tp.tok_str(), tp.tok_len());
-                            if (sid >= 0 && env.syms[sid].type_id < env.max_types) {
-                                mark_if_incomplete_deferred(cur, env, env.syms[sid].type_id);
-                                TypeRec tt = env.types[env.syms[sid].type_id];
-                                sz = is_al ? (uint32_t)tt.align : tt.size;
-                            }
-                        }
-                        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                     } else if (tp.kind() == TK_STR) {
                         uint32_t sl = tp.tok_len();
                         sz = is_al ? 1u : (sl >= 2u ? (sl - 1u) : 1u);
                         cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                     } else {
-                        sz = is_al ? 4u : 4u;
+                        uint32_t tid = ce_resolve_expr_type(tp, env, ltabs);
+                        if (tid != UINT32_MAX && tid < env.max_types) {
+                            mark_if_incomplete_deferred(cur, env, tid);
+                            sz = is_al ? (uint32_t)env.types[tid].align : env.types[tid].size;
+                        } else {
+                            sz = 4u;
+                        }
                         cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                     }
                 } else if (cur.kind() == TK_IDENT) {
-                    int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
-                    if (sid >= 0 && env.syms[sid].type_id < env.max_types) {
-                        mark_if_incomplete_deferred(cur, env, env.syms[sid].type_id);
-                        TypeRec tt = env.types[env.syms[sid].type_id];
+                    uint32_t tid = UINT32_MAX;
+                    int32_t lv = ltabs ? ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len()) : -1;
+                    if (lv >= 0 && ltabs->locals[lv].type_id < env.max_types) {
+                        tid = ltabs->locals[lv].type_id;
+                    } else {
+                        int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
+                        if (sid >= 0 && env.syms[sid].type_id < env.max_types) tid = env.syms[sid].type_id;
+                    }
+                    if (tid != UINT32_MAX && tid < env.max_types) {
+                        mark_if_incomplete_deferred(cur, env, tid);
+                        TypeRec tt = env.types[tid];
                         sz = is_al ? (uint32_t)tt.align : tt.size;
                     }
                     cur.pos++;
@@ -956,18 +1218,41 @@ GPUCC_NOINLINE int64_t eval_const_expr_iter(
                 if (vsp < 48) { vals[vsp] = (int64_t)off; vct[vsp] = 3u; vsp++; }
                 expect_val = false; continue;
             }
+            if (k == TK_BUILTIN_OBJ_SIZE) {
+                cur.pos++;
+                int64_t val = -1ll;
+                if (cur.kind() == TK_LPAREN) {
+                    uint32_t as = cur.pos + 1u;
+                    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    uint32_t ae = (cur.pos > as) ? (cur.pos - 1u) : as;
+                    int d = 0; uint32_t cp = as;
+                    while (cp < ae) {
+                        uint8_t tk = cur.kinds[cp];
+                        if (tk == TK_LPAREN) d++;
+                        else if (tk == TK_RPAREN) { if (d == 0) break; d--; }
+                        else if (tk == TK_COMMA && d == 0) break;
+                        cp++;
+                    }
+                    int64_t os_type = 0ll;
+                    if (cp < ae && cur.kinds[cp] == TK_COMMA) {
+                        uint32_t tp = cp + 1u;
+                        while (tp < ae && cur.kinds[tp] == TK_LPAREN) tp++;
+                        if (tp < ae && cur.kinds[tp] == TK_INT) os_type = (int64_t)cur.vals[tp];
+                    }
+                    val = (os_type & 2ll) ? 0ll : -1ll;
+                }
+                if (vsp < 48) { vals[vsp] = val; vct[vsp] = 0u; vsp++; }
+                expect_val = false; continue;
+            }
             if (k == TK_BUILTIN_CONSTANT_P || k == TK_BUILTIN_EXPECT) {
                 cur.pos++;
-                int64_t val = (k == TK_BUILTIN_CONSTANT_P) ? 1 : 0;
+                int64_t val = 0;
                 if (cur.kind() == TK_LPAREN) {
-                    if (k == TK_BUILTIN_EXPECT) {
-                        uint32_t sv = cur.pos;
-                        cur.pos++;
-                        // Skip to end of paren
-                        cur.pos = sv;
-                        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-                    } else {
-                        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    uint32_t arg_s = cur.pos + 1u;
+                    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    uint32_t arg_e = (cur.pos > arg_s) ? (cur.pos - 1u) : arg_s;
+                    if (k == TK_BUILTIN_CONSTANT_P) {
+                        val = ce_span_is_pure_const(cur, env, ltabs, arg_s, arg_e) ? 1 : 0;
                     }
                 }
                 if (vsp < 48) { vals[vsp] = val; vct[vsp] = 0u; vsp++; }
@@ -975,11 +1260,15 @@ GPUCC_NOINLINE int64_t eval_const_expr_iter(
             }
             if (k == TK_IDENT) {
                 int64_t iv = 0;
+                uint8_t iv_ct = 0u;
                 bool matched_inl2 = false;
                 if (ltabs) {
                     int32_t lv = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
                     if (lv >= 0 && (ltabs->locals[lv].kind == 3u || ltabs->locals[lv].known_kind == 1u)) {
                         iv = ltabs->locals[lv].enum_val;
+                        if (ltabs->locals[lv].known_kind == 1u) {
+                            iv_ct = ce_ct_from_tid(env, ltabs->locals[lv].type_id);
+                        }
                     } else {
                         int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
                         if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) iv = env.syms[sid].val;
@@ -998,7 +1287,7 @@ GPUCC_NOINLINE int64_t eval_const_expr_iter(
                         matched_inl2 = true;
                     }
                 }
-                if (vsp < 48) { vals[vsp] = iv; vct[vsp] = 0u; vsp++; }
+                if (vsp < 48) { vals[vsp] = iv; vct[vsp] = iv_ct; vsp++; }
                 cur.pos++;
                 if (matched_inl2 && cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                 expect_val = false; continue;
@@ -1081,6 +1370,161 @@ inline int64_t parse_const_expr(thread TokCursor& cur, device TuEnv& env, int = 
 }
 inline int64_t eval_const_expr_lt(thread TokCursor& cur, device TuEnv& env, const thread LocalTypedefTable* ltabs, int = 0) {
     return eval_const_expr_iter(cur, env, ltabs, true);
+}
+
+// Flat zero-recursion evaluator for constant ternary / __builtin_expect / `expr & 0` spans
+GPUCC_NOINLINE bool eval_const_ternary_span(
+    TokCursor cur,
+    device TuEnv& env,
+    const thread LocalTypedefTable* ltabs,
+    uint32_t s,
+    uint32_t e,
+    thread int64_t& out_val)
+{
+    for (int iter = 0; iter < 6; iter++) {
+        // Peel outer matching parens and TK_BUILTIN_EXPECT(expr, hint)
+        for (int p_it = 0; p_it < 6; p_it++) {
+            bool peeled = false;
+            while (s < e && cur.kinds[s] == TK_LPAREN && cur.kinds[e - 1u] == TK_RPAREN) {
+                int pd = 0; bool wraps = true;
+                for (uint32_t p = s; p + 1u < e; p++) {
+                    if (cur.kinds[p] == TK_LPAREN) pd++;
+                    else if (cur.kinds[p] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+                }
+                if (!wraps) break;
+                s++; e--; peeled = true;
+            }
+            if (s + 3u < e && cur.kinds[s] == TK_BUILTIN_EXPECT && cur.kinds[s + 1u] == TK_LPAREN) {
+                int pd = 1; uint32_t comma = UINT32_MAX, rp = e;
+                for (uint32_t p = s + 2u; p < e; p++) {
+                    uint8_t pk = cur.kinds[p];
+                    if (pk == TK_LPAREN) pd++;
+                    else if (pk == TK_RPAREN) { pd--; if (pd == 0) { rp = p; break; } }
+                    else if (pk == TK_COMMA && pd == 1 && comma == UINT32_MAX) comma = p;
+                }
+                if (rp == e - 1u && comma != UINT32_MAX && comma > s + 2u) {
+                    s = s + 2u; e = comma; peeled = true;
+                }
+            }
+            if (!peeled) break;
+        }
+        if (s >= e) return false;
+        // Scan for top-level `?:`
+        uint32_t qp = UINT32_MAX, cp = UINT32_MAX;
+        int pd = 0, qd = 0;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t pk = cur.kinds[p];
+            if (pk == TK_LPAREN || pk == TK_LBRACK || pk == TK_LBRACE) pd++;
+            else if (pk == TK_RPAREN || pk == TK_RBRACK || pk == TK_RBRACE) { if (pd > 0) pd--; }
+            else if (pd == 0) {
+                if (pk == TK_QUEST) {
+                    if (qp == UINT32_MAX) qp = p;
+                    else qd++;
+                } else if (pk == TK_COLON && qp != UINT32_MAX) {
+                    if (qd == 0) { cp = p; break; }
+                    qd--;
+                }
+            }
+        }
+        if (qp != UINT32_MAX && cp != UINT32_MAX && qp > s && cp > qp + 1u && cp + 1u < e) {
+            uint32_t cs = s, ce = qp;
+            while (cs < ce && cur.kinds[cs] == TK_LPAREN && cur.kinds[ce - 1u] == TK_RPAREN) {
+                int cpd = 0; bool wraps = true;
+                for (uint32_t p = cs; p + 1u < ce; p++) {
+                    if (cur.kinds[p] == TK_LPAREN) cpd++;
+                    else if (cur.kinds[p] == TK_RPAREN) { cpd--; if (cpd == 0) { wraps = false; break; } }
+                }
+                if (!wraps) break;
+                cs++; ce--;
+            }
+            int64_t cond_val = 0ll;
+            bool cond_ok = false;
+            if (cs + 2u < ce && cur.kinds[cs] == TK_BUILTIN_CONSTANT_P && cur.kinds[cs + 1u] == TK_LPAREN) {
+                int cpd = 1; uint32_t p = cs + 2u;
+                while (p < ce && cpd > 0) {
+                    if (cur.kinds[p] == TK_LPAREN) cpd++;
+                    else if (cur.kinds[p] == TK_RPAREN) cpd--;
+                    p++;
+                }
+                if (p == ce) {
+                    uint32_t as = cs + 2u, ae = ce - 1u;
+                    // Inline 2-iteration ternary fold on argument of __builtin_constant_p(...)
+                    for (int ai = 0; ai < 2; ai++) {
+                        while (as < ae && cur.kinds[as] == TK_LPAREN && cur.kinds[ae - 1u] == TK_RPAREN) {
+                            int apd = 0; bool wraps = true;
+                            for (uint32_t q = as; q + 1u < ae; q++) {
+                                if (cur.kinds[q] == TK_LPAREN) apd++;
+                                else if (cur.kinds[q] == TK_RPAREN) { apd--; if (apd == 0) { wraps = false; break; } }
+                            }
+                            if (!wraps) break;
+                            as++; ae--;
+                        }
+                        uint32_t aqp = UINT32_MAX, acp = UINT32_MAX;
+                        int apd = 0, aqd = 0;
+                        for (uint32_t q = as; q < ae; q++) {
+                            uint8_t ak = cur.kinds[q];
+                            if (ak == TK_LPAREN || ak == TK_LBRACK || ak == TK_LBRACE) apd++;
+                            else if (ak == TK_RPAREN || ak == TK_RBRACK || ak == TK_RBRACE) { if (apd > 0) apd--; }
+                            else if (apd == 0) {
+                                if (ak == TK_QUEST) { if (aqp == UINT32_MAX) aqp = q; else aqd++; }
+                                else if (ak == TK_COLON && aqp != UINT32_MAX) {
+                                    if (aqd == 0) { acp = q; break; }
+                                    aqd--;
+                                }
+                            }
+                        }
+                        if (aqp != UINT32_MAX && acp != UINT32_MAX && aqp > as && acp > aqp + 1u && acp + 1u < ae &&
+                            ce_span_is_pure_const(cur, env, ltabs, as, aqp)) {
+                            TokCursor cc = cur; cc.pos = as; cc.end = aqp;
+                            int64_t av = eval_const_expr_lt(cc, env, ltabs);
+                            if (cc.pos == aqp) {
+                                if (av != 0ll) { as = aqp + 1u; ae = acp; }
+                                else { as = acp + 1u; }
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    cond_val = ce_span_is_pure_const(cur, env, ltabs, as, ae) ? 1ll : 0ll;
+                    cond_ok = true;
+                }
+            }
+            if (!cond_ok && ce_span_is_pure_const(cur, env, ltabs, cs, ce)) {
+                TokCursor cc = cur; cc.pos = cs; cc.end = ce;
+                cond_val = eval_const_expr_lt(cc, env, ltabs);
+                if (cc.pos == ce) cond_ok = true;
+            }
+            if (!cond_ok) return false;
+            if (cond_val != 0ll) { s = qp + 1u; e = cp; }
+            else { s = cp + 1u; }
+            continue;
+        }
+        // No top-level ternary: check pure const
+        if (ce_span_is_pure_const(cur, env, ltabs, s, e)) {
+            TokCursor cc = cur; cc.pos = s; cc.end = e;
+            int64_t v = eval_const_expr_lt(cc, env, ltabs);
+            if (cc.pos == e) { out_val = v; return true; }
+        }
+        // Handle top-level `expr & 0` or `0 & expr`
+        pd = 0;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t pk = cur.kinds[p];
+            if (pk == TK_LPAREN || pk == TK_LBRACK || pk == TK_LBRACE) pd++;
+            else if (pk == TK_RPAREN || pk == TK_RBRACK || pk == TK_RBRACE) { if (pd > 0) pd--; }
+            else if (pd == 0 && pk == TK_AMP && p > s && p + 1u < e) {
+                if (ce_span_is_pure_const(cur, env, ltabs, p + 1u, e)) {
+                    TokCursor cc = cur; cc.pos = p + 1u; cc.end = e;
+                    if (eval_const_expr_lt(cc, env, ltabs) == 0ll && cc.pos == e) { out_val = 0ll; return true; }
+                }
+                if (ce_span_is_pure_const(cur, env, ltabs, s, p)) {
+                    TokCursor cc = cur; cc.pos = s; cc.end = p;
+                    if (eval_const_expr_lt(cc, env, ltabs) == 0ll && cc.pos == p) { out_val = 0ll; return true; }
+                }
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 // ============================================================
@@ -1189,6 +1633,112 @@ struct ParamWorkFrame {
     uint32_t is_variadic;
 };
 
+// Parse GNU `typeof(...)` / `__typeof__(...)` type specifier (strictly DAG, ZERO recursion!).
+// Handles direct types (`typeof(u32)`), expressions (`typeof(*p)`), nested `typeof(typeof(...))`,
+// and C casts inside expressions (`typeof(*((insn_byte_t *)(insn)->next_byte))`, `typeof(((struct foo *)p)->bar)`).
+GPUCC_NOINLINE uint32_t parse_typeof_spec(
+    thread TokCursor& cur, device TuEnv& env, const thread LocalTypedefTable* ltabs)
+{
+    cur.pos++;
+    if (cur.kind() != TK_LPAREN) return TID_I64;
+    TokCursor tp = cur;
+    tp.pos++;
+    // Narrow tp.end to the matching ')' of typeof(...)
+    uint32_t typeof_rp = tp.pos;
+    int tpd = 1;
+    while (typeof_rp < cur.end && tpd > 0) {
+        uint8_t pk = cur.kinds[typeof_rp];
+        if (pk == TK_LPAREN) tpd++;
+        else if (pk == TK_RPAREN) { tpd--; if (tpd == 0) break; }
+        typeof_rp++;
+    }
+    tp.end = typeof_rp;
+    for (int u = 0; u < 8 && tp.pos < tp.end; u++) {
+        if (tp.kind() == TK_TYPEOF && tp.kind(1u) == TK_LPAREN) {
+            uint32_t rp = tp.pos + 2u; int pd = 1;
+            while (rp < tp.end && pd > 0) {
+                uint8_t pk = cur.kinds[rp];
+                if (pk == TK_LPAREN) pd++;
+                else if (pk == TK_RPAREN) { pd--; if (pd == 0) break; }
+                rp++;
+            }
+            tp.pos += 2u; tp.end = rp;
+            continue;
+        }
+        if (tp.pos + 1u < tp.end && tp.kind() == TK_GENERIC && tp.kind(1u) == TK_LPAREN) {
+            tp.pos += 2u;
+            continue;
+        }
+        if (tp.pos + 1u < tp.end && tp.kind() == TK_BUILTIN_CHOOSE_EXPR && tp.kind(1u) == TK_LPAREN) {
+            uint32_t arg_s = tp.pos + 2u;
+            uint32_t c1 = UINT32_MAX, c2 = UINT32_MAX, rp = tp.end;
+            int pd = 1;
+            for (uint32_t p = arg_s; p < tp.end; p++) {
+                uint8_t pk = cur.kinds[p];
+                if (pk == TK_LPAREN || pk == TK_LBRACK || pk == TK_LBRACE) pd++;
+                else if (pk == TK_RPAREN || pk == TK_RBRACK || pk == TK_RBRACE) {
+                    pd--;
+                    if (pd == 0) { rp = p; break; }
+                } else if (pk == TK_COMMA && pd == 1) {
+                    if (c1 == UINT32_MAX) c1 = p;
+                    else if (c2 == UINT32_MAX) c2 = p;
+                }
+            }
+            if (c1 != UINT32_MAX && c2 != UINT32_MAX && rp > c2) {
+                // Lightweight evaluator for __builtin_choose_expr(cond, e1, e2) WITHOUT calling eval_const_expr_iter
+                // (avoids AGX LLVM IR blowup in k_arch_d_parse_* kernels!). Handles integer literals and
+                // `sizeof(a) <relop> sizeof(b) | N` used by Linux __inttype() / __typefits().
+                int64_t cond_val = 0;
+                uint32_t cp = arg_s;
+                while (cp < c1 && cur.kinds[cp] == TK_LPAREN) cp++;
+                if (cp < c1 && cur.kinds[cp] == TK_INT) {
+                    cond_val = (int64_t)cur.vals[cp];
+                } else if (cp < c1 && cur.kinds[cp] == TK_SIZEOF) {
+                    int64_t lhs = 0, rhs = 0;
+                    uint8_t rk = 0u;
+                    for (int side = 0; side < 2 && cp < c1; side++) {
+                        int64_t v = 0;
+                        if (cur.kinds[cp] == TK_INT) {
+                            v = (int64_t)cur.vals[cp++];
+                        } else if (cur.kinds[cp] == TK_SIZEOF && cp + 1u < c1 && cur.kinds[cp + 1u] == TK_LPAREN) {
+                            TokCursor sc = tp; sc.pos = cp + 2u; sc.end = c1;
+                            uint32_t tid = ce_resolve_expr_type(sc, env, ltabs);
+                            uint32_t srp = cp + 2u; int spd = 1;
+                            while (srp < c1 && spd > 0) {
+                                if (cur.kinds[srp] == TK_LPAREN) spd++;
+                                else if (cur.kinds[srp] == TK_RPAREN) { spd--; if (spd == 0) break; }
+                                srp++;
+                            }
+                            cp = (srp < c1) ? (srp + 1u) : c1;
+                            v = (tid != UINT32_MAX && tid < env.max_types) ? (int64_t)env.types[tid].size : 4;
+                        }
+                        if (side == 0) {
+                            lhs = v;
+                            if (cp < c1) rk = cur.kinds[cp++];
+                        } else {
+                            rhs = v;
+                        }
+                    }
+                    if (rk == TK_LE) cond_val = (lhs <= rhs);
+                    else if (rk == TK_LT) cond_val = (lhs < rhs);
+                    else if (rk == TK_GE) cond_val = (lhs >= rhs);
+                    else if (rk == TK_GT) cond_val = (lhs > rhs);
+                    else if (rk == TK_EQ) cond_val = (lhs == rhs);
+                    else if (rk == TK_NE) cond_val = (lhs != rhs);
+                }
+                if (cond_val != 0) { tp.pos = c1 + 1u; tp.end = c2; }
+                else { tp.pos = c2 + 1u; tp.end = rp; }
+                continue;
+            }
+        }
+        break;
+    }
+    uint32_t tid = ce_resolve_expr_type(tp, env, ltabs);
+    uint32_t res_tid = (tid != UINT32_MAX && tid < env.max_types) ? tid : TID_I64;
+    cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+    return res_tid;
+}
+
 GPUCC_NOINLINE bool parse_struct_body_fields_dev(
     device const TokenStreamSoA& ts,
     device TuEnv& env,
@@ -1265,7 +1815,9 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
         bstk[bsp - 1].expanded = 1u;
         BodyJob bj = bstk[bsp - 1];
         TokCursor bc = make_cursor(&ts, bj.bs + 1u, bj.be, dscr);
-        uint32_t fstart = fbuf ? 0u : env.num_fields;
+        bool use_loc = (!fbuf && !env.single_threaded);
+        FieldRec loc_fbuf[16];
+        uint32_t fstart = (fbuf || use_loc) ? 0u : env.num_fields;
         uint32_t nf = 0u;
         uint8_t cur_pack = bj.pack_align;
 
@@ -1304,6 +1856,7 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                 if (fk == TK_UNSIGNED) { fhu = true; bc.pos++; continue; }
                 if (fk == TK_INT128) { fctid = fhu ? TID_U128 : TID_I128; bc.pos++; continue; }
                 if (fk == TK_BUILTIN_VA_LIST) { fctid = TID_VA_LIST; bc.pos++; continue; }
+                if (fk == TK_TYPEOF) { fctid = parse_typeof_spec(bc, env, ltabs); continue; }
                 if (fk == TK_ENUM) { fctid = parse_enum_spec(bc, env, ltabs); continue; }
                 if (fk == TK_STRUCT || fk == TK_UNION) {
                     bool fu = (fk == TK_UNION);
@@ -1375,6 +1928,8 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                     fr.pad = (ff & SF_PACKED) ? 1u : 0u;
                     if (fbuf) {
                         if (nf < fcap) fbuf[nf++] = fr;
+                    } else if (use_loc) {
+                        if (nf < 16u) loc_fbuf[nf++] = fr;
                     } else if (env.num_fields < env.max_fields) {
                         env.fields[env.num_fields++] = fr;
                         nf++;
@@ -1396,7 +1951,8 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                 int fnsuf = 0;
                 if (bc.kind() == TK_LPAREN && bc.kind(1u) == TK_STAR) {
                     bc.pos += 2u;
-                    while (bc.kind() == TK_STAR) bc.pos++;
+                    int star_cnt = 1;
+                    while (bc.kind() == TK_STAR) { star_cnt++; bc.pos++; }
                     while (bc.kind() == TK_CONST || bc.kind() == TK_VOLATILE || bc.kind() == TK_RESTRICT) bc.pos++;
                     if (bc.kind() == TK_LPAREN && bc.kind(1u) == TK_STAR) {
                         bc.pos += 2u;
@@ -1409,7 +1965,10 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                         while (bc.pos < bc.end && bc.kind() != TK_RPAREN) bc.pos++;
                         bc.match(TK_RPAREN);
                         while (bc.kind() == TK_LPAREN) bc.skip_balanced(TK_LPAREN, TK_RPAREN);
-                        ft = TID_VOIDPTR;
+                        TypeRec ftr = {};
+                        ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
+                        ftr.base = TID_VOIDPTR;
+                        ft = tu_make_ptr(env, tu_alloc_type(env, ftr));
                     } else {
                         if (bc.kind() == TK_IDENT) fnt = bc.pos++;
                         while (bc.kind() == TK_LBRACK) {
@@ -1422,10 +1981,10 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                         }
                         while (bc.pos < bc.end && bc.kind() != TK_RPAREN) bc.pos++;
                         bc.match(TK_RPAREN);
-                        uint32_t fp_ret_tid = ft;
-                        uint32_t fp_pstart = 0u, fp_np = 0u;
-                        bool fp_var = false;
                         if (bc.kind() == TK_LPAREN) {
+                            uint32_t fp_ret_tid = ft;
+                            uint32_t fp_pstart = 0u, fp_np = 0u;
+                            bool fp_var = false;
                             bc.pos++;
                             uint32_t pm = bc.dscr ? bc.dscr->param_sp : 0u;
                             uint32_t mlp = (bc.dscr && pm < 512u) ? min(32u, 512u - pm) : 0u;
@@ -1448,11 +2007,20 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                                     if (bc.kind() == TK_LPAREN && bc.kind(1u) == TK_STAR) {
                                         bc.skip_balanced(TK_LPAREN, TK_RPAREN);
                                         while (bc.kind() == TK_LPAREN) bc.skip_balanced(TK_LPAREN, TK_RPAREN);
-                                        ptid = TID_VOIDPTR;
+                                        TypeRec ftr = {};
+                                        ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
+                                        ftr.base = ptid;
+                                        ptid = tu_make_ptr(env, tu_alloc_type(env, ftr));
                                     } else {
                                         if (bc.kind() == TK_IDENT) bc.pos++;
                                         while (bc.kind() == TK_LBRACK) { bc.skip_balanced(TK_LBRACK, TK_RBRACK); ptid = tu_make_ptr(env, ptid); }
-                                        if (bc.kind() == TK_LPAREN) { bc.skip_balanced(TK_LPAREN, TK_RPAREN); ptid = TID_VOIDPTR; }
+                                        if (bc.kind() == TK_LPAREN) {
+                                            bc.skip_balanced(TK_LPAREN, TK_RPAREN);
+                                            TypeRec ftr = {};
+                                            ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
+                                            ftr.base = ptid;
+                                            ptid = tu_alloc_type(env, ftr);
+                                        }
                                     }
                                     skip_gnu_attrs(bc, env, pf, pa);
                                     uint8_t pk = env.types[ptid].kind;
@@ -1482,15 +2050,41 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                             } else if (bc.dscr) {
                                 bc.dscr->param_sp = pm;
                             }
+                            TypeRec ftr = {};
+                            ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
+                            ftr.base = fp_ret_tid;
+                            ftr.members_start = fp_pstart;
+                            ftr.members_count = fp_np;
+                            ftr.is_variadic = fp_var ? 1u : 0u;
+                            ft = tu_alloc_type(env, ftr);
+                        } else {
+                            // Pointer-to-array or grouped pointer field (e.g. `char (*rectype)[0];` in kfifo.h)
+                            uint32_t out_dims[6];
+                            bool out_comp[6];
+                            int n_out = 0;
+                            while (bc.kind() == TK_LBRACK && n_out < 6) {
+                                bc.pos++;
+                                while (bc.kind() == TK_STATIC || bc.kind() == TK_CONST || bc.kind() == TK_RESTRICT || bc.kind() == TK_VOLATILE) bc.pos++;
+                                if (bc.kind() == TK_RBRACK) {
+                                    out_dims[n_out] = 0u;
+                                    out_comp[n_out] = false;
+                                    n_out++;
+                                    bc.pos++;
+                                } else {
+                                    int64_t al = eval_const_expr_iter(bc, env, ltabs, true);
+                                    if (bc.incomplete_tid != UINT32_MAX) { out_incomplete_tid = bc.incomplete_tid; return false; }
+                                    out_dims[n_out] = (uint32_t)(al > 0 ? al : 0);
+                                    out_comp[n_out] = true;
+                                    n_out++;
+                                    while (bc.pos < bc.end && bc.kind() != TK_RBRACK) bc.pos++;
+                                    bc.match(TK_RBRACK);
+                                }
+                            }
+                            for (int oi = n_out - 1; oi >= 0; oi--) {
+                                ft = tu_make_array(env, ft, out_dims[oi], out_comp[oi]);
+                            }
                         }
-                        TypeRec ftr = {};
-                        ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
-                        ftr.base = fp_ret_tid;
-                        ftr.members_start = fp_pstart;
-                        ftr.members_count = fp_np;
-                        ftr.is_variadic = fp_var ? 1u : 0u;
-                        uint32_t fntid = tu_alloc_type(env, ftr);
-                        ft = tu_make_ptr(env, fntid);
+                        for (int st = 0; st < star_cnt; st++) ft = tu_make_ptr(env, ft);
                         for (int s_i = fnsuf - 1; s_i >= 0; s_i--) {
                             ft = tu_make_array(env, ft, fsufs[s_i].data, true);
                         }
@@ -1520,6 +2114,14 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                     int64_t bval = eval_const_expr_iter(bc, env, ltabs, true);
                     if (bc.incomplete_tid != UINT32_MAX) { out_incomplete_tid = bc.incomplete_tid; return false; }
                     bw = (bval <= 0) ? 255u : (uint8_t)bval;
+                    int bpd = 0;
+                    while (bc.pos < bc.end) {
+                        uint8_t bk = bc.kind();
+                        if (bk == TK_LPAREN) bpd++;
+                        else if (bk == TK_RPAREN) { if (bpd > 0) bpd--; }
+                        else if (bpd == 0 && (bk == TK_COMMA || bk == TK_SEMI || bk == TK_RBRACE || bk == TK_ATTRIBUTE)) break;
+                        bc.pos++;
+                    }
                 }
                 skip_gnu_attrs(bc, env, dff, dfa);
                 FieldRec fr = {};
@@ -1536,6 +2138,8 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                 fr.pad = (dff & SF_PACKED) ? 1u : 0u;
                 if (fbuf) {
                     if (nf < fcap) fbuf[nf++] = fr;
+                } else if (use_loc) {
+                    if (nf < 16u) loc_fbuf[nf++] = fr;
                 } else if (env.num_fields < env.max_fields) {
                     env.fields[env.num_fields++] = fr;
                     nf++;
@@ -1545,15 +2149,17 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
             bc.match(TK_SEMI);
             if (bc.pos == fpos0) bc.pos++;
         }
-        if (fbuf) {
+        if (fbuf || use_loc) {
             uint32_t commit_start = 0u;
             if (nf > 0u) {
                 commit_start = env.single_threaded
                     ? (env.num_fields += nf, env.num_fields - nf)
                     : atomicAdd(&env.num_fields, nf);
                 for (uint32_t k = 0u; k < nf; k++) {
-                    if (commit_start + k < env.max_fields) env.fields[commit_start + k] = fbuf[k];
+                    if (commit_start + k < env.max_fields)
+                        env.fields[commit_start + k] = fbuf ? fbuf[k] : loc_fbuf[k];
                 }
+                if (!env.single_threaded) __threadfence();
             }
             uint32_t stored_nf = (nf > 0u && commit_start < env.max_fields)
                 ? min(nf, env.max_fields - commit_start) : 0u;
@@ -1590,13 +2196,13 @@ GPUCC_NOINLINE void ensure_type_complete_toplevel(
     TypeRec lt = env.types[leaf];
     if ((lt.kind != TY_STRUCT && lt.kind != TY_UNION) || lt.is_complete || lt.base == 0u) return;
 
-    struct CompItem { uint32_t tid; uint8_t expanded; uint8_t pad[3]; };
-    CompItem stk[32];
+    struct CompItem { uint32_t tid; uint32_t scan_i; };
+    CompItem stk[64];
     int sp = 1;
-    stk[0] = CompItem{leaf, 0u, {0u, 0u, 0u}};
+    stk[0] = CompItem{leaf, 0u};
     int guard = 0;
 
-    while (sp > 0 && guard++ < 256) {
+    while (sp > 0 && guard++ < 8192) {
         uint32_t tid = stk[sp - 1].tid;
         if (tid >= env.max_types) { sp--; continue; }
         TypeRec t = env.types[tid];
@@ -1616,8 +2222,12 @@ GPUCC_NOINLINE void ensure_type_complete_toplevel(
                 d_def_structs, d_def_struct_cnt, max_def_structs, def.tu_id,
                 inc_tid, laid_out);
             if (!ok && inc_tid != UINT32_MAX) {
-                if (sp < 32 && inc_tid != tid) {
-                    stk[sp++] = CompItem{inc_tid, 0u, {0u, 0u, 0u}};
+                bool on_stk = false;
+                for (int k = 0; k < sp; k++) {
+                    if (stk[k].tid == inc_tid) { on_stk = true; break; }
+                }
+                if (!on_stk && sp < 64) {
+                    stk[sp++] = CompItem{inc_tid, 0u};
                     continue;
                 }
                 sp--;
@@ -1627,25 +2237,31 @@ GPUCC_NOINLINE void ensure_type_complete_toplevel(
             if (laid_out) { def.done = 1u; sp--; continue; }
         }
 
-        if (stk[sp - 1].expanded == 0u) {
-            stk[sp - 1].expanded = 1u;
-            int pushed = 0;
-            uint32_t fs = env.types[tid].members_start;
-            uint32_t nf = env.types[tid].members_count;
-            for (uint32_t i = 0u; i < nf && fs + i < env.max_fields; i++) {
-                uint32_t bt = env.fields[fs + i].type_id;
-                for (int d = 0; d < 8 && bt < env.max_types && env.types[bt].kind == TY_ARRAY; d++) {
-                    bt = env.types[bt].base;
-                }
-                if (bt < env.max_types && bt != tid) {
-                    TypeRec btr = env.types[bt];
-                    if ((btr.kind == TY_STRUCT || btr.kind == TY_UNION) && !btr.is_complete && btr.base > 0u) {
-                        if (sp < 32) { stk[sp++] = CompItem{bt, 0u, {0u, 0u, 0u}}; pushed++; }
+        bool pushed_child = false;
+        uint32_t fs = env.types[tid].members_start;
+        uint32_t nf = env.types[tid].members_count;
+        for (uint32_t i = stk[sp - 1].scan_i; i < nf && fs + i < env.max_fields; i++) {
+            uint32_t bt = env.fields[fs + i].type_id;
+            for (int d = 0; d < 8 && bt < env.max_types && env.types[bt].kind == TY_ARRAY; d++) {
+                bt = env.types[bt].base;
+            }
+            if (bt < env.max_types && bt != tid) {
+                TypeRec btr = env.types[bt];
+                if ((btr.kind == TY_STRUCT || btr.kind == TY_UNION) && !btr.is_complete && btr.base > 0u) {
+                    bool on_stk = false;
+                    for (int k = 0; k < sp; k++) {
+                        if (stk[k].tid == bt) { on_stk = true; break; }
+                    }
+                    if (!on_stk && sp < 64) {
+                        stk[sp - 1].scan_i = i + 1u;
+                        stk[sp++] = CompItem{bt, 0u};
+                        pushed_child = true;
+                        break;
                     }
                 }
             }
-            if (pushed > 0) continue;
         }
+        if (pushed_child) continue;
 
         layout_struct_fields_dev(env, def.tid, def.is_union != 0u, (def.sflags & SF_PACKED) != 0u,
                                  def.salign, def.pack_align, false);
@@ -1707,18 +2323,7 @@ GPUCC_NOINLINE uint32_t decl_parse_type_spec_iter(
         if (k == TK_INT128)   { h128 = true; cur.pos++; continue; }
         if (k == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; cur.pos++; continue; }
         if (k == TK_TYPEOF) {
-            cur.pos++;
-            if (cur.kind() == TK_LPAREN) {
-                TokCursor tp = cur; tp.pos++;
-                if (is_type_start_tok(tp, env, ltabs)) ctid = ce_parse_simple_type(tp, env, ltabs);
-                else if (tp.kind() == TK_IDENT) {
-                    int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, tp.tok_val(), tp.tok_str(), tp.tok_len());
-                    ctid = (sid >= 0) ? env.syms[sid].type_id : TID_I64;
-                } else {
-                    ctid = TID_I64;
-                }
-                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-            }
+            ctid = parse_typeof_spec(cur, env, ltabs);
             continue;
         }
         if (k == TK_ENUM) {
@@ -1930,24 +2535,50 @@ GPUCC_NOINLINE uint32_t decl_parse_declarator_iter(
                             while (cur.kind() == TK_CONST || cur.kind() == TK_VOLATILE || cur.kind() == TK_RESTRICT) cur.pos++;
                         }
                         uint32_t pntok = UINT32_MAX;
-                        if (cur.kind() == TK_LPAREN && cur.kind(1u) == TK_STAR) {
-                            cur.pos += 2u;
-                            while (cur.kind() == TK_STAR) cur.pos++;
+                        bool is_fnptr_param = false;
+                        if (cur.kind() == TK_LPAREN) {
+                            TokCursor lk = cur;
+                            lk.pos++;
+                            uint16_t df_ = 0u, da_ = 0u;
+                            skip_gnu_attrs(lk, env, df_, da_);
+                            while (lk.kind() == TK_CONST || lk.kind() == TK_VOLATILE || lk.kind() == TK_RESTRICT) lk.pos++;
+                            is_fnptr_param = (lk.kind() == TK_STAR);
+                        }
+                        if (is_fnptr_param) {
+                            cur.pos++;
+                            skip_gnu_attrs(cur, env, pf, pa);
+                            while (cur.kind() == TK_CONST || cur.kind() == TK_VOLATILE || cur.kind() == TK_RESTRICT) cur.pos++;
+                            uint32_t star_cnt = 0u;
+                            while (cur.kind() == TK_STAR) { star_cnt++; cur.pos++; }
+                            skip_gnu_attrs(cur, env, pf, pa);
                             while (cur.kind() == TK_CONST || cur.kind() == TK_VOLATILE || cur.kind() == TK_RESTRICT) cur.pos++;
                             if (cur.kind() == TK_IDENT) pntok = cur.pos++;
+                            while (cur.kind() == TK_LBRACK) { cur.skip_balanced(TK_LBRACK, TK_RBRACK); star_cnt++; }
                             while (cur.pos < cur.end && cur.kind() != TK_RPAREN) cur.pos++;
                             cur.match(TK_RPAREN);
                             while (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-                            ptid = TID_VOIDPTR;
+                            TypeRec ftr = {};
+                            ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
+                            ftr.base = ptid;
+                            ptid = tu_alloc_type(env, ftr);
+                            for (uint32_t si_ = 0u; si_ < star_cnt; si_++) ptid = tu_make_ptr(env, ptid);
                         } else {
-                            if (cur.kind() == TK_IDENT) pntok = cur.pos++;
+                            if (cur.kind() == TK_LPAREN && cur.kind(1u) == TK_IDENT && cur.kind(2u) == TK_RPAREN) {
+                                pntok = cur.pos + 1u;
+                                cur.pos += 3u;
+                            } else if (cur.kind() == TK_IDENT) {
+                                pntok = cur.pos++;
+                            }
                             while (cur.kind() == TK_LBRACK) {
                                 cur.skip_balanced(TK_LBRACK, TK_RBRACK);
                                 ptid = tu_make_ptr(env, ptid);
                             }
                             if (cur.kind() == TK_LPAREN) {
                                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-                                ptid = TID_VOIDPTR;
+                                TypeRec ftr = {};
+                                ftr.kind = TY_FUNC; ftr.is_complete = 1u; ftr.size = 8u; ftr.align = 8u;
+                                ftr.base = ptid;
+                                ptid = tu_alloc_type(env, ftr);
                             }
                         }
                         skip_gnu_attrs(cur, env, pf, pa);
@@ -2066,7 +2697,14 @@ GPUCC_NOINLINE uint32_t count_init_array_len(TokCursor cur, device TuEnv& env) {
         if (cur.kind() == TK_LBRACK) {
             cur.pos++;
             int64_t idx = parse_const_expr(cur, env);
-            if (cur.match(TK_RBRACK) && cur.match(TK_ASSIGN)) {
+            if (cur.match(TK_ELLIPSIS)) idx = parse_const_expr(cur, env);
+            cur.match(TK_RBRACK);
+            while (cur.pos < cur.end) {
+                if (cur.kind() == TK_LBRACK) cur.skip_balanced(TK_LBRACK, TK_RBRACK);
+                else if (cur.kind() == TK_DOT && cur.kind(1u) == TK_IDENT) cur.pos += 2u;
+                else break;
+            }
+            if (cur.match(TK_ASSIGN)) {
                 count = (uint32_t)(idx >= 0 ? idx : 0);
             }
         }
@@ -2092,12 +2730,30 @@ GPUCC_NOINLINE uint32_t count_init_array_len(TokCursor cur, device TuEnv& env) {
     return max_idx ? max_idx : 1u;
 }
 
-GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(thread TokCursor& cur, device TuEnv& env) {
+GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(
+    thread TokCursor& cur, device TuEnv& env,
+    int32_t self_sid = -1, uint64_t self_hash = 0ull, uint32_t self_off = 0u, uint32_t self_len = 0u) {
     GlobalInitVal res = {};
     res.fval = f64_zero();
-    // Skip casts like `(const char*)0`, `(void*)&foo`, `(double)1`
+    uint32_t outer_save = cur.pos;
+    int outer_parens = 0;
+    // Skip casts like `(const char*)0`, `(void*)&foo`, `(double)1` AND grouping parens like `(srcu_drive_gp)`
     while (cur.kind() == TK_LPAREN) {
         TokCursor tp = cur; tp.pos++;
+        if (tp.kind() == TK_TYPEOF) {
+            tp.pos++;
+            if (tp.kind() == TK_LPAREN) tp.skip_balanced(TK_LPAREN, TK_RPAREN);
+            while (tp.pos < cur.end && (tp.kind() == TK_STAR || tp.kind() == TK_CONST ||
+                   tp.kind() == TK_VOLATILE || tp.kind() == TK_RESTRICT || tp.kind() == TK_ATTRIBUTE)) {
+                if (tp.kind() == TK_ATTRIBUTE) { tp.pos++; if (tp.kind() == TK_LPAREN) tp.skip_balanced(TK_LPAREN, TK_RPAREN); }
+                else tp.pos++;
+            }
+            if (tp.match(TK_RPAREN)) {
+                if (tp.kind() == TK_LBRACE) break; // compound literal!
+                cur.pos = tp.pos;
+                continue;
+            }
+        }
         if (is_type_start_tok(tp, env, nullptr)) {
             uint32_t ctid = ce_parse_simple_type(tp, env, nullptr);
             if (tp.match(TK_RPAREN)) {
@@ -2107,7 +2763,8 @@ GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(thread TokCursor& cur, devi
                 continue;
             }
         }
-        break;
+        cur.pos++;
+        outer_parens++;
     }
     // Check string literal -> .rodata reloc
     if (cur.kind() == TK_STR) {
@@ -2117,27 +2774,97 @@ GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(thread TokCursor& cur, devi
         res.reloc_tkind = REL_RODATA;
         res.reloc_target = roff;
         res.ival = 0;
+        while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
         if (cur.match(TK_PLUS)) res.ival += parse_const_expr(cur, env);
         else if (cur.match(TK_MINUS)) res.ival -= parse_const_expr(cur, env);
         return res;
     }
-    // Check `&sym` or `sym` (function/array/global pointer reloc)
+    // Check `&sym`, `&((sym).field)`, `(fn)`, or `sym` (function/array/global pointer reloc)
     uint32_t save_p = cur.pos;
     bool has_amp = cur.match(TK_AMP);
+    int inner_parens = 0;
+    if (has_amp) {
+        while (cur.kind() == TK_LPAREN) {
+            TokCursor tp = cur; tp.pos++;
+            if (is_type_start_tok(tp, env, nullptr)) {
+                uint32_t clit_tid = ce_parse_simple_type(tp, env, nullptr);
+                if (tp.match(TK_RPAREN)) {
+                    if (tp.kind() == TK_LBRACE) break;
+                    if (env.types[clit_tid].kind == TY_PTR) {
+                        int64_t base_addr = parse_const_expr(tp, env);
+                        int rem_in = inner_parens;
+                        while (rem_in > 0 && tp.kind() == TK_RPAREN && tp.kind(1u) != TK_COMMA && tp.kind(1u) != TK_RBRACE) {
+                            tp.pos++; rem_in--;
+                            if (tp.kind() == TK_ARROW) break;
+                        }
+                        if (tp.match(TK_ARROW)) {
+                            uint32_t ctid = env.types[clit_tid].base;
+                            int64_t off = base_addr;
+                            while (tp.pos < tp.end) {
+                                if (tp.kind() == TK_IDENT) {
+                                    FieldRec f = {}; uint32_t ex = 0u;
+                                    if (tu_find_field(env, cur.src, ctid, tp.tok_val(), tp.tok_str(), tp.tok_len(), f, ex)) {
+                                        off += (int64_t)(f.offset + ex);
+                                        ctid = f.type_id;
+                                    }
+                                    tp.pos++;
+                                } else if (tp.match(TK_DOT)) {
+                                    continue;
+                                } else if (tp.match(TK_LBRACK)) {
+                                    int64_t idx = parse_const_expr(tp, env);
+                                    while (tp.pos < tp.end && tp.kind() != TK_RBRACK) tp.pos++;
+                                    tp.match(TK_RBRACK);
+                                    if (env.types[ctid].kind == TY_ARRAY || env.types[ctid].kind == TY_PTR) {
+                                        ctid = env.types[ctid].base;
+                                        off += idx * (int64_t)env.types[ctid].size;
+                                    } else {
+                                        off += idx;
+                                    }
+                                } else break;
+                            }
+                            cur.pos = tp.pos;
+                            inner_parens = rem_in;
+                            while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
+                            while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
+                            res.has_reloc = 0u;
+                            res.ival = off;
+                            return res;
+                        }
+                    }
+                }
+            }
+            cur.pos++;
+            inner_parens++;
+        }
+    }
     if (cur.kind() == TK_IDENT) {
-        int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
+        int32_t sid = -1;
+        if (self_sid >= 0 && self_len > 0u && cur.tok_val() == self_hash && cur.tok_len() == self_len &&
+            dev_streq(cur.tok_str(), cur.tok_len(), cur.src + self_off, self_len)) {
+            sid = self_sid;
+        } else {
+            sid = tu_find_sym(env, cur.src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
+        }
         if (sid >= 0) {
             SymRec sr = env.syms[sid];
-            if (sr.kind == SYM_FUNC || (sr.kind == SYM_VAR && (has_amp || env.types[sr.type_id].kind == TY_ARRAY))) {
+            bool allow_sym_dot = (sr.kind == SYM_VAR && !has_amp &&
+                                  sr.type_id < env.max_types &&
+                                  (env.types[sr.type_id].kind == TY_STRUCT || env.types[sr.type_id].kind == TY_UNION) &&
+                                  cur.kind(1u) == TK_DOT);
+            if (sr.kind == SYM_FUNC || (sr.kind == SYM_VAR && (has_amp || env.types[sr.type_id].kind == TY_ARRAY || allow_sym_dot))) {
                 cur.pos++;
-                env.syms[sid].is_referenced = 1u;
                 res.has_reloc = 1u;
                 res.reloc_tkind = REL_SYM;
                 res.reloc_target = (uint32_t)sid;
                 res.ival = 0;
                 uint32_t cur_tid = sr.type_id;
-                // Handle optional `[idx]` / `.field` constant offset chains on `&sym`!
+                if (cur_tid >= env.max_types) cur_tid = TID_VOIDPTR;
+                // Handle optional `[idx]` / `.field` / `)` constant offset chains on `&((sym).field)` or `sym.arr_field`!
                 while (cur.pos < cur.end) {
+                    if (inner_parens > 0 && cur.match(TK_RPAREN)) {
+                        inner_parens--;
+                        continue;
+                    }
                     if (cur.kind() == TK_LBRACK) {
                         cur.pos++;
                         int64_t idx = parse_const_expr(cur, env);
@@ -2158,18 +2885,31 @@ GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(thread TokCursor& cur, devi
                         cur.pos++;
                     } else break;
                 }
-                if (cur.kind() == TK_PLUS) {
-                    cur.pos++;
-                    res.ival += parse_const_expr(cur, env);
-                } else if (cur.kind() == TK_MINUS) {
-                    cur.pos++;
-                    res.ival -= parse_const_expr(cur, env);
+                if (allow_sym_dot && env.types[cur_tid].kind != TY_ARRAY) {
+                    res = {};
+                    res.fval = f64_zero();
+                } else {
+                    env.syms[sid].is_referenced = 1u;
+                    while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
+                    while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
+                    if (cur.kind() == TK_PLUS) {
+                        cur.pos++;
+                        int64_t n = parse_const_expr(cur, env);
+                        uint32_t scale = (!has_amp && env.types[cur_tid].kind == TY_ARRAY) ? env.types[env.types[cur_tid].base].size : 1u;
+                        res.ival += n * (int64_t)scale;
+                    } else if (cur.kind() == TK_MINUS) {
+                        cur.pos++;
+                        int64_t n = parse_const_expr(cur, env);
+                        uint32_t scale = (!has_amp && env.types[cur_tid].kind == TY_ARRAY) ? env.types[env.types[cur_tid].base].size : 1u;
+                        res.ival -= n * (int64_t)scale;
+                    }
+                    return res;
                 }
-                return res;
             }
         }
     }
-    cur.pos = save_p;
+    (void)save_p;
+    cur.pos = outer_save;
     // Check simple float constant `[+-]? TK_FLOAT`
     bool neg_f = false;
     uint32_t fp = cur.pos;
@@ -2222,7 +2962,8 @@ GPUCC_NOINLINE void write_data_scalar(device TuEnv& env, uint32_t data_off, uint
 
 // Iterative global initializer emitter supporting arbitrary nested braces, designators, strings, bitfields!
 GPUCC_NOINLINE void emit_global_init(
-    thread TokCursor& cur, device TuEnv& env, uint32_t root_off, uint32_t root_tid, uint8_t target_sec = SEC_DATA)
+    thread TokCursor& cur, device TuEnv& env, uint32_t root_off, uint32_t root_tid, uint8_t target_sec = SEC_DATA,
+    int32_t self_sid = -1, uint64_t self_hash = 0ull, uint32_t self_off = 0u, uint32_t self_len = 0u)
 {
     struct InitFrame {
         uint32_t data_off;
@@ -2230,13 +2971,14 @@ GPUCC_NOINLINE void emit_global_init(
         uint32_t idx;
         uint32_t end_pos; // token end (of matching '}') if braced
         uint8_t  braced;
-        uint8_t  pad[3];
+        uint8_t  trail_rp;
+        uint8_t  pad[2];
     };
     InitFrame stk[20];
     int sp = 0;
 
     // Push initial item
-    stk[sp++] = InitFrame{root_off, root_tid, 0u, cur.end, 0u, {0u, 0u, 0u}};
+    stk[sp++] = InitFrame{root_off, root_tid, 0u, cur.end, 0u, 0u, {0u, 0u}};
 
     uint32_t init_guard = 0u;
     const uint32_t init_max_iters = (cur.end > cur.pos ? (cur.end - cur.pos) : 0u) * 8u + 4096u;
@@ -2246,18 +2988,57 @@ GPUCC_NOINLINE void emit_global_init(
         thread InitFrame& fr = stk[sp - 1];
         TypeRec t = env.types[fr.tid];
 
+        if (fr.braced == 2u) {
+            uint32_t src_off = fr.data_off;
+            uint32_t esz = fr.tid;
+            uint32_t cnt = fr.idx;
+            uint32_t rstart = fr.end_pos;
+            uint32_t rend = env.num_data_relocs;
+            if (rend > env.max_data_relocs) rend = env.max_data_relocs;
+            sp--;
+            for (uint32_t k = 1u; k <= cnt; k++) {
+                uint32_t dst_off = src_off + k * esz;
+                for (uint32_t b = 0u; b < esz && dst_off + b < env.data_cap && src_off + b < env.data_cap; b++) {
+                    env.data[dst_off + b] = env.data[src_off + b];
+                }
+                for (uint32_t ri = rstart; ri < rend; ri++) {
+                    RelocRec dr = env.data_relocs[ri];
+                    if (dr.offset >= src_off && dr.offset < src_off + esz) {
+                        dr.offset += k * esz;
+                        uint32_t nri = env.single_threaded
+                            ? (env.num_data_relocs++)
+                            : atomicAdd(&env.num_data_relocs, 1u);
+                        if (nri < env.max_data_relocs) env.data_relocs[nri] = dr;
+                    }
+                }
+            }
+            continue;
+        }
+
         if (!fr.braced) {
             // Pop immediately after processing this single element
             uint32_t off = fr.data_off;
             uint32_t tid = fr.tid;
             sp--;
 
-            // Strip compound literal prefix `(T){...}`
+            // Strip compound literal prefix `(T){...}` or `((T){...})`
+            uint8_t wrap_rp = 0u;
             if (cur.kind() == TK_LPAREN && (ty_is_agg(t) || t.kind == TY_ARRAY)) {
-                TokCursor tp = cur; tp.pos++;
-                if (is_type_start_tok(tp, env, nullptr)) {
-                    ce_parse_simple_type(tp, env, nullptr);
-                    if (tp.match(TK_RPAREN) && tp.kind() == TK_LBRACE) cur.pos = tp.pos;
+                TokCursor tp = cur;
+                uint8_t n_extra = 0u;
+                while (tp.pos < cur.end && tp.kind() == TK_LPAREN && n_extra < 4u) {
+                    TokCursor try_p = tp;
+                    try_p.pos++;
+                    if (is_type_start_tok(try_p, env, nullptr)) {
+                        ce_parse_simple_type(try_p, env, nullptr);
+                        if (try_p.match(TK_RPAREN) && try_p.kind() == TK_LBRACE) {
+                            cur.pos = try_p.pos;
+                            wrap_rp = n_extra;
+                            break;
+                        }
+                    }
+                    tp.pos++;
+                    n_extra++;
                 }
             }
             // String literal initializing char[]
@@ -2284,15 +3065,16 @@ GPUCC_NOINLINE void emit_global_init(
                 uint32_t be = (m != UINT32_MAX && m < cur.end) ? m : cur.end;
                 cur.pos++; // consume '{'
                 if (sp < 20) {
-                    stk[sp++] = InitFrame{off, tid, 0u, be, 1u, {0u, 0u, 0u}};
+                    stk[sp++] = InitFrame{off, tid, 0u, be, 1u, wrap_rp, {0u, 0u}};
                 } else {
                     cur.pos = (be < cur.end) ? (be + 1u) : cur.end;
+                    while (wrap_rp-- > 0u) cur.match(TK_RPAREN);
                 }
                 continue;
             }
             // Scalar value
             if (ty_is_scalar(t)) {
-                GlobalInitVal v = eval_global_scalar_init(cur, env);
+                GlobalInitVal v = eval_global_scalar_init(cur, env, self_sid, self_hash, self_off, self_len);
                 write_data_scalar(env, off, tid, v, target_sec);
             } else {
                 // Skip unknown non-braced aggregate initializer safely
@@ -2303,7 +3085,7 @@ GPUCC_NOINLINE void emit_global_init(
                     else if (kk == TK_RBRACE) { if (bd == 0) break; bd--; }
                     else if (kk == TK_LPAREN) pd++;
                     else if (kk == TK_RPAREN) { if (pd > 0) pd--; }
-                    else if (kk == TK_COMMA && bd == 0 && pd == 0) break;
+                    else if ((kk == TK_COMMA || kk == TK_SEMI) && bd == 0 && pd == 0) break;
                     cur.pos++;
                 }
             }
@@ -2313,6 +3095,8 @@ GPUCC_NOINLINE void emit_global_init(
         // Braced frame: iterate elements until '}' or end_pos
         if (cur.pos >= fr.end_pos || cur.kind() == TK_RBRACE || cur.kind() == TK_EOF) {
             if (cur.pos < cur.end && cur.kind() == TK_RBRACE) cur.pos++;
+            uint8_t trp = fr.trail_rp;
+            while (trp-- > 0u && cur.pos < cur.end && cur.kind() == TK_RPAREN) cur.pos++;
             sp--;
             continue;
         }
@@ -2330,14 +3114,15 @@ GPUCC_NOINLINE void emit_global_init(
                     hi = parse_const_expr(cur, env);
                     is_range = true;
                 }
-                if (cur.match(TK_RBRACK)) cur.match(TK_ASSIGN);
+                cur.match(TK_RBRACK);
                 if (lo < 0) lo = 0;
                 if (hi < lo) hi = lo;
                 if (is_range && hi > lo) {
+                    cur.match(TK_ASSIGN);
                     uint32_t elem_tid = t.base;
                     uint32_t esz = env.types[elem_tid].size;
                     if (ty_is_scalar(env.types[elem_tid])) {
-                        GlobalInitVal rv = eval_global_scalar_init(cur, env);
+                        GlobalInitVal rv = eval_global_scalar_init(cur, env, self_sid, self_hash, self_off, self_len);
                         uint32_t max_idx = (t.is_complete && esz > 0u) ? (t.size / esz) : uint32_t(hi + 1);
                         for (int64_t k = lo; k <= hi && uint32_t(k) < max_idx; k++) {
                             write_data_scalar(env, fr.data_off + uint32_t(k) * esz, elem_tid, rv, target_sec);
@@ -2345,13 +3130,80 @@ GPUCC_NOINLINE void emit_global_init(
                         fr.idx = uint32_t(hi + 1);
                         continue;
                     }
+                    uint32_t max_idx = (t.is_complete && esz > 0u) ? (t.size / esz) : uint32_t(hi + 1);
+                    uint32_t end_idx = min(uint32_t(hi + 1), max_idx);
+                    uint32_t copy_cnt = (end_idx > uint32_t(lo + 1)) ? (end_idx - uint32_t(lo + 1)) : 0u;
+                    uint32_t elem_off = fr.data_off + uint32_t(lo) * esz;
+                    fr.idx = end_idx;
+                    if (copy_cnt > 0u && esz > 0u && sp < 19) {
+                        stk[sp++] = InitFrame{elem_off, esz, copy_cnt, env.num_data_relocs, 2u, 0u, {0u, 0u}};
+                    }
+                    if (sp < 20) stk[sp++] = InitFrame{elem_off, elem_tid, 0u, cur.end, 0u, 0u, {0u, 0u}};
+                    continue;
                 }
-                fr.idx = uint32_t(lo);
+                fr.idx = uint32_t(lo) + 1u;
+                uint32_t cur_tid = t.base;
+                uint32_t cur_off = fr.data_off + uint32_t(lo) * env.types[cur_tid].size;
+                uint8_t f_bo = 0u, f_bw = 0u;
+                bool ok = true;
+                while (cur.pos < fr.end_pos) {
+                    if (cur.kind() == TK_LBRACK && env.types[cur_tid].kind == TY_ARRAY) {
+                        cur.pos++;
+                        int64_t idx = parse_const_expr(cur, env);
+                        if (idx < 0) idx = 0;
+                        cur.match(TK_RBRACK);
+                        uint32_t et = env.types[cur_tid].base;
+                        cur_off += uint32_t(idx) * env.types[et].size;
+                        cur_tid = et;
+                        f_bo = 0u; f_bw = 0u;
+                    } else if (cur.kind() == TK_DOT && cur.kind(1u) == TK_IDENT &&
+                               (env.types[cur_tid].kind == TY_STRUCT || env.types[cur_tid].kind == TY_UNION)) {
+                        cur.pos++;
+                        FieldRec fld = {};
+                        uint32_t ex = 0u;
+                        if (tu_find_field(env, cur.src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), fld, ex)) {
+                            cur_off += ex + fld.offset;
+                            cur_tid = fld.type_id;
+                            f_bo = fld.bit_offset; f_bw = fld.bit_width;
+                        } else {
+                            ok = false;
+                        }
+                        cur.pos++;
+                    } else {
+                        break;
+                    }
+                }
+                cur.match(TK_ASSIGN);
+                if (!ok) {
+                    int bd = 0, pd = 0;
+                    while (cur.pos < fr.end_pos) {
+                        uint8_t kk = cur.kind();
+                        if (kk == TK_LBRACE) bd++;
+                        else if (kk == TK_RBRACE) { if (bd == 0) break; bd--; }
+                        else if (kk == TK_LPAREN) pd++;
+                        else if (kk == TK_RPAREN) { if (pd > 0) pd--; }
+                        else if (kk == TK_COMMA && bd == 0 && pd == 0) break;
+                        cur.pos++;
+                    }
+                    continue;
+                }
+                if (f_bw > 0u) {
+                    GlobalInitVal v = eval_global_scalar_init(cur, env, self_sid, self_hash, self_off, self_len);
+                    uint64_t mask = (f_bw >= 64u) ? UINT64_MAX : ((1ull << f_bw) - 1ull);
+                    uint64_t bits = ((uint64_t)v.ival & mask) << f_bo;
+                    uint32_t fsz = env.types[cur_tid].size;
+                    for (uint32_t bi = 0u; bi < fsz && cur_off + bi < env.data_cap; bi++) {
+                        env.data[cur_off + bi] |= (uint8_t)((bits >> (bi * 8u)) & 0xFFu);
+                    }
+                    continue;
+                }
+                if (sp < 20) stk[sp++] = InitFrame{cur_off, cur_tid, 0u, cur.end, 0u, 0u, {0u, 0u}};
+                continue;
             }
             uint32_t elem_tid = t.base;
             uint32_t elem_off = fr.data_off + fr.idx * env.types[elem_tid].size;
             fr.idx++;
-            if (sp < 20) stk[sp++] = InitFrame{elem_off, elem_tid, 0u, cur.end, 0u, {0u, 0u, 0u}};
+            if (sp < 20) stk[sp++] = InitFrame{elem_off, elem_tid, 0u, cur.end, 0u, 0u, {0u, 0u}};
             continue;
         }
         if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
@@ -2419,7 +3271,7 @@ GPUCC_NOINLINE void emit_global_init(
                 continue;
             }
             if (f_bw > 0u) {
-                GlobalInitVal v = eval_global_scalar_init(cur, env);
+                GlobalInitVal v = eval_global_scalar_init(cur, env, self_sid, self_hash, self_off, self_len);
                 uint64_t mask = (f_bw >= 64u) ? UINT64_MAX : ((1ull << f_bw) - 1ull);
                 uint64_t bits = ((uint64_t)v.ival & mask) << f_bo;
                 uint32_t fsz = env.types[f_tid].size;
@@ -2428,7 +3280,7 @@ GPUCC_NOINLINE void emit_global_init(
                 }
                 continue;
             }
-            if (sp < 20) stk[sp++] = InitFrame{f_off, f_tid, 0u, cur.end, 0u, {0u, 0u, 0u}};
+            if (sp < 20) stk[sp++] = InitFrame{f_off, f_tid, 0u, cur.end, 0u, 0u, {0u, 0u}};
             continue;
         }
         // Scalar wrapped in braces `{ 42 }`
@@ -2787,7 +3639,10 @@ GPUCC_NOINLINE bool try_defer_func_decl(
     fj.body_start = body_s;
     fj.body_end   = body_e;
     fj.tok_len    = body_e - body_s + 1u;
-    fj.func_flags = ((dflags & SF_USED) ? 32u : 0u);
+    bool is_si = ((dflags & SF_INLINE) != 0u) && (((dflags & SF_STATIC) != 0u) || ((dflags & SF_EXTERN) != 0u)) &&
+                 ((dflags & SF_USED) == 0u) &&
+                 (dattr.sec_len == 0u || dev_streq_cstr(tu_str_ptr(env, ts.d_src, dattr.sec_off), dattr.sec_len, ".init.text"));
+    fj.func_flags = (is_si ? 1u : 0u) | ((dflags & SF_USED) ? 32u : 0u);
     my_jobs[jslot] = fj;
 
     DeferredFuncDecl df = {};
@@ -3217,7 +4072,8 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                     }
                     if (sid >= 0 && n_jobs < max_jobs_per_tu) {
                         uint32_t tlen = body_e - body_s + 1u;
-                        if (link == LINK_STATIC &&
+                        if ((link == LINK_STATIC || (env.compile_flags & CF_KERNEL_MODEL)) &&
+                            !env.syms[sid].is_weak &&
                             (tlen == 2u || (tlen == 4u && ts.d_kind[body_s + 1u] == TK_RETURN && ts.d_kind[body_s + 2u] == TK_SEMI))) {
                             env.syms[sid].is_inline_asm = 3u;
                         }
@@ -3228,7 +4084,10 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         fj.body_start = body_s;
                         fj.body_end   = body_e;
                         fj.tok_len    = tlen;
-                        fj.func_flags = ((dflags & SF_USED) ? 32u : 0u);
+                        bool is_si = ((dflags & SF_INLINE) != 0u) && (((dflags & SF_STATIC) != 0u) || ((dflags & SF_EXTERN) != 0u)) &&
+                                     ((dflags & SF_USED) == 0u) &&
+                                     (dattr.sec_len == 0u || dev_streq_cstr(tu_str_ptr(env, ts.d_src, dattr.sec_off), dattr.sec_len, ".init.text"));
+                        fj.func_flags = (is_si ? 1u : 0u) | ((dflags & SF_USED) ? 32u : 0u);
                         my_jobs[n_jobs++] = fj;
                     }
                     broke_for_func = true;
@@ -3246,7 +4105,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         sr.asm_name_off = dattr.asm_off; sr.asm_name_len = dattr.asm_len;
                         tu_add_sym(env, env.sym_hash, sr);
                     } else {
-                        if (d_def_funcs && env.syms[sid].kind == SYM_FUNC && env.syms[sid].type_id == UINT32_MAX && env.syms[sid].val > 0) {
+                        if (!env.syms[sid].is_defined && d_def_funcs && env.syms[sid].kind == SYM_FUNC && env.syms[sid].type_id == UINT32_MAX && env.syms[sid].val > 0) {
                             uint32_t old_didx = (uint32_t)(env.syms[sid].val - 1);
                             if (old_didx < max_def_funcs) d_def_funcs[old_didx].skip = 1u;
                             env.syms[sid].type_id = decl_tid;
@@ -3292,18 +4151,69 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         if (is_alias) sr.is_defined = 1u;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
-                        if (env.types[decl_tid].is_complete) env.syms[sid].type_id = decl_tid;
+                        if (env.syms[sid].kind != SYM_FUNC && env.types[decl_tid].is_complete) env.syms[sid].type_id = decl_tid;
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1u;
-                        if (is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0u; }
+                        if (env.syms[sid].kind != SYM_FUNC && is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0u; }
                         if (dattr.asm_len > 0u) { env.syms[sid].asm_name_off = dattr.asm_off; env.syms[sid].asm_name_len = dattr.asm_len; }
                     }
-                    if (has_init && sid >= 0) {
+                    if (has_init && sid >= 0 && env.syms[sid].kind != SYM_FUNC) {
                         TypeRec vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1u);
                         uint32_t sz = vt.size ? vt.size : 8u;
+                        if (vt.kind == TY_STRUCT && vt.members_count > 0u && cur.kind() == TK_LBRACE &&
+                            ts.d_match && ts.d_match[cur.pos] != UINT32_MAX && ts.d_match[cur.pos] < cur.end) {
+                            FieldRec lf = env.fields[vt.members_start + vt.members_count - 1u];
+                            TypeRec lft = env.types[lf.type_id];
+                            if (lft.kind == TY_ARRAY && (!lft.is_complete || lft.size == 0u)) {
+                                uint32_t esz = env.types[lft.base].size;
+                                if (esz > 0u) {
+                                    TokCursor sc = cur;
+                                    uint32_t bend = ts.d_match[cur.pos];
+                                    sc.pos++;
+                                    sc.end = bend + 1u;
+                                    uint32_t fidx = 0u;
+                                    uint32_t fcnt = 0u;
+                                    while (sc.pos < bend && sc.kind() != TK_RBRACE && sc.kind() != TK_EOF) {
+                                        if (sc.kind() == TK_COMMA) { sc.pos++; continue; }
+                                        if (sc.kind() == TK_DOT && sc.kind(1u) == TK_IDENT) {
+                                            if (sc.vals[sc.pos + 1u] == lf.name_hash &&
+                                                sc.lens[sc.pos + 1u] == lf.name_len &&
+                                                dev_streq(ts.d_src + sc.offs[sc.pos + 1u], sc.lens[sc.pos + 1u],
+                                                          tu_str_ptr(env, ts.d_src, lf.name_off), lf.name_len)) {
+                                                sc.pos += 2u;
+                                                sc.match(TK_ASSIGN);
+                                                fcnt = count_init_array_len(sc, env);
+                                                break;
+                                            }
+                                        } else if (fidx == vt.members_count - 1u) {
+                                            fcnt = count_init_array_len(sc, env);
+                                            break;
+                                        }
+                                        int pd_ = 0;
+                                        while (sc.pos < bend) {
+                                            uint8_t kk = sc.kind();
+                                            if (kk == TK_LBRACE) {
+                                                uint32_t m_ = ts.d_match[sc.pos];
+                                                if (m_ != UINT32_MAX && m_ < bend) { sc.pos = m_ + 1u; continue; }
+                                            } else if (kk == TK_LPAREN) pd_++;
+                                            else if (kk == TK_RPAREN) { if (pd_ > 0) pd_--; }
+                                            else if (kk == TK_COMMA && pd_ == 0) { sc.pos++; break; }
+                                            sc.pos++;
+                                        }
+                                        fidx++;
+                                    }
+                                    if (fcnt > 0u) {
+                                        uint32_t flex_sz = lf.offset + fcnt * esz;
+                                        uint32_t va = vt.align ? vt.align : 1u;
+                                        flex_sz = (flex_sz + va - 1u) & ~(va - 1u);
+                                        if (flex_sz > sz) sz = flex_sz;
+                                    }
+                                }
+                            }
+                        }
                         uint8_t vsec = (dattr.sec_len > 0u)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0u, false, al)
-                            : SEC_DATA;
+                            : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
                         uint32_t doff = tu_alloc_data(env, sz, al);
                         bool deferred = false;
                         if (d_def_inits && d_def_init_cnt && cur.kind() == TK_LBRACE && ts.d_match &&
@@ -3327,7 +4237,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         env.syms[sid].val = (int64_t)doff;
                         env.syms[sid].is_defined = 1u;
                         tu_upsert_cdata_item(env, (uint32_t)sid, doff, sz, al, vsec);
-                    } else if (!is_extern && !is_alias && sid >= 0 && !env.syms[sid].is_defined) {
+                    } else if (!is_extern && !is_alias && sid >= 0 && env.syms[sid].kind != SYM_FUNC && !env.syms[sid].is_defined) {
                         TypeRec vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1u);
                         uint32_t sz = vt.size ? vt.size : 8u;
@@ -3337,7 +4247,10 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
                         env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                         env.syms[sid].section = vsec;
                         env.syms[sid].is_defined = 1u;
-                        if (vsec == SEC_DATA) env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
+                        if (vsec >= SEC_FIRST_CUSTOM) {
+                            env.syms[sid].val = 0;
+                            tu_upsert_cdata_item(env, (uint32_t)sid, UINT32_MAX, sz, al, vsec);
+                        } else if (vsec == SEC_DATA) env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
                         else if (vsec == SEC_RODATA) env.syms[sid].val = (int64_t)tu_alloc_rodata(env, sz, al);
                         else env.syms[sid].val = (int64_t)tu_alloc_bss(env, sz, al);
                     }

@@ -239,7 +239,7 @@ struct FuncScratch {
     ExprVal           val_stack[FC_MAX_VALS];
     CallState         call_stack[FC_MAX_CALLS];
     DeclScratch       dscr;
-    AsmScratch        asm_st;
+    AsmScratch        asm_st[2];
     InlineCallFrame   inline_stack[FC_MAX_INLINE_DEPTH];
 };
 
@@ -486,8 +486,11 @@ struct FuncCompilerT {
     uint32_t sizeof_depth;
     int32_t  err_code;
     uint32_t asm_seq;
+    uint32_t asm_depth;
+    uint8_t  runtime_cf_depth;
     bool     has_inline_asm;
     bool     has_any_cleanup;
+    bool     stmt_returned;
 
     uint32_t vm_sp;
     uint32_t val_sp;
@@ -672,9 +675,9 @@ struct FuncCompilerT {
     inline int32_t add_local_static_sym(uint32_t tid, uint32_t doff, uint8_t vsec) {
         uint32_t seq = static_seq++;
         uint32_t fn_id = func_sym_id;
-        // Generate unique synthetic name ".LsXXXXXXXX_YYYY" in env->synth_names
+        // Generate unique synthetic name "__lXXXXXXXX_YYYYYY" in env->synth_names (non-.L so GAS/clang-as keep it!)
         char nm[20];
-        nm[0] = '.'; nm[1] = 'L'; nm[2] = 's';
+        nm[0] = '_'; nm[1] = '_'; nm[2] = 'l';
         const char hex[] = "0123456789abcdef";
         for (int i = 0; i < 8; i++) nm[3 + i] = hex[(fn_id >> ((7 - i) * 4)) & 0xFu];
         nm[11] = '_';
@@ -783,13 +786,16 @@ struct FuncCompilerT {
             a.mov_mr64(base_reg, disp, R11);
             return;
         }
-        if (ty_is_agg(t) && t.size > 0u) {
+        if (ty_is_agg(t)) {
+            if (t.size == 0u) return;
             if (t.kind == TY_I128 || t.kind == TY_U128) {
                 if (base_reg == RAX && disp == 0) return;
-                a.mov_rm64(R10, RAX, 0);
-                a.mov_rm64(R11, RAX, 8);
-                a.mov_mr64(base_reg, disp, R10);
-                a.mov_mr64(base_reg, disp + 8, R11);
+                uint8_t t0 = (base_reg == RCX) ? RDX : RCX;
+                uint8_t t1 = (base_reg == R11) ? RSI : R11;
+                a.mov_rm64(t0, RAX, 0);
+                a.mov_rm64(t1, RAX, 8);
+                a.mov_mr64(base_reg, disp, t0);
+                a.mov_mr64(base_reg, disp + 8, t1);
                 return;
             }
             if (base_reg == RAX && disp == 0) return;
@@ -1640,7 +1646,7 @@ struct FuncCompilerT {
             as.tid = atid;
             TypeRec at = env->types[atid];
             if (ty_is_agg(at)) {
-                uint32_t sz = at.size ? at.size : 8u;
+                uint32_t sz = at.size ? ((at.size + 7u) & ~7u) : 8u;
                 as.rbp_off = alloc_call_temp(sz, 8u);
                 emit_store(atid, RBP, as.rbp_off);
                 SysvClass sc_cls = classify_sysv_agg(*env, atid);
@@ -1671,7 +1677,9 @@ struct FuncCompilerT {
         bool ret_mem = false;
         int32_t ret_slot = 0;
         if (ty_is_agg(rt) && rt.size > 0u) {
-            ret_slot = alloc_stack(rt.size, rt.align ? rt.align : 8u);
+            uint32_t rslot_sz = (rt.size + 7u) & ~7u;
+            uint32_t rslot_al = (rt.align > 8u) ? rt.align : 8u;
+            ret_slot = alloc_stack(rslot_sz, rslot_al);
             if (IsArm64Darwin) {
                 A64HfaInfo hfa = classify_a64_hfa(*env, rtid);
                 if (!hfa.is_hfa && rt.size > 16u) ret_mem = true;
@@ -1711,15 +1719,20 @@ struct FuncCompilerT {
                 k == TK_QUEST || k == TK_COLON) {
                 continue;
             }
-            if (k == TK_SIZEOF || k == TK_ALIGNOF) {
+            if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_OBJ_SIZE) {
                 if (p + 1u < e && cur.kinds[p + 1u] == TK_LPAREN) {
                     int pd = 1;
                     p += 2u;
+                    bool has_brace = false, has_colon = false;
                     while (p < e && pd > 0) {
-                        if (cur.kinds[p] == TK_LPAREN) pd++;
-                        else if (cur.kinds[p] == TK_RPAREN) pd--;
+                        uint8_t ik = cur.kinds[p];
+                        if (ik == TK_LBRACE) has_brace = true;
+                        else if (ik == TK_COLON) has_colon = true;
+                        if (ik == TK_LPAREN) pd++;
+                        else if (ik == TK_RPAREN) pd--;
                         p++;
                     }
+                    if ((k == TK_SIZEOF || k == TK_ALIGNOF) && has_brace && !has_colon) return false;
                     p--;
                     continue;
                 }
@@ -1754,20 +1767,54 @@ struct FuncCompilerT {
         return true;
     }
 
-    // Try to evaluate a simple compile-time constant condition span [s, e) (supports !, __builtin_constant_p(...), const exprs)
-    GPUCC_NOINLINE bool try_eval_const_cond(uint32_t s, uint32_t e, thread int64_t& out_val) const {
-        while (s < e && cur.kinds[s] == TK_LPAREN && cur.kinds[e - 1u] == TK_RPAREN) {
-            int pd = 0; bool wraps = true;
-            for (uint32_t p = s; p + 1u < e; p++) {
-                if (cur.kinds[p] == TK_LPAREN) pd++;
-                else if (cur.kinds[p] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+    // Non-recursive helper: evaluate a single atomic constant cond span [s, e) (no top-level && / || splitting)
+    GPUCC_NOINLINE bool try_eval_const_cond_atom(uint32_t s, uint32_t e, thread int64_t& out_val) const {
+        bool inv = false;
+        for (int p_it = 0; p_it < 6; p_it++) {
+            bool peeled = false;
+            while (s < e && cur.kinds[s] == TK_LPAREN && cur.kinds[e - 1u] == TK_RPAREN) {
+                int pd = 0; bool wraps = true;
+                for (uint32_t p = s; p + 1u < e; p++) {
+                    if (cur.kinds[p] == TK_LPAREN) pd++;
+                    else if (cur.kinds[p] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+                }
+                if (!wraps) break;
+                s++; e--; peeled = true;
             }
-            if (!wraps) break;
-            s++; e--;
+            if (s < e && cur.kinds[s] == TK_BANG) {
+                bool has_binop = false;
+                int bpd = 0;
+                for (uint32_t bp = s + 1u; bp < e; bp++) {
+                    uint8_t bk = cur.kinds[bp];
+                    if (bk == TK_LPAREN || bk == TK_LBRACK || bk == TK_LBRACE) bpd++;
+                    else if (bk == TK_RPAREN || bk == TK_RBRACK || bk == TK_RBRACE) { if (bpd > 0) bpd--; }
+                    else if (bpd == 0 && (bk == TK_LOR || bk == TK_LAND || bk == TK_QUEST ||
+                                          bk == TK_PIPE || bk == TK_CARET || bk == TK_EQ || bk == TK_NE ||
+                                          bk == TK_LT || bk == TK_LE || bk == TK_GT || bk == TK_GE ||
+                                          bk == TK_SHL || bk == TK_SHR || bk == TK_SLASH || bk == TK_PERCENT ||
+                                          (bp > s + 1u && (bk == TK_PLUS || bk == TK_MINUS || bk == TK_STAR || bk == TK_AMP)))) {
+                        has_binop = true; break;
+                    }
+                }
+                if (!has_binop) {
+                    while (s < e && cur.kinds[s] == TK_BANG) { inv = !inv; s++; peeled = true; }
+                }
+            }
+            if (s + 3u < e && cur.kinds[s] == TK_BUILTIN_EXPECT && cur.kinds[s + 1u] == TK_LPAREN) {
+                int pd = 1; uint32_t comma = UINT32_MAX, rp = e;
+                for (uint32_t p = s + 2u; p < e; p++) {
+                    uint8_t pk = cur.kinds[p];
+                    if (pk == TK_LPAREN) pd++;
+                    else if (pk == TK_RPAREN) { pd--; if (pd == 0) { rp = p; break; } }
+                    else if (pk == TK_COMMA && pd == 1 && comma == UINT32_MAX) comma = p;
+                }
+                if (rp == e - 1u && comma != UINT32_MAX && comma > s + 2u) {
+                    s = s + 2u; e = comma; peeled = true;
+                }
+            }
+            if (!peeled) break;
         }
         if (s >= e) return false;
-        bool inv = false;
-        while (s < e && cur.kinds[s] == TK_BANG) { inv = !inv; s++; }
         if (s < e && cur.kinds[s] == TK_BUILTIN_CONSTANT_P && s + 1u < e && cur.kinds[s + 1u] == TK_LPAREN) {
             uint32_t p = s + 2u; int pd = 1;
             while (p < e && pd > 0) {
@@ -1781,41 +1828,221 @@ struct FuncCompilerT {
                 return true;
             }
         }
-        if (!inv && is_pure_const_arg_span(s, e)) {
-            TokCursor cc = cur;
-            cc.pos = s; cc.end = e;
+        if (s < e && cur.kinds[s] == TK_BUILTIN_TYPES_COMPAT && s + 1u < e && cur.kinds[s + 1u] == TK_LPAREN) {
+            uint32_t p = s + 2u; int pd = 1;
+            while (p < e && pd > 0) {
+                if (cur.kinds[p] == TK_LPAREN) pd++;
+                else if (cur.kinds[p] == TK_RPAREN) pd--;
+                p++;
+            }
+            if (p == e) {
+                TokCursor cc = cur;
+                cc.pos = s + 2u; cc.end = e;
+                LocalTypedefTable lt = get_ltabs();
+                uint32_t t1 = fc_parse_type_name(cc, *env, &lt);
+                cc.match(TK_COMMA);
+                uint32_t t2 = fc_parse_type_name(cc, *env, &lt);
+                cc.match(TK_RPAREN);
+                int64_t v = ty_are_compatible(*env, t1, t2) ? 1ll : 0ll;
+                out_val = inv ? (v == 0ll ? 1ll : 0ll) : v;
+                return true;
+            }
+        }
+        {
             LocalTypedefTable lt = get_ltabs();
-            int64_t v = eval_const_expr_lt(cc, *env, &lt);
-            if (cc.pos == e) { out_val = v; return true; }
+            int64_t v = 0ll;
+            if (eval_const_ternary_span(cur, *env, &lt, s, e, v)) {
+                out_val = inv ? (v == 0ll ? 1ll : 0ll) : v;
+                return true;
+            }
         }
         return false;
     }
 
+    // Try to evaluate a simple compile-time constant condition span [s, e) (supports !, __builtin_expect, __builtin_constant_p(...), __builtin_types_compatible_p(...), const exprs/ternary, chained top-level && / ||)
+    GPUCC_NOINLINE bool try_eval_const_cond(uint32_t s, uint32_t e, thread int64_t& out_val) const {
+        if (try_eval_const_cond_atom(s, e, out_val)) return true;
+        // Strip outer parens / __builtin_expect wrapping the whole expression; only peel `!` if `!(...)` wraps the whole expression!
+        bool inv = false;
+        while (s < e) {
+            if (cur.kinds[s] == TK_LPAREN && cur.kinds[e - 1u] == TK_RPAREN) {
+                int pd = 0; bool wraps = true;
+                for (uint32_t p = s; p + 1u < e; p++) {
+                    if (cur.kinds[p] == TK_LPAREN) pd++;
+                    else if (cur.kinds[p] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+                }
+                if (wraps) { s++; e--; continue; }
+            }
+            if (cur.kinds[s] == TK_BANG) {
+                uint32_t nb = (s + 1u < e && cur.kinds[s + 1u] == TK_BANG) ? 2u : 1u;
+                if (s + nb + 1u < e && cur.kinds[s + nb] == TK_LPAREN && cur.kinds[e - 1u] == TK_RPAREN) {
+                    int pd = 0; bool wraps = true;
+                    for (uint32_t p = s + nb; p + 1u < e; p++) {
+                        if (cur.kinds[p] == TK_LPAREN) pd++;
+                        else if (cur.kinds[p] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+                    }
+                    if (wraps) { if (nb == 1u) inv = !inv; s += nb + 1u; e--; continue; }
+                }
+            }
+            if (s + 3u < e && cur.kinds[s] == TK_BUILTIN_EXPECT && cur.kinds[s + 1u] == TK_LPAREN) {
+                int pd = 1; uint32_t comma = UINT32_MAX, rp = e;
+                for (uint32_t p = s + 2u; p < e; p++) {
+                    uint8_t pk = cur.kinds[p];
+                    if (pk == TK_LPAREN) pd++;
+                    else if (pk == TK_RPAREN) { pd--; if (pd == 0) { rp = p; break; } }
+                    else if (pk == TK_COMMA && pd == 1 && comma == UINT32_MAX) comma = p;
+                }
+                if (rp == e - 1u && comma != UINT32_MAX && comma > s + 2u) {
+                    s = s + 2u; e = comma; continue;
+                }
+            }
+            break;
+        }
+        // Check if there are any top-level || or &&
+        bool has_lor = false, has_land = false;
+        {
+            int pd = 0;
+            for (uint32_t p = s; p < e; p++) {
+                uint8_t k = cur.kinds[p];
+                if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) pd++;
+                else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) { if (pd > 0) pd--; }
+                else if (pd == 0) {
+                    if (k == TK_LOR) has_lor = true;
+                    else if (k == TK_LAND) has_land = true;
+                }
+            }
+        }
+        if (!has_lor && !has_land) return false;
+        // Evaluate top-level OR of ANDs iteratively (exact C precedence: && tighter than ||)
+        bool all_or_known = true;
+        uint32_t or_s = s;
+        while (or_s <= e) {
+            int pd = 0;
+            uint32_t or_e = e;
+            for (uint32_t p = or_s; p < e; p++) {
+                uint8_t k = cur.kinds[p];
+                if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) pd++;
+                else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) { if (pd > 0) pd--; }
+                else if (pd == 0 && k == TK_LOR) { or_e = p; break; }
+            }
+            // Evaluate AND chain [or_s, or_e)
+            bool any_and_false = false;
+            bool all_and_known = true;
+            uint32_t and_s = or_s;
+            while (and_s <= or_e) {
+                int pd2 = 0;
+                uint32_t and_e = or_e;
+                for (uint32_t p = and_s; p < or_e; p++) {
+                    uint8_t k = cur.kinds[p];
+                    if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) pd2++;
+                    else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) { if (pd2 > 0) pd2--; }
+                    else if (pd2 == 0 && k == TK_LAND) { and_e = p; break; }
+                }
+                int64_t av = 0ll;
+                if (try_eval_const_cond_atom(and_s, and_e, av)) {
+                    if (av == 0ll) { any_and_false = true; break; }
+                } else {
+                    all_and_known = false;
+                }
+                if (and_e >= or_e) break;
+                and_s = and_e + 1u;
+            }
+            if (!any_and_false && all_and_known) {
+                out_val = inv ? 0ll : 1ll;
+                return true;
+            }
+            if (!any_and_false && !all_and_known) all_or_known = false;
+            if (or_e >= e) break;
+            or_s = or_e + 1u;
+        }
+        if (all_or_known) {
+            out_val = inv ? 1ll : 0ll;
+            return true;
+        }
+        return false;
+    }
+
+    GPUCC_NOINLINE void clear_all_known_const_locals() {
+        for (uint32_t i = fn_local_base; i < num_locals; i++) {
+            if (sc->locals[i].kind == 0u && (sc->locals[i].known_kind == 1u || sc->locals[i].known_kind == 2u)) {
+                sc->locals[i].known_kind = 0u;
+            }
+        }
+    }
+
+    GPUCC_NOINLINE void invalidate_mutated_locals(uint32_t span_s, uint32_t span_e) {
+        if (span_e > cur.end) span_e = cur.end;
+        bool any_known = false;
+        for (uint32_t i = fn_local_base; i < num_locals; i++) {
+            if (sc->locals[i].kind == 0u && (sc->locals[i].known_kind == 1u || sc->locals[i].known_kind == 2u)) { any_known = true; break; }
+        }
+        if (!any_known) return;
+        for (uint32_t p = span_s; p < span_e; p++) {
+            if (cur.kinds[p] != TK_IDENT) continue;
+            bool mut = false;
+            if (p + 1u < span_e) {
+                uint8_t nk = cur.kinds[p + 1u];
+                if (fc_is_assign_op(nk) || nk == TK_INC || nk == TK_DEC) mut = true;
+            }
+            if (!mut && p > span_s) {
+                uint8_t pk = cur.kinds[p - 1u];
+                if (pk == TK_AMP || pk == TK_INC || pk == TK_DEC) mut = true;
+                else if (pk == TK_LPAREN && p >= span_s + 2u && cur.kinds[p - 2u] == TK_AMP) mut = true;
+            }
+            if (!mut) continue;
+            int32_t li = find_local(cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
+            if (li >= 0 && (uint32_t)li >= fn_local_base && sc->locals[li].kind == 0u &&
+                (sc->locals[li].known_kind == 1u || sc->locals[li].known_kind == 2u)) {
+                sc->locals[li].known_kind = 0u;
+            }
+        }
+    }
+
+    GPUCC_NOINLINE bool try_eval_scalar_const_init(uint32_t s, uint32_t e, uint32_t target_tid, thread int64_t& out_val) const {
+        if (target_tid >= env->max_types) return false;
+        TypeRec tt = env->types[target_tid];
+        if (!ty_is_int(tt)) return false;
+        LocalTypedefTable lt = get_ltabs();
+        bool ok = eval_const_ternary_span(cur, *env, &lt, s, e, out_val);
+        if (!ok && tt.kind == TY_BOOL) ok = try_eval_const_cond(s, e, out_val);
+        if (ok && tt.kind == TY_BOOL) out_val = (out_val != 0ll) ? 1ll : 0ll;
+        return ok;
+    }
+
     GPUCC_NOINLINE void skip_stmt_tokens() {
         uint32_t guard = 0u;
-        uint32_t need = 1u;
-        while (need > 0u && cur.pos < cur.end && cur.kind() != TK_EOF && guard++ < 65536u) {
+        uint32_t open_ifs = 0u;
+        uint32_t open_dos = 0u;
+        while (cur.pos < cur.end && cur.kind() != TK_EOF && guard++ < 65536u) {
             uint8_t k = cur.kind();
-            if (k == TK_LBRACE) {
-                uint32_t m = cur.ts->d_match[cur.pos];
-                if (m != UINT32_MAX && m < cur.end) cur.pos = m + 1u;
-                else cur.skip_balanced(TK_LBRACE, TK_RBRACE);
-                need--;
-                if (need == 0u && cur.match(TK_ELSE)) need = 1u;
-                continue;
-            }
-            if (k == TK_SEMI) {
-                cur.pos++;
-                need--;
-                if (need == 0u && cur.match(TK_ELSE)) need = 1u;
-                continue;
+            if (k == TK_LBRACE || k == TK_SEMI) {
+                if (k == TK_LBRACE) {
+                    uint32_t m = cur.ts->d_match[cur.pos];
+                    if (m != UINT32_MAX && m < cur.end) cur.pos = m + 1u;
+                    else cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+                } else {
+                    cur.pos++;
+                }
+                while (open_dos > 0u && cur.kind() == TK_WHILE) {
+                    open_dos--;
+                    cur.pos++;
+                    if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    cur.match(TK_SEMI);
+                }
+                if (open_ifs > 0u && cur.match(TK_ELSE)) {
+                    open_ifs--;
+                    continue;
+                }
+                break;
             }
             if (k == TK_IF) {
+                open_ifs++;
                 cur.pos++;
                 if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                 continue;
             }
-            if (k == TK_ELSE) {
+            if (k == TK_DO) {
+                open_dos++;
                 cur.pos++;
                 continue;
             }
@@ -1949,7 +2176,10 @@ struct FuncCompilerT {
             TypeRec vt = env->types[lv.type_id];
             uint8_t as = ty_get_as(vt);
             if (want_addr || vt.kind == TY_ARRAY || ty_is_agg(vt) || vt.kind == TY_VA_LIST) {
-                if (!sizeof_depth) a.lea(RAX, RBP, lv.rbp_off, vt.size ? vt.size : 8u);
+                if (!sizeof_depth) {
+                    if (lv.known_kind <= 2u) sc->locals[li].known_kind = 5u;
+                    a.lea(RAX, RBP, lv.rbp_off, vt.size ? vt.size : 8u);
+                }
                 out_ev = ExprVal{lv.type_id, 1u, 0u, 0u, as};
             } else {
                 if (!sizeof_depth) emit_load(lv.type_id, RBP, lv.rbp_off, as);
@@ -2058,6 +2288,21 @@ struct FuncCompilerT {
 
                 // Label `ident:`
                 if (k == TK_IDENT && cur.kind(1u) == TK_COLON) {
+                    uint64_t lr_h = cur.tok_val();
+                    uint32_t lr_o = cur.tok_off();
+                    uint32_t lr_l = cur.tok_len();
+                    bool has_fwd_goto = false;
+                    for (uint32_t g = 0u; g < num_gotos; g++) {
+                        GotoPatch gp = sc->gotos[g];
+                        if (gp.inline_id == cur_inline_id && gp.hash == lr_h && gp.len == lr_l &&
+                            dev_streq(cur.src + lr_o, lr_l, cur.src + gp.off, gp.len)) {
+                            has_fwd_goto = true;
+                            break;
+                        }
+                    }
+                    if (has_fwd_goto) clear_all_known_const_locals();
+                    else invalidate_mutated_locals(cur.pos, cur.end);
+                    stmt_returned = false;
                     if (num_labels < FC_MAX_LABELS) {
                         sc->labels[num_labels++] = LabelRec{cur.tok_val(), cur.tok_off(), cur.tok_len(), a.pos, cur_inline_id};
                     }
@@ -2076,6 +2321,8 @@ struct FuncCompilerT {
 
                 // `case expr:` / `case lo ... hi:`
                 if (k == TK_CASE) {
+                    clear_all_known_const_locals();
+                    stmt_returned = false;
                     cur.pos++;
                     LocalTypedefTable lt = get_ltabs();
                     int64_t lo = eval_const_expr_lt(cur, *env, &lt);
@@ -2096,6 +2343,8 @@ struct FuncCompilerT {
 
                 // `default:`
                 if (k == TK_DEFAULT) {
+                    clear_all_known_const_locals();
+                    stmt_returned = false;
                     cur.pos++; cur.match(TK_COLON);
                     if (switch_depth > 0u) {
                         sc->switches[switch_depth - 1u].default_pos = (int32_t)a.pos;
@@ -2119,17 +2368,33 @@ struct FuncCompilerT {
                     if (top_if) par_ifchain_top = false;
                     int64_t cv = 0;
                     if (!top_if && pd == 0 && try_eval_const_cond(cs, ce, cv)) {
-                        cur.pos = ce + 1u;
+                        uint32_t save_after_cond = ce + 1u;
+                        cur.pos = save_after_cond;
                         if (cv != 0) {
                             vm_push(FuncVmFrame{VM_IF, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                             vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            break;
                         } else {
                             skip_stmt_tokens();
-                            if (cur.match(TK_ELSE)) {
-                                vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            uint32_t body_e = cur.pos;
+                            bool has_lbl = false;
+                            for (uint32_t lp = save_after_cond; lp + 1u < body_e; lp++) {
+                                if (cur.kinds[lp] == TK_IDENT && cur.kinds[lp + 1u] == TK_COLON) {
+                                    uint8_t pk = (lp > save_after_cond) ? cur.kinds[lp - 1u] : TK_LBRACE;
+                                    if (pk == TK_LBRACE || pk == TK_SEMI || pk == TK_RBRACE || pk == TK_COLON) {
+                                        has_lbl = true;
+                                        break;
+                                    }
+                                }
                             }
+                            if (!has_lbl) {
+                                if (cur.match(TK_ELSE)) {
+                                    vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                                }
+                                break;
+                            }
+                            cur.pos = cs;
                         }
-                        break;
                     }
                     vm_push(FuncVmFrame{VM_IF, 0u, 0u, top_if, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -2138,6 +2403,14 @@ struct FuncCompilerT {
 
                 // `while (cond) stmt`
                 if (k == TK_WHILE) {
+                    {
+                        uint32_t save_p = cur.pos;
+                        cur.pos = save_p + 1u;
+                        if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        skip_stmt_tokens();
+                        invalidate_mutated_locals(save_p, cur.pos);
+                        cur.pos = save_p;
+                    }
                     cur.pos++; cur.match(TK_LPAREN);
                     uint32_t top = a.pos;
                     if (loop_depth < FC_MAX_LOOPS) {
@@ -2145,47 +2418,96 @@ struct FuncCompilerT {
                     }
                     uint32_t j_cont = num_conts;
                     if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = UINT32_MAX;
-                    vm_push(FuncVmFrame{VM_WHILE, 0u, 0u, 0u, top, 0u, j_cont, 0u, 0, 0, {}});
+                    if (runtime_cf_depth < 255u) runtime_cf_depth++;
+                    vm_push(FuncVmFrame{VM_WHILE, 0u, 1u, 0u, top, 0u, j_cont, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     break;
                 }
 
                 // `do stmt while (cond);`
                 if (k == TK_DO) {
+                    {
+                        uint32_t save_p = cur.pos;
+                        cur.pos++;
+                        skip_stmt_tokens();
+                        if (cur.match(TK_WHILE) && cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        invalidate_mutated_locals(save_p, cur.pos);
+                        cur.pos = save_p;
+                    }
                     cur.pos++;
                     uint32_t top = a.pos;
                     if (loop_depth < FC_MAX_LOOPS) {
                         sc->loops[loop_depth++] = LoopFrame{num_breaks, num_conts, num_locals, 0u, {0u, 0u, 0u}};
                     }
-                    vm_push(FuncVmFrame{VM_DO, 0u, 0u, 0u, top, 0u, 0u, 0u, 0, 0, {}});
+                    if (runtime_cf_depth < 255u) runtime_cf_depth++;
+                    vm_push(FuncVmFrame{VM_DO, 0u, 1u, 0u, top, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     break;
                 }
 
                 // `for (init; cond; step) stmt`
                 if (k == TK_FOR) {
+                    {
+                        uint32_t save_p = cur.pos;
+                        cur.pos++;
+                        if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        skip_stmt_tokens();
+                        invalidate_mutated_locals(save_p, cur.pos);
+                        cur.pos = save_p;
+                    }
                     cur.pos++; cur.match(TK_LPAREN);
                     push_scope();
                     if (loop_depth < FC_MAX_LOOPS) {
                         sc->loops[loop_depth++] = LoopFrame{num_breaks, num_conts, num_locals, 0u, {0u, 0u, 0u}};
                     }
+                    if (runtime_cf_depth < 255u) runtime_cf_depth++;
                     if (cur.match(TK_SEMI)) {
-                        vm_push(FuncVmFrame{VM_FOR, 1u, 0u, 0u, a.pos, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_FOR, 1u, 1u, 0u, a.pos, 0u, 0u, 0u, 0, 0, {}});
                     } else {
                         LocalTypedefTable lt = get_ltabs();
                         if (fc_is_type_name_start(cur, *env, &lt)) {
-                            vm_push(FuncVmFrame{VM_FOR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            vm_push(FuncVmFrame{VM_FOR, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                             vm_push(FuncVmFrame{VM_DECL_INIT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                         } else {
-                            vm_push(FuncVmFrame{VM_FOR, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            vm_push(FuncVmFrame{VM_FOR, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0, 0, {}});
                             vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                         }
                     }
                     break;
                 }
 
-                // `switch (expr) stmt`
+                // `switch (expr) stmt` (with compile-time constant switch pruning for kernel cmpxchg/xchg/etc.!)
                 if (k == TK_SWITCH) {
+                    if (cur.kind(1u) == TK_LPAREN) {
+                        uint32_t cond_s = cur.pos + 2u;
+                        uint32_t p = cond_s; int pd = 1;
+                        while (p < cur.end && pd > 0) {
+                            uint8_t tk = cur.kinds[p];
+                            if (tk == TK_LPAREN) pd++;
+                            else if (tk == TK_RPAREN) { pd--; if (pd == 0) break; }
+                            p++;
+                        }
+                        int64_t sw_val = 0;
+                        if (pd == 0 && p + 1u < cur.end && cur.kinds[p + 1u] == TK_LBRACE &&
+                            is_range_pure_const(cond_s, p, sw_val)) {
+                            uint32_t body_lbrace = p + 1u;
+                            uint32_t body_rbrace = (cur.ts->d_match[body_lbrace] != UINT32_MAX && cur.ts->d_match[body_lbrace] < cur.end)
+                                                   ? cur.ts->d_match[body_lbrace] : cur.end;
+                            uint32_t pick = find_const_switch_arm(body_lbrace, body_rbrace, sw_val);
+                            uint32_t after_rb = (body_rbrace < cur.end) ? (body_rbrace + 1u) : cur.end;
+                            if (pick == UINT32_MAX) { cur.pos = after_rb; break; }
+                            uint32_t b_start = num_breaks;
+                            if (loop_depth < FC_MAX_LOOPS) {
+                                sc->loops[loop_depth++] = LoopFrame{b_start, num_conts, num_locals, 1u, {0u, 0u, 0u}};
+                            }
+                            push_scope();
+                            uint32_t saved_end = cur.end;
+                            cur.pos = pick;
+                            cur.end = body_rbrace;
+                            vm_push(FuncVmFrame{VM_SWITCH, 2u, 0u, 0u, saved_end, after_rb, b_start, num_rets, 0, 0, {}});
+                            break;
+                        }
+                    }
                     cur.pos++; cur.match(TK_LPAREN);
                     vm_push(FuncVmFrame{VM_SWITCH, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -2237,6 +2559,7 @@ struct FuncCompilerT {
                     if (cur.match(TK_SEMI)) {
                         if (has_cleanup_in(fn_local_base)) emit_cleanups_down_to(fn_local_base);
                         if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = a.jmp_rel32();
+                        stmt_returned = true;
                     } else {
                         vm_push(FuncVmFrame{VM_RETURN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                         vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -2280,6 +2603,39 @@ struct FuncCompilerT {
                     cur.pos = par_desc->seq_end_tok;
                     vm_push(FuncVmFrame{VM_BLOCK, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
+                    if (stmt_returned && cur.pos < cur.end && cur.kind() != TK_RBRACE) {
+                        // Sound dead-code skip after unconditional return: stop at closing '}' or any label/case/default (never mistake ternary `:` for a label!)
+                        uint32_t sp_pos = cur.pos;
+                        int bd = 0, qd = 0;
+                        bool hit_lbl = false;
+                        while (sp_pos < cur.end) {
+                            uint8_t pk = cur.kinds[sp_pos];
+                            if (pk == TK_EOF) break;
+                            if (pk == TK_LBRACE) { bd++; sp_pos++; continue; }
+                            if (pk == TK_RBRACE) {
+                                if (bd == 0) break;
+                                bd--; sp_pos++; continue;
+                            }
+                            if (pk == TK_QUEST) { qd++; sp_pos++; continue; }
+                            if (pk == TK_COLON && qd > 0) { qd--; sp_pos++; continue; }
+                            if (pk == TK_CASE || pk == TK_DEFAULT ||
+                                (qd == 0 && pk == TK_IDENT && sp_pos + 1u < cur.end && cur.kinds[sp_pos + 1u] == TK_COLON)) {
+                                hit_lbl = true;
+                                break;
+                            }
+                            sp_pos++;
+                        }
+                        if (!hit_lbl) {
+                            cur.pos = sp_pos;
+                            stmt_returned = false;
+                            vm_push(FuncVmFrame{VM_BLOCK, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            break;
+                        } else if (bd == 0) {
+                            cur.pos = sp_pos;
+                            stmt_returned = false;
+                        }
+                    }
+                    stmt_returned = false;
                     vm_push(FuncVmFrame{VM_BLOCK, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 }
@@ -2291,10 +2647,14 @@ struct FuncCompilerT {
                 if (fr.phase == 0u) {
                     ExprVal cv = val_pop();
                     cur.match(TK_RPAREN);
+                    stmt_returned = false;
+                    uint8_t cf_inc = 0u;
+                    if (!par_in_chunk && runtime_cf_depth < 255u) { runtime_cf_depth++; cf_inc = 1u; }
                     uint32_t j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
-                    vm_push(FuncVmFrame{VM_IF, 1u, 0u, fr.flag, j_else, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_IF, 1u, cf_inc, fr.flag, j_else, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else if (fr.phase == 1u) {
+                    stmt_returned = false;
                     if (par_in_chunk && fr.flag != 0u && par_chunk_res != nullptr) {
                         if (cur.pos < cur.end && cur.kind() == TK_ELSE) {
                             cur.pos++;
@@ -2321,12 +2681,15 @@ struct FuncCompilerT {
                     } else if (cur.match(TK_ELSE)) {
                         uint32_t j_end = a.jmp_rel32();
                         a.patch_branch(fr.u0, a.pos);
-                        vm_push(FuncVmFrame{VM_IF, 2u, 0u, 0u, j_end, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_IF, 2u, fr.op, 0u, j_end, 0u, 0u, 0u, 0, 0, {}});
                         vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     } else {
+                        if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                         a.patch_branch(fr.u0, a.pos);
                     }
                 } else if (fr.phase == 2u) {
+                    stmt_returned = false;
+                    if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                     a.patch_branch(fr.u0, a.pos);
                 } else if (fr.phase == 3u) {
                     // Constant-true `if`: skip untaken `else` branch without referencing dead symbols
@@ -2341,9 +2704,11 @@ struct FuncCompilerT {
                     ExprVal cv = val_pop();
                     cur.match(TK_RPAREN);
                     uint32_t j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
-                    vm_push(FuncVmFrame{VM_WHILE, 1u, 0u, 0u, fr.u0, j_exit, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_WHILE, 1u, fr.op, 0u, fr.u0, j_exit, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
+                    stmt_returned = false;
+                    if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                     if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
                         par_desc->skel_cont_pos = fr.u0;
                     }
@@ -2380,9 +2745,11 @@ struct FuncCompilerT {
                     }
                     cur.match(TK_WHILE);
                     cur.match(TK_LPAREN);
-                    vm_push(FuncVmFrame{VM_DO, 1u, 0u, 0u, fr.u0, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_DO, 1u, fr.op, 0u, fr.u0, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
+                    stmt_returned = false;
+                    if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                     ExprVal cv = val_pop();
                     cur.match(TK_RPAREN);
                     cur.match(TK_SEMI);
@@ -2406,7 +2773,7 @@ struct FuncCompilerT {
 
                 if (fr.phase == 0u) {
                     if (fr.flag) { val_pop(); cur.match(TK_SEMI); }
-                    vm_push(FuncVmFrame{VM_FOR, 1u, 0u, 0u, a.pos, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_FOR, 1u, fr.op, 0u, a.pos, 0u, 0u, 0u, 0, 0, {}});
                 } else if (fr.phase == 1u) {
                     uint32_t cond_top = a.pos;
                     if (cur.match(TK_SEMI)) {
@@ -2421,10 +2788,10 @@ struct FuncCompilerT {
                         }
                         uint32_t body_tok = cur.pos + (cur.kind() == TK_RPAREN ? 1u : 0u);
                         cur.pos = body_tok;
-                        vm_push(FuncVmFrame{VM_FOR, 4u, 0u, 0u, cond_top, UINT32_MAX, step_tok, body_tok, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_FOR, 4u, fr.op, 0u, cond_top, UINT32_MAX, step_tok, body_tok, 0, 0, {}});
                         vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     } else {
-                        vm_push(FuncVmFrame{VM_FOR, 2u, 0u, 0u, cond_top, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_FOR, 2u, fr.op, 0u, cond_top, 0u, 0u, 0u, 0, 0, {}});
                         vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     }
                 } else if (fr.phase == 2u) {
@@ -2442,7 +2809,7 @@ struct FuncCompilerT {
                     }
                     uint32_t body_tok = cur.pos + (cur.kind() == TK_RPAREN ? 1u : 0u);
                     cur.pos = body_tok;
-                    vm_push(FuncVmFrame{VM_FOR, 4u, 0u, 0u, fr.u0, j_exit, step_tok, body_tok, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_FOR, 4u, fr.op, 0u, fr.u0, j_exit, step_tok, body_tok, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else if (fr.phase == 4u) {
                     // After body: patch continue -> step_pos, compile step, jump back to cond_top
@@ -2458,9 +2825,11 @@ struct FuncCompilerT {
                     }
                     cur.pos = fr.u2;
                     if (cur.kind() != TK_RPAREN) {
-                        vm_push(FuncVmFrame{VM_FOR, 3u, 0u, 0u, fr.u0, fr.u1, after_body_tok, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_FOR, 3u, fr.op, 0u, fr.u0, fr.u1, after_body_tok, 0u, 0, 0, {}});
                         vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     } else {
+                        stmt_returned = false;
+                        if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                         cur.pos = after_body_tok;
                         a.patch_branch(a.jmp_rel32(), fr.u0);
                         if (fr.u1 != UINT32_MAX) a.patch_branch(fr.u1, a.pos);
@@ -2478,6 +2847,8 @@ struct FuncCompilerT {
                     }
                 } else {
                     // phase 3: after step expr
+                    stmt_returned = false;
+                    if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                     val_pop();
                     cur.pos = fr.u2;
                     a.patch_branch(a.jmp_rel32(), fr.u0);
@@ -2499,6 +2870,49 @@ struct FuncCompilerT {
         } break;
         case VM_SWITCH: {
 
+                if (fr.phase == 2u) {
+                    bool done = (cur.pos >= cur.end || cur.kind() == TK_EOF || cur.kind() == TK_RBRACE);
+                    if (!done && cur.kind() == TK_BREAK) {
+                        cur.pos++; cur.match(TK_SEMI);
+                        if (loop_depth > 0u && has_cleanup_in(sc->loops[loop_depth - 1u].local_base)) {
+                            emit_cleanups_down_to(sc->loops[loop_depth - 1u].local_base);
+                        }
+                        done = true;
+                    } else if (!done && (cur.kind() == TK_CASE || cur.kind() == TK_DEFAULT) &&
+                               (num_breaks > fr.u2 || num_rets > fr.u3)) {
+                        done = true;
+                    }
+                    if (done) {
+                        stmt_returned = false;
+                        pop_scope();
+                        if (loop_depth > 0u) loop_depth--;
+                        uint32_t exit_pos = a.pos;
+                        for (uint32_t bi = fr.u2; bi < num_breaks; bi++) {
+                            a.patch_branch(sc->break_patches[bi], exit_pos);
+                        }
+                        num_breaks = fr.u2;
+                        cur.end = fr.u0;
+                        cur.pos = fr.u1;
+                        break;
+                    }
+                    if (cur.kind() == TK_CASE) {
+                        cur.pos++;
+                        LocalTypedefTable lt = get_ltabs();
+                        eval_const_expr_lt(cur, *env, &lt);
+                        if (cur.match(TK_ELLIPSIS)) eval_const_expr_lt(cur, *env, &lt);
+                        cur.match(TK_COLON);
+                        vm_push(fr);
+                        break;
+                    }
+                    if (cur.kind() == TK_DEFAULT) {
+                        cur.pos++; cur.match(TK_COLON);
+                        vm_push(fr);
+                        break;
+                    }
+                    vm_push(FuncVmFrame{VM_SWITCH, 2u, 0u, 0u, fr.u0, fr.u1, fr.u2, num_rets, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    break;
+                }
                 if (fr.phase == 0u) {
                     ExprVal ev = val_pop();
                     cur.match(TK_RPAREN);
@@ -2529,9 +2943,13 @@ struct FuncCompilerT {
                     if (switch_depth < FC_MAX_SWITCHES) {
                         sc->switches[switch_depth++] = SwitchFrame{dj, num_cases, 0u, -1, num_breaks, etid, slot};
                     }
-                    vm_push(FuncVmFrame{VM_SWITCH, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    uint8_t cf_inc = 0u;
+                    if (runtime_cf_depth < 255u) { runtime_cf_depth++; cf_inc = 1u; }
+                    vm_push(FuncVmFrame{VM_SWITCH, 1u, cf_inc, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
+                    stmt_returned = false;
+                    if (fr.op != 0u && runtime_cf_depth > 0u) runtime_cf_depth--;
                     uint32_t j_end = a.jmp_rel32();
                     if (switch_depth > 0u) {
                         SwitchFrame sw = sc->switches[--switch_depth];
@@ -2615,6 +3033,7 @@ struct FuncCompilerT {
 
                 ExprVal rv = val_pop();
                 cur.match(TK_SEMI);
+                stmt_returned = true;
                 TypeRec rt = env->types[ret_tid];
                 if (rt.kind != TY_VOID) {
                     if (ty_is_agg(rt) && rt.size > 0u) {
@@ -2826,8 +3245,8 @@ struct FuncCompilerT {
                         uint32_t sz = vt.size ? vt.size : 8u;
                         uint8_t vsec = has_init ? SEC_DATA : SEC_BSS;
                         uint32_t doff = has_init ? tu_alloc_data(*env, sz, al) : tu_alloc_bss(*env, sz, al);
-                        if (has_init) emit_global_init(cur, *env, doff, dtid, SEC_DATA);
                         int32_t sid = add_local_static_sym(dtid, doff, vsec);
+                        if (has_init) emit_global_init(cur, *env, doff, dtid, SEC_DATA, sid, nh, no, nl);
                         if (sid >= 0) add_local(nh, no, nl, dtid, sid, 1u);
                     } else {
                         bool has_init = cur.match(TK_ASSIGN);
@@ -2851,22 +3270,31 @@ struct FuncCompilerT {
                                 sc->locals[num_locals - 1u].known_sym_id = csid;
                                 has_any_cleanup = true;
                             } else if ((lf & SF_REGISTER) && dattr.asm_len > 0u) {
-                                device const char* rtxt = cur.src + dattr.asm_off;
+                                device const char* rtxt = tu_str_ptr(*env, cur.src, dattr.asm_off);
                                 uint32_t rp = 0u; uint8_t rreg = 0u, rsz = 0u;
                                 if (rtxt[0] == '%' && asm_parse_reg(rtxt, dattr.asm_len, rp, rreg, rsz)) {
                                     sc->locals[num_locals - 1u].known_kind = 3u;
                                     sc->locals[num_locals - 1u].known_sym_id = (int32_t)rreg;
                                 } else {
                                     uint32_t rlen = dattr.asm_len;
-                                    if (asm_streq_cstr(rtxt, rlen, "rax") || asm_streq_cstr(rtxt, rlen, "eax")) rreg = RAX;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rcx") || asm_streq_cstr(rtxt, rlen, "ecx")) rreg = RCX;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rdx") || asm_streq_cstr(rtxt, rlen, "edx")) rreg = RDX;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rbx") || asm_streq_cstr(rtxt, rlen, "ebx")) rreg = RBX;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rsp") || asm_streq_cstr(rtxt, rlen, "esp")) rreg = RSP;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rbp") || asm_streq_cstr(rtxt, rlen, "ebp")) rreg = RBP;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rsi") || asm_streq_cstr(rtxt, rlen, "esi")) rreg = RSI;
-                                    else if (asm_streq_cstr(rtxt, rlen, "rdi") || asm_streq_cstr(rtxt, rlen, "edi")) rreg = RDI;
-                                    else rreg = 255u;
+                                    uint8_t c0 = (rlen > 0u) ? (uint8_t)rtxt[0] : 0u;
+                                    uint8_t c1 = (rlen > 1u) ? (uint8_t)rtxt[1] : 0u;
+                                    uint8_t c2 = (rlen > 2u) ? (uint8_t)rtxt[2] : 0u;
+                                    rreg = 255u;
+                                    if (c0 == 'r' && c1 >= '8' && c1 <= '9' && rlen <= 3u) rreg = uint8_t(c1 - '0');
+                                    else if (c0 == 'r' && c1 == '1' && c2 >= '0' && c2 <= '5' && rlen <= 4u) rreg = uint8_t(10 + (c2 - '0'));
+                                    else if ((rlen == 3u && (c0 == 'r' || c0 == 'e')) || rlen == 2u) {
+                                        uint8_t a1 = (rlen == 3u) ? c1 : c0;
+                                        uint8_t a2 = (rlen == 3u) ? c2 : c1;
+                                        if (a1 == 'a' && (a2 == 'x' || a2 == 'l')) rreg = RAX;
+                                        else if (a1 == 'c' && (a2 == 'x' || a2 == 'l')) rreg = RCX;
+                                        else if (a1 == 'd' && (a2 == 'x' || a2 == 'l')) rreg = RDX;
+                                        else if (a1 == 'b' && (a2 == 'x' || a2 == 'l')) rreg = RBX;
+                                        else if (a1 == 's' && a2 == 'p') rreg = RSP;
+                                        else if (a1 == 'b' && a2 == 'p') rreg = RBP;
+                                        else if (a1 == 's' && a2 == 'i') rreg = RSI;
+                                        else if (a1 == 'd' && a2 == 'i') rreg = RDI;
+                                    }
                                     if (rreg != 255u) {
                                         sc->locals[num_locals - 1u].known_kind = 3u;
                                         sc->locals[num_locals - 1u].known_sym_id = (int32_t)rreg;
@@ -2889,6 +3317,34 @@ struct FuncCompilerT {
                                     break;
                                 }
                             } else {
+                                if (!sizeof_depth && runtime_cf_depth == 0u && !(lf & SF_VOLATILE) &&
+                                    num_locals > 0u && sc->locals[num_locals - 1u].known_kind == 0u) {
+                                    uint32_t ie = cur.pos; int ipd = 0, ibd = 0, ikd = 0;
+                                    while (ie < cur.end) {
+                                        uint8_t ik = cur.kinds[ie];
+                                        if (ik == TK_EOF) break;
+                                        if (ik == TK_LPAREN) ipd++;
+                                        else if (ik == TK_RPAREN) { if (ipd == 0) break; ipd--; }
+                                        else if (ik == TK_LBRACE) ibd++;
+                                        else if (ik == TK_RBRACE) { if (ibd == 0) break; ibd--; }
+                                        else if (ik == TK_LBRACK) ikd++;
+                                        else if (ik == TK_RBRACK) { if (ikd == 0) break; ikd--; }
+                                        else if (ipd == 0 && ibd == 0 && ikd == 0 && (ik == TK_COMMA || ik == TK_SEMI)) break;
+                                        ie++;
+                                    }
+                                    int64_t cv = 0ll;
+                                    if (ie > cur.pos && try_eval_scalar_const_init(cur.pos, ie, dtid, cv)) {
+                                        sc->locals[num_locals - 1u].known_kind = 1u;
+                                        sc->locals[num_locals - 1u].enum_val = cv;
+                                    } else if (ie > cur.pos && dtid < env->max_types && env->types[dtid].kind == TY_PTR) {
+                                        uint32_t gsid = 0u; int64_t gadd = 0ll;
+                                        if (try_extract_global_sym_expr(cur.pos, ie, false, gsid, gadd)) {
+                                            sc->locals[num_locals - 1u].known_kind = 2u;
+                                            sc->locals[num_locals - 1u].known_sym_id = (int32_t)gsid;
+                                            sc->locals[num_locals - 1u].enum_val = gadd;
+                                        }
+                                    }
+                                }
                                 vm_push(FuncVmFrame{VM_DECL_INIT, 2u, 0u, 0u, fr.u0, fr.u1, 0u, dtid, slot, fr.i1, {}});
                                 vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                                 break;
@@ -2912,7 +3368,20 @@ struct FuncCompilerT {
                 if (fr.phase == 1u) {
                     ExprVal iv = val_pop();
                     emit_cast(ty_decay(*env, iv.type_id), fr.u3);
-                    if (fr.flag & 2u) {
+                    if (fr.flag & 4u) {
+                        uint32_t cnt = fr.u1;
+                        uint32_t esz = fr.u2;
+                        if (cnt <= 1u) {
+                            emit_store(fr.u3, RBP, fr.i1);
+                        } else {
+                            int32_t tslot = alloc_stack(esz ? esz : 8u, 8u);
+                            emit_store(fr.u3, RBP, tslot);
+                            for (uint32_t k = 0u; k < cnt && k < 1024u; k++) {
+                                emit_load(fr.u3, RBP, tslot);
+                                emit_store(fr.u3, RBP, fr.i1 + (int32_t)(k * esz));
+                            }
+                        }
+                    } else if (fr.flag & 2u) {
                         uint8_t bo = (uint8_t)(fr.u2 & 0xFFu);
                         uint8_t bw = (uint8_t)((fr.u2 >> 8) & 0xFFu);
                         a.lea(R10, RBP, fr.i1, 8u);
@@ -2935,34 +3404,72 @@ struct FuncCompilerT {
                 int32_t f_off = fr.i0;
                 uint8_t f_bo = 0u, f_bw = 0u;
 
+                uint32_t rng_cnt = 1u;
+                uint32_t rng_esz = 0u;
                 if (t.kind == TY_ARRAY) {
                     if (cur.kind() == TK_LBRACK) {
                         cur.pos++;
                         LocalTypedefTable lt = get_ltabs();
-                        idx = (uint32_t)eval_const_expr_lt(cur, *env, &lt);
+                        int64_t lo = eval_const_expr_lt(cur, *env, &lt);
+                        int64_t hi = lo;
+                        if (cur.match(TK_ELLIPSIS)) {
+                            hi = eval_const_expr_lt(cur, *env, &lt);
+                        }
                         cur.match(TK_RBRACK); cur.match(TK_ASSIGN);
+                        if (lo < 0) lo = 0;
+                        idx = (uint32_t)lo;
+                        if (hi > lo) rng_cnt = (uint32_t)(hi - lo + 1);
                     }
                     f_tid = t.base;
                     uint32_t esz = env->types[f_tid].size;
+                    rng_esz = esz;
                     f_off = fr.i0 + (int32_t)(idx * esz);
-                    idx++;
+                    idx += rng_cnt;
                 } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
-                    if (cur.kind() == TK_DOT) {
-                        cur.pos++;
-                        if (cur.kind() == TK_IDENT) {
-                            FieldRec frec = {}; uint32_t ex = 0u;
-                            if (tu_find_field(*env, cur.src, fr.u0, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex)) {
-                                f_off = fr.i0 + (int32_t)(frec.offset + ex);
-                                f_tid = frec.type_id;
-                                f_bo = frec.bit_offset;
-                                f_bw = frec.bit_width;
-                                // Advance idx past named direct member
-                                for (uint32_t m = 0u; m < t.members_count; m++) {
-                                    if (env->fields[t.members_start + m].name_hash == cur.tok_val()) { idx = m + 1u; break; }
+                    if (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) {
+                        uint32_t cur_tid = fr.u0;
+                        int32_t  cur_off = fr.i0;
+                        bool first_d = true;
+                        while (cur.kind() == TK_DOT || cur.kind() == TK_LBRACK) {
+                            if (cur.kind() == TK_DOT) {
+                                cur.pos++;
+                                if (cur.kind() == TK_IDENT) {
+                                    FieldRec frec = {}; uint32_t ex = 0u;
+                                    if (tu_find_field(*env, cur.src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex)) {
+                                        cur_off += (int32_t)(frec.offset + ex);
+                                        cur_tid = frec.type_id;
+                                        f_bo = frec.bit_offset;
+                                        f_bw = frec.bit_width;
+                                        if (first_d) {
+                                            for (uint32_t m = 0u; m < t.members_count; m++) {
+                                                if (env->fields[t.members_start + m].name_hash == cur.tok_val()) { idx = m + 1u; break; }
+                                            }
+                                        }
+                                    }
+                                    cur.pos++;
                                 }
+                            } else if (cur.kind() == TK_LBRACK) {
+                                cur.pos++;
+                                LocalTypedefTable lt = get_ltabs();
+                                int64_t aidx = eval_const_expr_lt(cur, *env, &lt);
+                                int64_t ahi = aidx;
+                                if (cur.match(TK_ELLIPSIS)) {
+                                    ahi = eval_const_expr_lt(cur, *env, &lt);
+                                }
+                                cur.match(TK_RBRACK);
+                                if (cur_tid < env->max_types && env->types[cur_tid].kind == TY_ARRAY) {
+                                    cur_tid = env->types[cur_tid].base;
+                                    uint32_t esz = env->types[cur_tid].size;
+                                    rng_esz = esz;
+                                    cur_off += (int32_t)(aidx * (int64_t)esz);
+                                    if (ahi > aidx) rng_cnt = (uint32_t)(ahi - aidx + 1);
+                                }
+                                f_bo = 0u; f_bw = 0u;
                             }
-                            cur.pos++;
+                            first_d = false;
                         }
+                        f_off = cur_off;
+                        f_tid = cur_tid;
                         cur.match(TK_ASSIGN);
                     } else if (idx < t.members_count) {
                         FieldRec frec = env->fields[t.members_start + idx];
@@ -2997,9 +3504,13 @@ struct FuncCompilerT {
                     vm_push(FuncVmFrame{VM_LOCAL_INIT, 1u, 0u, 0u, fr.u0, 0u, 0u, f_tid, 0, f_off, {}});
                     vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
-                    uint8_t sflag = (f_bw > 0u) ? 2u : 0u;
-                    uint32_t bpack = (uint32_t)f_bo | ((uint32_t)f_bw << 8);
-                    vm_push(FuncVmFrame{VM_LOCAL_INIT, 1u, 0u, sflag, fr.u0, 0u, bpack, f_tid, 0, f_off, {}});
+                    if (rng_cnt > 1u && f_bw == 0u) {
+                        vm_push(FuncVmFrame{VM_LOCAL_INIT, 1u, 0u, 4u, fr.u0, rng_cnt, rng_esz, f_tid, 0, f_off, {}});
+                    } else {
+                        uint8_t sflag = (f_bw > 0u) ? 2u : 0u;
+                        uint32_t bpack = (uint32_t)f_bo | ((uint32_t)f_bw << 8);
+                        vm_push(FuncVmFrame{VM_LOCAL_INIT, 1u, 0u, sflag, fr.u0, 0u, bpack, f_tid, 0, f_off, {}});
+                    }
                     vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 }
                 break;
@@ -3053,7 +3564,45 @@ struct FuncCompilerT {
                                 lt.kind != TY_FUNC && lt.kind != TY_VOID) {
                                 uint8_t op = cur.kinds[op_pos];
                                 int32_t slot = sc->locals[li].rbp_off;
-                                if (sc->locals[li].known_kind == 1u) sc->locals[li].known_kind = 0u;
+                                uint8_t old_kk = sc->locals[li].known_kind;
+                                bool was_known = (old_kk == 1u || old_kk == 2u);
+                                int64_t old_val = sc->locals[li].enum_val;
+                                if (was_known) sc->locals[li].known_kind = 0u;
+                                if (!sizeof_depth && old_kk <= 2u && (op == TK_ASSIGN || op == TK_AND_ASSIGN)) {
+                                    uint32_t rs = op_pos + 1u, re = rs;
+                                    int rpd = 0, rbd = 0, rkd = 0;
+                                    while (re < cur.end) {
+                                        uint8_t rk = cur.kinds[re];
+                                        if (rk == TK_EOF) break;
+                                        if (rk == TK_LPAREN) rpd++;
+                                        else if (rk == TK_RPAREN) { if (rpd == 0) break; rpd--; }
+                                        else if (rk == TK_LBRACE) rbd++;
+                                        else if (rk == TK_RBRACE) { if (rbd == 0) break; rbd--; }
+                                        else if (rk == TK_LBRACK) rkd++;
+                                        else if (rk == TK_RBRACK) { if (rkd == 0) break; rkd--; }
+                                        else if (rpd == 0 && rbd == 0 && rkd == 0 && (rk == TK_COMMA || rk == TK_SEMI)) break;
+                                        re++;
+                                    }
+                                    int64_t cv = 0ll;
+                                    if (op == TK_ASSIGN && re > rs && try_eval_scalar_const_init(rs, re, ltid, cv) &&
+                                        (runtime_cf_depth == 0u || (old_kk == 1u && cv == old_val))) {
+                                        sc->locals[li].known_kind = 1u;
+                                        sc->locals[li].enum_val = cv;
+                                    } else if (op == TK_ASSIGN && runtime_cf_depth == 0u && re > rs &&
+                                               ltid < env->max_types && env->types[ltid].kind == TY_PTR) {
+                                        uint32_t gsid = 0u; int64_t gadd = 0ll;
+                                        if (try_extract_global_sym_expr(rs, re, false, gsid, gadd)) {
+                                            sc->locals[li].known_kind = 2u;
+                                            sc->locals[li].known_sym_id = (int32_t)gsid;
+                                            sc->locals[li].enum_val = gadd;
+                                        }
+                                    } else if (op == TK_AND_ASSIGN && re > rs &&
+                                               (try_eval_const_cond(rs, re, cv) || try_eval_scalar_const_init(rs, re, ltid, cv)) &&
+                                               cv == 0ll && (runtime_cf_depth == 0u || (old_kk == 1u && old_val == 0ll))) {
+                                        sc->locals[li].known_kind = 1u;
+                                        sc->locals[li].enum_val = 0ll;
+                                    }
+                                }
                                 cur.pos = op_pos + 1u;
                                 if (op == TK_ASSIGN) {
                                     vm_push(FuncVmFrame{VM_ASSIGN, 3u, TK_ASSIGN, 0u, ltid, 0u, 0u, 0u, slot, li, {}});
@@ -3262,14 +3811,29 @@ struct FuncCompilerT {
         case VM_LOR: {
 
                 if (fr.phase == 0u) {
-                    vm_push(FuncVmFrame{VM_LOR, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_LOR, 1u, 0u, 0u, 0u, 0u, cur.pos, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_LAND, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else if (fr.phase == 1u) {
-                    if (!cur.match(TK_LOR)) break;
+                    if (cur.kind() != TK_LOR) break;
+                    uint32_t lhs_end = cur.pos;
+                    cur.pos++;
                     ExprVal lv = val_pop();
-                    uint32_t j_true = sizeof_depth ? 0u : emit_branch_cond(ty_decay(*env, lv.type_id), false);
-                    vm_push(FuncVmFrame{VM_LOR, 2u, 0u, 0u, j_true, 0u, 0u, 0u, 0, 0, {}});
-                    vm_push(FuncVmFrame{VM_LAND, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    int64_t lv_c = 0ll;
+                    if (fr.u1 != 0u || try_eval_const_cond(fr.u2, lhs_end, lv_c) && lv_c != 0ll) {
+                        sizeof_depth++;
+                        vm_push(FuncVmFrame{VM_LOR, 3u, 0u, 0u, 0u, 1u, fr.u2, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_LAND, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    } else {
+                        uint32_t j_true = sizeof_depth ? 0u : emit_branch_cond(ty_decay(*env, lv.type_id), false);
+                        vm_push(FuncVmFrame{VM_LOR, 2u, 0u, 0u, j_true, 0u, fr.u2, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_LAND, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    }
+                } else if (fr.phase == 3u) {
+                    val_pop();
+                    if (sizeof_depth > 0u) sizeof_depth--;
+                    if (!sizeof_depth) a.mov_ri32(RAX, 1u);
+                    val_push(ExprVal{TID_I32, 0u, 0u, 0u, 0u});
+                    vm_push(FuncVmFrame{VM_LOR, 1u, 0u, 0u, 0u, 1u, fr.u2, 0u, 0, 0, {}});
                 } else {
                     ExprVal rv = val_pop();
                     if (!sizeof_depth) {
@@ -3280,7 +3844,7 @@ struct FuncCompilerT {
                         a.patch_branch(j_end, a.pos);
                     }
                     val_push(ExprVal{TID_I32, 0u, 0u, 0u, 0u});
-                    vm_push(FuncVmFrame{VM_LOR, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_LOR, 1u, 0u, 0u, 0u, 0u, fr.u2, 0u, 0, 0, {}});
                 }
                 break;
             
@@ -3288,14 +3852,29 @@ struct FuncCompilerT {
         case VM_LAND: {
 
                 if (fr.phase == 0u) {
-                    vm_push(FuncVmFrame{VM_LAND, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_LAND, 1u, 0u, 0u, 0u, 0u, cur.pos, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_BINOP, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0, 0, {}});
                 } else if (fr.phase == 1u) {
-                    if (!cur.match(TK_LAND)) break;
+                    if (cur.kind() != TK_LAND) break;
+                    uint32_t lhs_end = cur.pos;
+                    cur.pos++;
                     ExprVal lv = val_pop();
-                    uint32_t j_false = sizeof_depth ? 0u : emit_branch_cond(ty_decay(*env, lv.type_id), true);
-                    vm_push(FuncVmFrame{VM_LAND, 2u, 0u, 0u, j_false, 0u, 0u, 0u, 0, 0, {}});
-                    vm_push(FuncVmFrame{VM_BINOP, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0, 0, {}});
+                    int64_t lv_c = 0ll;
+                    if (fr.u1 != 0u || (try_eval_const_cond(fr.u2, lhs_end, lv_c) && lv_c == 0ll)) {
+                        sizeof_depth++;
+                        vm_push(FuncVmFrame{VM_LAND, 3u, 0u, 0u, 0u, 1u, fr.u2, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_BINOP, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0, 0, {}});
+                    } else {
+                        uint32_t j_false = sizeof_depth ? 0u : emit_branch_cond(ty_decay(*env, lv.type_id), true);
+                        vm_push(FuncVmFrame{VM_LAND, 2u, 0u, 0u, j_false, 0u, fr.u2, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_BINOP, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0, 0, {}});
+                    }
+                } else if (fr.phase == 3u) {
+                    val_pop();
+                    if (sizeof_depth > 0u) sizeof_depth--;
+                    if (!sizeof_depth) a.xor_rr32(RAX, RAX);
+                    val_push(ExprVal{TID_I32, 0u, 0u, 0u, 0u});
+                    vm_push(FuncVmFrame{VM_LAND, 1u, 0u, 0u, 0u, 1u, fr.u2, 0u, 0, 0, {}});
                 } else {
                     ExprVal rv = val_pop();
                     if (!sizeof_depth) {
@@ -3306,7 +3885,7 @@ struct FuncCompilerT {
                         a.patch_branch(j_end, a.pos);
                     }
                     val_push(ExprVal{TID_I32, 0u, 0u, 0u, 0u});
-                    vm_push(FuncVmFrame{VM_LAND, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_LAND, 1u, 0u, 0u, 0u, 0u, fr.u2, 0u, 0, 0, {}});
                 }
                 break;
             
@@ -3377,7 +3956,7 @@ struct FuncCompilerT {
                                     uint32_t ltid = sc->locals[li].type_id;
                                     TypeRec lt = env->types[ltid];
                                     if (ty_is_int(lt) || lt.kind == TY_PTR) {
-                                        if (sc->locals[li].known_kind == 1u) sc->locals[li].known_kind = 0u;
+                                        if (sc->locals[li].known_kind == 1u || sc->locals[li].known_kind == 2u) sc->locals[li].known_kind = 0u;
                                         cur.pos += 2u;
                                         if (!sizeof_depth) emit_local_inc_dec(ltid, sc->locals[li].rbp_off, k == TK_INC, false);
                                         val_push(ExprVal{ltid, 0u, 0u, 0u, 0u});
@@ -3447,9 +4026,9 @@ struct FuncCompilerT {
                                     uint32_t rb = (cur.ts->d_match && cur.ts->d_match[cur.pos] != UINT32_MAX)
                                                   ? cur.ts->d_match[cur.pos] : cur.end;
                                     TypeRec tt = env->types[tid];
-                                    uint32_t sz = tt.size ? tt.size : 8u;
-                                    int32_t slot = alloc_stack(sz, tt.align ? tt.align : 8u);
-                                    if (!sizeof_depth) emit_zero_mem(slot, sz);
+                                    uint32_t sz = ty_is_agg(tt) ? tt.size : (tt.size ? tt.size : 8u);
+                                    int32_t slot = alloc_stack(sz ? sz : 8u, tt.align ? tt.align : 8u);
+                                    if (!sizeof_depth && sz > 0u) emit_zero_mem(slot, sz);
                                     cur.pos++; // skip '{'
                                     vm_push(FuncVmFrame{VM_UNARY, 7u, 0u, 0u, tid, 0u, 0u, 0u, slot, 0, {}});
                                     vm_push(FuncVmFrame{VM_LOCAL_INIT, 0u, 0u, 1u, tid, 0u, rb, 0u, slot, 0, {}});
@@ -3627,7 +4206,7 @@ struct FuncCompilerT {
                             uint32_t ltid = sc->locals[li].type_id;
                             TypeRec lt = env->types[ltid];
                             if (ty_is_int(lt) || lt.kind == TY_PTR) {
-                                if (sc->locals[li].known_kind == 1u) sc->locals[li].known_kind = 0u;
+                                if (sc->locals[li].known_kind == 1u || sc->locals[li].known_kind == 2u) sc->locals[li].known_kind = 0u;
                                 cur.pos += 2u;
                                 if (!sizeof_depth) emit_local_inc_dec(ltid, sc->locals[li].rbp_off, inc_k == TK_INC, true);
                                 val_push(ExprVal{ltid, 0u, 0u, 0u, 0u});
@@ -3648,7 +4227,7 @@ struct FuncCompilerT {
                         int32_t dsym = lookup_direct_func_sym(cur.pos);
                         if (dsym != -1) {
                             if (dsym >= 0 && (uint32_t)dsym < env->num_syms &&
-                                env->syms[dsym].is_inline_asm == 3u) {
+                                env->syms[dsym].is_inline_asm == 3u && !env->syms[dsym].is_weak) {
                                 uint32_t lp = cur.pos + 1u;
                                 uint32_t rp = lp + 1u; int pd = 1;
                                 while (rp < cur.end && pd > 0) {
@@ -4035,12 +4614,33 @@ struct FuncCompilerT {
                     if (k == TK_LPAREN) {
                         uint32_t save_p = cur.pos;
                         cur.pos++;
+                        if (cur.kind() == TK_LBRACE) {
+                            cur.pos = save_p;
+                            vm_push(FuncVmFrame{VM_POSTFIX, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            vm_push(FuncVmFrame{VM_PRIMARY, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            break;
+                        }
                         LocalTypedefTable lt = get_ltabs();
                         if (!fc_is_type_name_start(cur, *env, &lt)) {
-                            vm_push(FuncVmFrame{VM_ADDR, 2u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
-                            if (scan_has_top_assign(cur.pos)) {
+                            uint32_t rp = save_p + 1u;
+                            if (cur.ts->d_match && cur.ts->d_match[save_p] != UINT32_MAX && cur.ts->d_match[save_p] < cur.end) {
+                                rp = cur.ts->d_match[save_p];
+                            } else {
+                                int pd = 1;
+                                while (rp < cur.end && pd > 0) {
+                                    uint8_t rk = cur.kinds[rp];
+                                    if (rk == TK_LPAREN) pd++;
+                                    else if (rk == TK_RPAREN) { pd--; if (pd == 0) break; }
+                                    rp++;
+                                }
+                            }
+                            uint32_t ar = rp + 1u;
+                            uint8_t after_rp = (ar < cur.end) ? cur.kinds[ar] : TK_EOF;
+                            if (after_rp == TK_ARROW || after_rp == TK_LBRACK || scan_has_top_assign(cur.pos)) {
+                                vm_push(FuncVmFrame{VM_ADDR, 2u, 0u, 1u, 0u, 0u, 0u, 0u, 0, 0, {}});
                                 vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                             } else {
+                                vm_push(FuncVmFrame{VM_ADDR, 2u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                                 vm_push(FuncVmFrame{VM_ADDR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                             }
                             break;
@@ -4082,7 +4682,7 @@ struct FuncCompilerT {
                     cur.match(TK_RPAREN);
                     uint8_t nk = cur.kind();
                     if (nk == TK_DOT || nk == TK_ARROW || nk == TK_LBRACK) {
-                        if (!sizeof_depth && val_sp > 0u) {
+                        if (fr.flag == 0u && !sizeof_depth && val_sp > 0u) {
                             ExprVal top = sc->val_stack[val_sp - 1u];
                             if (top.is_lval != 0u && (nk == TK_ARROW || (nk == TK_LBRACK && env->types[top.type_id].kind == TY_PTR))) {
                                 emit_load(top.type_id, RAX, 0, top.addr_space);
@@ -4111,6 +4711,9 @@ struct FuncCompilerT {
                                     cur.kind() == TK_DO || cur.kind() == TK_SWITCH || cur.kind() == TK_RETURN ||
                                     cur.kind() == TK_GOTO || cur.kind() == TK_BREAK || cur.kind() == TK_CONTINUE ||
                                     cur.kind() == TK_LBRACE || cur.kind() == TK_ASM || cur.kind() == TK_STATIC_ASSERT ||
+                                    cur.kind() == TK_SEMI || cur.kind() == TK_CASE || cur.kind() == TK_DEFAULT ||
+                                    (cur.kind() == TK_IDENT && cur.kind(1u) == TK_COLON) ||
+                                    (cur.kind() == TK_IDENT && dev_streq_cstr(cur.tok_str(), cur.tok_len(), "__label__")) ||
                                     fc_is_type_name_start(cur, *env, &lt));
                     if (!is_ctrl) {
                         vm_push(FuncVmFrame{VM_STMT_EXPR, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -4214,6 +4817,33 @@ struct FuncCompilerT {
                         cur.pos++; cur.match(TK_LPAREN);
                         vm_push(FuncVmFrame{VM_BUILTIN, 1u, bk, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                         vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        break;
+                    }
+                    if (bk == TK_BUILTIN_OBJ_SIZE) {
+                        cur.pos++;
+                        int64_t os_val = -1ll;
+                        if (cur.kind() == TK_LPAREN) {
+                            uint32_t as = cur.pos + 1u;
+                            cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                            uint32_t ae = (cur.pos > as) ? (cur.pos - 1u) : as;
+                            int d = 0; uint32_t cp = as;
+                            while (cp < ae) {
+                                uint8_t tk = cur.kinds[cp];
+                                if (tk == TK_LPAREN) d++;
+                                else if (tk == TK_RPAREN) { if (d == 0) break; d--; }
+                                else if (tk == TK_COMMA && d == 0) break;
+                                cp++;
+                            }
+                            int64_t os_type = 0ll;
+                            if (cp < ae && cur.kinds[cp] == TK_COMMA) {
+                                uint32_t tp = cp + 1u;
+                                while (tp < ae && cur.kinds[tp] == TK_LPAREN) tp++;
+                                if (tp < ae && cur.kinds[tp] == TK_INT) os_type = (int64_t)cur.vals[tp];
+                            }
+                            os_val = (os_type & 2ll) ? 0ll : -1ll;
+                        }
+                        if (!sizeof_depth) a.mov_ri64(RAX, (uint64_t)os_val);
+                        val_push(ExprVal{TID_U64, 0u, 0u, 0u, 0u});
                         break;
                     }
                     if (bk == TK_BUILTIN_CONSTANT_P) {
@@ -4714,10 +5344,59 @@ struct FuncCompilerT {
         return CC_E;
     }
 
+    GPUCC_NOINLINE uint32_t find_const_switch_arm(uint32_t body_lbrace, uint32_t body_rbrace, int64_t sw_val) const {
+        uint32_t match_pos = UINT32_MAX, def_pos = UINT32_MAX;
+        uint32_t p = body_lbrace + 1u;
+        int bdep = 0;
+        LocalTypedefTable lt = get_ltabs();
+        while (p < body_rbrace) {
+            uint8_t tk = cur.kinds[p];
+            if (tk == TK_LBRACE) { bdep++; p++; continue; }
+            if (tk == TK_RBRACE) { if (bdep > 0) bdep--; p++; continue; }
+            if (bdep == 0 && tk == TK_CASE) {
+                TokCursor cc = make_cursor(cur.ts, p + 1u, body_rbrace, cur.dscr);
+                int64_t cv = eval_const_expr_lt(cc, *env, &lt);
+                int64_t cv_hi = cv;
+                if (cc.match(TK_ELLIPSIS)) cv_hi = eval_const_expr_lt(cc, *env, &lt);
+                cc.match(TK_COLON);
+                if (sw_val >= cv && sw_val <= cv_hi && match_pos == UINT32_MAX) match_pos = cc.pos;
+                p = cc.pos;
+                continue;
+            }
+            if (bdep == 0 && tk == TK_DEFAULT) {
+                p++;
+                if (p < body_rbrace && cur.kinds[p] == TK_COLON) p++;
+                if (def_pos == UINT32_MAX) def_pos = p;
+                continue;
+            }
+            p++;
+        }
+        return (match_pos != UINT32_MAX) ? match_pos : def_pos;
+    }
+
     GPUCC_NOINLINE bool is_range_pure_const(uint32_t es, uint32_t ee, thread int64_t& out_val) const {
         if (es >= ee) return false;
         for (uint32_t p = es; p < ee; p++) {
             uint8_t k = cur.kinds[p];
+            if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_OBJ_SIZE) {
+                if (p + 1u < ee && cur.kinds[p + 1u] == TK_LPAREN) {
+                    int pd = 1;
+                    p += 2u;
+                    bool has_brace = false, has_colon = false;
+                    while (p < ee && pd > 0) {
+                        uint8_t ik = cur.kinds[p];
+                        if (ik == TK_LBRACE) has_brace = true;
+                        else if (ik == TK_COLON) has_colon = true;
+                        if (ik == TK_LPAREN) pd++;
+                        else if (ik == TK_RPAREN) pd--;
+                        p++;
+                    }
+                    if ((k == TK_SIZEOF || k == TK_ALIGNOF) && has_brace && !has_colon) return false;
+                    p--;
+                    continue;
+                }
+                return false;
+            }
             if (k == TK_IDENT) {
                 int32_t li = find_local(cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
                 if (li >= 0) {
@@ -4920,11 +5599,32 @@ struct FuncCompilerT {
             if (r[1]=='s'&&r[2]=='i') { reg=6; sz=4; return true; }
             if (r[1]=='d'&&r[2]=='i') { reg=7; sz=4; return true; }
         }
-        if (rl == 3u && r[0] == 'r' && r[1] >= '8' && r[1] <= '9' && r[2] == 'd') { reg=uint8_t(r[1]-'0'); sz=4; return true; }
-        if (rl == 4u && r[0] == 'r' && r[1] == '1' && r[2] >= '0' && r[2] <= '5' && r[3] == 'd') { reg=uint8_t(10+(r[2]-'0')); sz=4; return true; }
-        if (rl == 2u && r[0]=='a' && r[1]=='l') { reg=0; sz=1; return true; }
-        if (rl == 2u && r[0]=='a' && r[1]=='x') { reg=0; sz=2; return true; }
-        if (rl == 2u && r[0]=='d' && r[1]=='x') { reg=2; sz=2; return true; }
+        if (rl == 3u && r[0] == 'r' && r[1] >= '8' && r[1] <= '9') {
+            if (r[2] == 'd') { reg=uint8_t(r[1]-'0'); sz=4; return true; }
+            if (r[2] == 'w') { reg=uint8_t(r[1]-'0'); sz=2; return true; }
+            if (r[2] == 'b') { reg=uint8_t(r[1]-'0'); sz=1; return true; }
+        }
+        if (rl == 4u && r[0] == 'r' && r[1] == '1' && r[2] >= '0' && r[2] <= '5') {
+            if (r[3] == 'd') { reg=uint8_t(10+(r[2]-'0')); sz=4; return true; }
+            if (r[3] == 'w') { reg=uint8_t(10+(r[2]-'0')); sz=2; return true; }
+            if (r[3] == 'b') { reg=uint8_t(10+(r[2]-'0')); sz=1; return true; }
+        }
+        if (rl == 2u) {
+            if (r[0]=='a' && r[1]=='l') { reg=0; sz=1; return true; }
+            if (r[0]=='a' && r[1]=='x') { reg=0; sz=2; return true; }
+            if (r[0]=='c' && r[1]=='l') { reg=1; sz=1; return true; }
+            if (r[0]=='c' && r[1]=='x') { reg=1; sz=2; return true; }
+            if (r[0]=='d' && r[1]=='l') { reg=2; sz=1; return true; }
+            if (r[0]=='d' && r[1]=='x') { reg=2; sz=2; return true; }
+            if (r[0]=='b' && r[1]=='l') { reg=3; sz=1; return true; }
+            if (r[0]=='b' && r[1]=='x') { reg=3; sz=2; return true; }
+            if (r[0]=='s' && r[1]=='i') { reg=6; sz=2; return true; }
+            if (r[0]=='d' && r[1]=='i') { reg=7; sz=2; return true; }
+        }
+        if (rl == 3u) {
+            if (r[0]=='s' && r[1]=='i' && r[2]=='l') { reg=6; sz=1; return true; }
+            if (r[0]=='d' && r[1]=='i' && r[2]=='l') { reg=7; sz=1; return true; }
+        }
         return false;
     }
 
@@ -5009,7 +5709,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void asm_parse_operand_list(bool is_out) {
-        device AsmScratch& as = sc->asm_st;
+        device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
         while (cur.pos < cur.end && cur.kind() != TK_COLON) {
             if (as.n_ops >= (int32_t)FC_MAX_ASM_OPS) {
                 while (cur.pos < cur.end && cur.kind() != TK_COLON) cur.pos++;
@@ -5088,7 +5788,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void asm_parse_clobbers() {
-        device AsmScratch& as = sc->asm_st;
+        device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
         while (cur.pos < cur.end && cur.kind() != TK_COLON) {
             uint32_t cll = decode_asm_strs(cur.pos, cur.end, as.inst, 31u);
             device const char* r = (cll > 0u && as.inst[0] == '%') ? (as.inst + 1u) : as.inst;
@@ -5112,13 +5812,23 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void asm_classify_and_alloc() {
-        device AsmScratch& as = sc->asm_st;
+        device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
         // Pass 3a: local explicit register vars (`known_kind == 3`), global `SEC_REGVAR`, and fixed regs
         for (int i = 0; i < as.n_ops; i++) {
             device AsmOp& op = as.ops[i];
             if (op.kind == 5u || op.kind == 6u) continue;
-            if (op.expr_s + 1u == op.expr_e && cur.kinds[op.expr_s] == TK_IDENT) {
-                uint32_t ep = op.expr_s;
+            uint32_t es = op.expr_s, ee = op.expr_e;
+            while (es + 1u < ee && cur.kinds[es] == TK_LPAREN && cur.kinds[ee - 1u] == TK_RPAREN) {
+                int pd = 0; bool wraps = true;
+                for (uint32_t k = es; k + 1u < ee; k++) {
+                    if (cur.kinds[k] == TK_LPAREN) pd++;
+                    else if (cur.kinds[k] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+                }
+                if (!wraps) break;
+                es++; ee--;
+            }
+            if (es + 1u == ee && cur.kinds[es] == TK_IDENT) {
+                uint32_t ep = es;
                 int32_t li = find_local(cur.vals[ep], cur.src + cur.offs[ep], cur.lens[ep]);
                 if (li >= 0 && sc->locals[li].kind == 0u && sc->locals[li].known_kind == 3u &&
                     op.fixed_reg < 0 && op.tied_to < 0 && op.allow_reg) {
@@ -5249,7 +5959,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE uint32_t asm_instantiate_template(uint32_t tpl_len) {
-        device AsmScratch& as = sc->asm_st;
+        device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
         uint32_t ipos = 0u;
         const uint32_t icap = 8190u;
         uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
@@ -5357,7 +6067,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void asm_emit_phase3() {
-        device AsmScratch& as = sc->asm_st;
+        device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
         if (as.is_goto == 2u) {
             // Pure GPU IR tied-copy empty-template asm (`asm("" : "=r"(y) : "0"(x))`, ZERO GAS!)
             for (int i = 0; i < as.n_ops; i++) {
@@ -5371,6 +6081,7 @@ struct FuncCompilerT {
             a.asm_barrier();
             cur.end = as.saved_end;
             cur.pos = as.after_semi;
+            if (asm_depth > 0u) asm_depth--;
             return;
         }
         atomicOr(&env->has_real_asm, 1u);
@@ -5430,12 +6141,14 @@ struct FuncCompilerT {
         a.asm_barrier();
         cur.end = as.saved_end;
         cur.pos = as.after_semi;
+        if (asm_depth > 0u) asm_depth--;
     }
 
     GPUCC_NOINLINE void vm_step_asm(FuncVmFrame fr) {
         if (IsArm64Darwin) return;
-        device AsmScratch& as = sc->asm_st;
         if (fr.phase == 0u) {
+            if (asm_depth < 2u) asm_depth++;
+            device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
             cur.pos++;
             bool is_goto = false;
             while (cur.pos < cur.end) {
@@ -5444,7 +6157,7 @@ struct FuncCompilerT {
                 if (qk == TK_GOTO) { is_goto = true; cur.pos++; continue; }
                 break;
             }
-            if (cur.kind() != TK_LPAREN) { cur.match(TK_SEMI); return; }
+            if (cur.kind() != TK_LPAREN) { cur.match(TK_SEMI); if (asm_depth > 0u) asm_depth--; return; }
             uint32_t save_lp = cur.pos;
             uint32_t rp = save_lp + 1u;
             int pd = 1;
@@ -5487,7 +6200,7 @@ struct FuncCompilerT {
                     }
                 }
                 a.asm_barrier();
-                cur.end = as.saved_end; cur.pos = as.after_semi; return;
+                cur.end = as.saved_end; cur.pos = as.after_semi; if (asm_depth > 0u) asm_depth--; return;
             }
             if (cur.kind() != TK_COLON) {
                 if (tlen > 0u) {
@@ -5505,7 +6218,7 @@ struct FuncCompilerT {
                         }
                     }
                 }
-                cur.end = as.saved_end; cur.pos = as.after_semi; return;
+                cur.end = as.saved_end; cur.pos = as.after_semi; if (asm_depth > 0u) asm_depth--; return;
             }
             if (cur.match(TK_COLON)) {
                 asm_parse_operand_list(true);
@@ -5533,6 +6246,7 @@ struct FuncCompilerT {
             return;
         }
         if (fr.phase == 1u) {
+            device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
             while (as.cur_op < as.n_ops) {
                 device AsmOp& op = as.ops[as.cur_op];
                 if (op.kind != 6u && op.kind != 2u && op.kind != 3u && op.kind != 4u && op.kind != 7u &&
@@ -5548,6 +6262,7 @@ struct FuncCompilerT {
             return;
         }
         if (fr.phase == 2u) {
+            device AsmScratch& as = sc->asm_st[(asm_depth > 1u) ? 1u : 0u];
             ExprVal v = val_pop();
             int32_t idx = (int32_t)fr.u0;
             device AsmOp& op = as.ops[idx];
@@ -5694,8 +6409,11 @@ struct FuncCompilerT {
             fn_local_base = num_locals;
             cur_inline_id = ++inline_seq;
             sret_rbp_off = 0;
+            inf.pad0 = (uint32_t)runtime_cf_depth;
+            runtime_cf_depth = 0u;
             cur.pos = inf.callee_bs;
             cur.end = inf.callee_be + 1u;
+            stmt_returned = false;
             vm_push(FuncVmFrame{VM_INLINE_CALL, 2u, 0u, fr.flag, slot_idx, 0u, 0u, 0u, 0, 0, {}});
             vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
             return;
@@ -5723,6 +6441,8 @@ struct FuncCompilerT {
         pop_scope(false);
         cur.pos = inf.saved_pos;
         cur.end = inf.saved_end;
+        runtime_cf_depth = (uint8_t)inf.pad0;
+        stmt_returned = false;
         if (inline_depth > 0u) inline_depth--;
         val_push(ExprVal{inf.callee_rtid, 0u, 0u, 0u, 0u});
         vm_push(FuncVmFrame{VM_POSTFIX, 1u, 0u, fr.flag, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -5794,8 +6514,11 @@ struct FuncCompilerT {
         sizeof_depth = 0u;
         err_code = 0;
         asm_seq = 0u;
+        asm_depth = 0u;
+        runtime_cf_depth = 0u;
         has_inline_asm = false;
         has_any_cleanup = false;
+        stmt_returned = false;
         vm_sp = val_sp = call_sp = 0u;
         par_root_scope_depth = 0u;
         par_outer_loop_depth = -1;
@@ -5847,7 +6570,9 @@ struct FuncCompilerT {
             for (uint32_t i = 0u; i < ft.members_count && ft.members_start + i < env->max_params; i++) {
                 FuncParamRec pr = env->params[ft.members_start + i];
                 TypeRec pt = env->types[pr.type_id];
-                int32_t slot = alloc_stack(pt.size ? pt.size : 8u, pt.align ? pt.align : 8u);
+                uint32_t slot_sz = ty_is_agg(pt) ? ((pt.size + 7u) & ~7u) : pt.size;
+                uint32_t slot_al = ty_is_agg(pt) ? ((pt.align > 8u) ? pt.align : 8u) : (pt.align ? pt.align : 8u);
+                int32_t slot = alloc_stack(slot_sz ? slot_sz : 8u, slot_al);
                 if (ty_is_agg(pt)) {
                     A64HfaInfo hfa = classify_a64_hfa(*env, pr.type_id);
                     if (hfa.is_hfa) {
@@ -5929,7 +6654,9 @@ struct FuncCompilerT {
         for (uint32_t i = 0u; i < ft.members_count && ft.members_start + i < env->max_params; i++) {
             FuncParamRec pr = env->params[ft.members_start + i];
             TypeRec pt = env->types[pr.type_id];
-            int32_t slot = alloc_stack(pt.size ? pt.size : 8u, pt.align ? pt.align : 8u);
+            uint32_t slot_sz = ty_is_agg(pt) ? ((pt.size + 7u) & ~7u) : pt.size;
+            uint32_t slot_al = ty_is_agg(pt) ? ((pt.align > 8u) ? pt.align : 8u) : (pt.align ? pt.align : 8u);
+            int32_t slot = alloc_stack(slot_sz ? slot_sz : 8u, slot_al);
 
             if (ty_is_agg(pt)) {
                 SysvClass pc = classify_sysv_agg(*env, pr.type_id);
@@ -6035,6 +6762,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void snapshot_par_state(device ParFuncDesc& pd) {
+        clear_all_known_const_locals();
         pd.ret_tid            = ret_tid;
         pd.sret_rbp_off       = sret_rbp_off;
         pd.rsa_rbp_off        = rsa_rbp_off;
@@ -6077,8 +6805,12 @@ struct FuncCompilerT {
         fn_local_base        = 0u;
         sizeof_depth         = 0u;
         err_code             = 0;
+        asm_seq              = (res.chunk_idx + 1u) * 1000u;
+        asm_depth            = 0u;
+        runtime_cf_depth     = 1u;
         has_inline_asm       = false;
         has_any_cleanup      = false;
+        stmt_returned        = false;
         vm_sp = val_sp = call_sp = 0u;
         par_desc             = nullptr;
         par_chunk_res        = &res;
@@ -6117,6 +6849,9 @@ struct FuncCompilerT {
                 uint32_t before = cur.pos;
                 uint8_t k = cur.kind();
                 if (k == TK_SEMI) { cur.pos++; continue; }
+                if (k == TK_CASE || k == TK_DEFAULT || (k == TK_IDENT && cur.kind(1u) == TK_COLON)) {
+                    stmt_returned = false;
+                }
                 // Abort chunk cleanly if a bare declaration appears at split root scope
                 if (scope_depth == par_root_scope_depth && k != TK_CASE && k != TK_DEFAULT &&
                     k != TK_LBRACE && !(k == TK_IDENT && cur.kind(1u) == TK_COLON)) {

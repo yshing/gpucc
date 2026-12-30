@@ -281,27 +281,8 @@ static int run_compile(const CliOpts& opt) {
     prof.host_vfs_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
     uint32_t num_tus = (uint32_t)tu_fids.size();
-    std::vector<TuDesc> h_tus(num_tus);
-    for (uint32_t i = 0; i < num_tus; i++) {
-        memset(&h_tus[i], 0, sizeof(TuDesc));
-        h_tus[i].tu_id = i;
-        h_tus[i].vfs_file_id = tu_fids[i];
-    }
-    TuDesc* d_tus = nullptr;
-    METAL_CHECK(metal_malloc((void**)&d_tus, sizeof(TuDesc) * num_tus));
-    METAL_CHECK(metal_memcpy(d_tus, h_tus.data(), sizeof(TuDesc) * num_tus, metalMemcpyHostToDevice));
 
-    TokenStreamSoA ts{};
-    gpu_run_frontend(vfs, d_tus, num_tus, ts, prof);
-
-    CompiledObjResult res{};
-    if (is_arm64_darwin)                     gpu_run_backend_arch_d(ts, d_tus, num_tus, prof, res, compile_flags, nullptr, nullptr);
-    else if (opt.arch == ARCH_A_TU_THREAD)   gpu_run_backend_arch_a(ts, d_tus, num_tus, prof, res);
-    else if (opt.arch == ARCH_B_TU_WARP)     gpu_run_backend_arch_b(ts, d_tus, num_tus, prof, res);
-    else if (opt.arch == ARCH_C_FUNC_DIRECT) gpu_run_backend_arch_c(ts, d_tus, num_tus, prof, res, compile_flags);
-    else                                     gpu_run_backend_arch_d(ts, d_tus, num_tus, prof, res, compile_flags, nullptr, nullptr);
-
-    // Ensure output directory exists
+    // Ensure output directory exists once before wave loop
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(opt.out_dir, ec);
@@ -319,40 +300,84 @@ static int run_compile(const CliOpts& opt) {
         }
     }
 
-    double tw0 = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    const uint8_t* base = res.elf_buf.data();
-    if (!opt.emit_archive.empty()) {
-        std::vector<const uint8_t*> ptrs(num_tus);
-        std::vector<size_t> sizes(num_tus);
-        for (uint32_t i = 0; i < num_tus; i++) {
-            ptrs[i] = base + res.tu_off[i];
-            sizes[i] = res.tu_size[i];
-        }
-        if (!write_gnu_ar_archive(opt.emit_archive, out_rels, ptrs, sizes, false)) return 1;
-    } else {
-        for (uint32_t i = 0; i < num_tus; i++) {
-            FILE* fp = fopen(out_paths[i].c_str(), "wb");
-            if (!fp) {
-                fprintf(stderr, "gpucc: cannot open output %s\n", out_paths[i].c_str());
-                return 1;
-            }
-            if (res.tu_size[i] > 0) fwrite(base + res.tu_off[i], 1, res.tu_size[i], fp);
-            fclose(fp);
-        }
+    uint32_t wave_sz = (opt.batch_size > 0u) ? opt.batch_size : 96u;
+    if ((compile_flags & CF_KERNEL_MODEL) != 0u && wave_sz > 128u && getenv("GPUCC_ALLOW_LARGE_WAVE") == nullptr) {
+        wave_sz = 128u;
     }
-    (void)tw0;
 
-    // Free frontend & VFS buffers
-    metal_free(d_tus);
-    if (ts.d_src) metal_free(ts.d_src);
-    if (ts.d_kind) metal_free(ts.d_kind);
-    if (ts.d_off) metal_free(ts.d_off);
-    if (ts.d_len) metal_free(ts.d_len);
-    if (ts.d_val) metal_free(ts.d_val);
-    if (ts.d_flags) metal_free(ts.d_flags);
-    if (ts.d_match) metal_free(ts.d_match);
-    if (ts.d_depth) metal_free(ts.d_depth);
-    if (ts.d_line) metal_free(ts.d_line);
+    for (uint32_t w_start = 0; w_start < num_tus; w_start += wave_sz) {
+        uint32_t w_count = std::min(wave_sz, num_tus - w_start);
+        std::vector<TuDesc> h_tus(w_count);
+        for (uint32_t i = 0; i < w_count; i++) {
+            memset(&h_tus[i], 0, sizeof(TuDesc));
+            h_tus[i].tu_id = i;
+            h_tus[i].vfs_file_id = tu_fids[w_start + i];
+        }
+        TuDesc* d_tus = nullptr;
+        METAL_CHECK(metal_malloc((void**)&d_tus, sizeof(TuDesc) * w_count));
+        METAL_CHECK(metal_memcpy(d_tus, h_tus.data(), sizeof(TuDesc) * w_count, metalMemcpyHostToDevice));
+
+        CompileProfile wprof{};
+        TokenStreamSoA ts{};
+        gpu_run_frontend(vfs, d_tus, w_count, ts, wprof);
+
+        CompiledObjResult wres{};
+        if (is_arm64_darwin)                     gpu_run_backend_arch_d(ts, d_tus, w_count, wprof, wres, compile_flags, nullptr, nullptr);
+        else if (opt.arch == ARCH_A_TU_THREAD)   gpu_run_backend_arch_a(ts, d_tus, w_count, wprof, wres);
+        else if (opt.arch == ARCH_B_TU_WARP)     gpu_run_backend_arch_b(ts, d_tus, w_count, wprof, wres);
+        else if (opt.arch == ARCH_C_FUNC_DIRECT) gpu_run_backend_arch_c(ts, d_tus, w_count, wprof, wres, compile_flags);
+        else                                     gpu_run_backend_arch_d(ts, d_tus, w_count, wprof, wres, compile_flags, nullptr, nullptr);
+
+        prof.total_funcs           += wprof.total_funcs;
+        prof.total_tokens          += wprof.total_tokens;
+        prof.total_code_bytes      += wprof.total_code_bytes;
+        prof.gpu_preprocess_ms     += wprof.gpu_preprocess_ms;
+        prof.gpu_lex_dfa_ms        += wprof.gpu_lex_dfa_ms;
+        prof.gpu_lex_tok_ms        += wprof.gpu_lex_tok_ms;
+        prof.gpu_struct_idx_ms     += wprof.gpu_struct_idx_ms;
+        prof.gpu_decl_pass_ms      += wprof.gpu_decl_pass_ms;
+        prof.gpu_func_sort_ms      += wprof.gpu_func_sort_ms;
+        prof.gpu_func_parse_ir_ms  += wprof.gpu_func_parse_ir_ms;
+        prof.gpu_ir_opt_regalloc_ms += wprof.gpu_ir_opt_regalloc_ms;
+        prof.gpu_x86_lower_ms      += wprof.gpu_x86_lower_ms;
+        prof.gpu_elf_build_ms      += wprof.gpu_elf_build_ms;
+        prof.d2h_ms                += wprof.d2h_ms;
+
+        const uint8_t* base = wres.elf_buf.data();
+        if (!opt.emit_archive.empty()) {
+            std::vector<const uint8_t*> ptrs(w_count);
+            std::vector<size_t> sizes(w_count);
+            std::vector<std::string> wrels(w_count);
+            for (uint32_t i = 0; i < w_count; i++) {
+                ptrs[i]  = base + wres.tu_off[i];
+                sizes[i] = wres.tu_size[i];
+                wrels[i] = out_rels[w_start + i];
+            }
+            if (!write_gnu_ar_archive(opt.emit_archive, wrels, ptrs, sizes, w_start > 0u)) return 1;
+        } else {
+            for (uint32_t i = 0; i < w_count; i++) {
+                FILE* fp = fopen(out_paths[w_start + i].c_str(), "wb");
+                if (!fp) {
+                    fprintf(stderr, "gpucc: cannot open output %s\n", out_paths[w_start + i].c_str());
+                    return 1;
+                }
+                if (wres.tu_size[i] > 0) fwrite(base + wres.tu_off[i], 1, wres.tu_size[i], fp);
+                fclose(fp);
+            }
+        }
+
+        metal_free(d_tus);
+        if (ts.d_src) metal_free(ts.d_src);
+        if (ts.d_kind) metal_free(ts.d_kind);
+        if (ts.d_off) metal_free(ts.d_off);
+        if (ts.d_len) metal_free(ts.d_len);
+        if (ts.d_val) metal_free(ts.d_val);
+        if (ts.d_flags) metal_free(ts.d_flags);
+        if (ts.d_match) metal_free(ts.d_match);
+        if (ts.d_depth) metal_free(ts.d_depth);
+        if (ts.d_line) metal_free(ts.d_line);
+    }
+
     HostVfsBuilder::free_gpu(vfs);
 
     double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - wall_t0).count();

@@ -484,7 +484,7 @@ inline bool run_deferred_func_fast_tg(
     uint32_t pcap)
 {
     if (df.skip) return true;
-    if (env.syms[df.sym_id].type_id != UINT32_MAX) {
+    if (!df.is_def && env.syms[df.sym_id].type_id != UINT32_MAX) {
         if (df.job_slot != UINT32_MAX && tu_jobs) tu_jobs[df.job_slot].type_id = env.syms[df.sym_id].type_id;
         env.syms[df.sym_id].val = 0;
         return true;
@@ -528,7 +528,12 @@ inline bool run_deferred_func_fast_tg(
                 while (p < end && (kinds[p] == TK_CONST || kinds[p] == TK_VOLATILE || kinds[p] == TK_RESTRICT)) p++;
             }
             uint32_t pntok = UINT32_MAX;
-            if (p < end && kinds[p] == TK_IDENT) pntok = p++;
+            if (p + 2u < end && kinds[p] == TK_LPAREN && kinds[p + 1u] == TK_IDENT && kinds[p + 2u] == TK_RPAREN) {
+                pntok = p + 1u;
+                p += 3u;
+            } else if (p < end && kinds[p] == TK_IDENT) {
+                pntok = p++;
+            }
             if (p < end && kinds[p] != TK_COMMA && kinds[p] != TK_RPAREN) return false;
 
             uint8_t pk = env.types[ptid].kind;
@@ -574,7 +579,8 @@ inline bool run_deferred_func_fast_tg(
         tu_jobs[df.job_slot].type_id = fntid;
         uint32_t bs = tu_jobs[df.job_slot].body_start, be = tu_jobs[df.job_slot].body_end;
         uint32_t tlen = be - bs + 1u;
-        if (env.syms[df.sym_id].linkage == LINK_STATIC &&
+        if ((env.syms[df.sym_id].linkage == LINK_STATIC || (env.compile_flags & CF_KERNEL_MODEL)) &&
+            !env.syms[df.sym_id].is_weak &&
             (tlen == 2u || (tlen == 4u && ts.d_kind[bs + 1u] == TK_RETURN && ts.d_kind[bs + 2u] == TK_SEMI))) {
             env.syms[df.sym_id].is_inline_asm = 3u;
         }
@@ -649,7 +655,7 @@ kernel void k_decl_deferred_funcs_slow(
         device const DeferredFuncDecl& df = a.d_def_funcs[idx];
         if (df.skip) continue;
         device TuEnv& env = a.d_envs[df.tu_id];
-        if (env.syms[df.sym_id].type_id != UINT32_MAX) {
+        if (!df.is_def && env.syms[df.sym_id].type_id != UINT32_MAX) {
             if (df.job_slot != UINT32_MAX) {
                 a.d_raw_jobs[(size_t)df.tu_id * a.max_jobs_per_tu + df.job_slot].type_id = env.syms[df.sym_id].type_id;
             }
@@ -670,7 +676,8 @@ kernel void k_decl_deferred_funcs_slow(
             fj.type_id = decl_tid;
             uint32_t bs = fj.body_start, be = fj.body_end;
             uint32_t tlen = be - bs + 1u;
-            if (env.syms[df.sym_id].linkage == LINK_STATIC &&
+            if ((env.syms[df.sym_id].linkage == LINK_STATIC || (env.compile_flags & CF_KERNEL_MODEL)) &&
+                !env.syms[df.sym_id].is_weak &&
                 (tlen == 2u || (tlen == 4u && a.d_ts->d_kind[bs + 1u] == TK_RETURN && a.d_ts->d_kind[bs + 2u] == TK_SEMI))) {
                 env.syms[df.sym_id].is_inline_asm = 3u;
             }

@@ -396,7 +396,7 @@ struct FuncScratch {
     ExprVal           val_stack[256];
     CallState         call_stack[16];
     DeclScratch       dscr;
-    AsmScratch        asm_st;
+    AsmScratch        asm_st[2];
     InlineCallFrame   inline_stack[6];
 };
 
@@ -565,10 +565,78 @@ struct ArchDParseChunksRestArgs {
     uint32_t _pad;
 };
 
+struct ReachSeedArgs {
+    uint64_t d_ts;
+    uint64_t d_flat_raw;
+    uint64_t d_tu_offsets;
+    uint64_t d_tu_counts;
+    uint64_t d_envs;
+    uint64_t d_sym_to_job;
+    uint64_t d_job_alive;
+    uint64_t d_bfs_queue;
+    uint64_t d_q_tail;
+    uint32_t num_tus;
+    uint32_t max_syms_tu;
+};
+
+struct ReachExpandArgs {
+    uint64_t d_ts;
+    uint64_t d_flat_raw;
+    uint64_t d_envs;
+    uint64_t d_sym_to_job;
+    uint64_t d_front_curr;
+    uint64_t d_job_alive;
+    uint64_t d_bfs_queue;
+    uint64_t d_q_tail;
+    uint32_t front_cnt;
+    uint32_t max_syms_tu;
+};
+
+struct ReachPruneCountArgs {
+    uint64_t d_flat_raw;
+    uint64_t d_tu_offsets;
+    uint64_t d_tu_counts;
+    uint64_t d_envs;
+    uint64_t d_job_alive;
+    uint64_t d_live_tu_cnt;
+    uint32_t num_tus;
+    uint32_t pad;
+};
+
+struct ReachCompactArgs {
+    uint64_t d_flat_raw;
+    uint64_t d_tu_offsets;
+    uint64_t d_tu_counts;
+    uint64_t d_live_tu_off;
+    uint64_t d_live_tu_cnt;
+    uint64_t d_job_alive;
+    uint64_t d_tus;
+    uint64_t d_live_jobs;
+    uint64_t d_sort_keys;
+    uint64_t d_sort_vals;
+    uint32_t num_tus;
+    uint32_t pad;
+};
+
+struct PostIrPruneArgs {
+    uint64_t d_tus;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_ir_meta;
+    uint64_t d_ir_arena;
+    uint64_t d_src;
+    uint64_t d_sym_to_job;
+    uint64_t d_post_alive;
+    uint32_t num_tus;
+    uint32_t max_syms_tu;
+};
+
 struct ClassifyInlinesArgs {
     uint64_t d_ts;
     uint64_t d_envs;
     uint64_t d_jobs;
+    uint64_t d_bfs_queue;
+    uint64_t d_job_alive;
     uint32_t num_jobs;
     uint32_t pad;
 };
@@ -952,7 +1020,7 @@ void gpu_run_backend_arch_d(
     METAL_CHECK(metal_preload_library(lib_name));
 
     uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1u);
-    bool heavy_tu = (avg_tok > 120000u) || (num_tus <= 8u && ts.total_tokens > 200000u);
+    bool heavy_tu = (avg_tok > 120000u) || (num_tus <= 8u && ts.total_tokens > 200000u) || ((compile_flags & CF_KERNEL_MODEL) != 0u);
     bool single_giant = (num_tus <= 8u && ts.total_tokens > 200000u);
     const uint32_t MAX_TYPES_TU  = heavy_tu ? 65536u  : 16384u;
     const uint32_t MAX_FIELDS_TU = heavy_tu ? 131072u : 32768u;
@@ -964,7 +1032,7 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_SYNTH_TU  = single_giant ? (1024u * 1024u) : (256u * 1024u);
     const uint32_t MAX_CSECS_TU   = 64u;
     const uint32_t MAX_CDATA_TU   = 4096u;
-    const uint32_t MAX_ASM_TXT_TU = heavy_tu ? (256u * 1024u) : (128u * 1024u);
+    const uint32_t MAX_ASM_TXT_TU = (heavy_tu || (compile_flags & CF_KERNEL_MODEL)) ? (512u * 1024u) : (128u * 1024u);
     const uint32_t MAX_JOBS_TU    = heavy_tu ? 16384u : 8192u;
 
     void* d_all_types   = nullptr;
@@ -1043,9 +1111,9 @@ void gpu_run_backend_arch_d(
     }
     METAL_CHECK(metal_memcpy(d_envs, h_envs.data(), sizeof(mtl_d::TuEnv) * num_tus, metalMemcpyHostToDevice));
 
-    uint32_t max_def_funcs   = std::min(262144u, std::max(65536u, ts.total_tokens / 8u));
-    uint32_t max_def_structs = 32768u;
-    uint32_t max_def_inits   = 16384u;
+    uint32_t max_def_funcs   = std::min(2097152u, std::max(65536u, std::max(ts.total_tokens / 8u, num_tus * 12288u)));
+    uint32_t max_def_structs = std::min(524288u,  std::max(32768u, num_tus * 2048u));
+    uint32_t max_def_inits   = std::min(131072u,  std::max(16384u, num_tus * 512u));
     uint32_t slow_cap        = std::max(max_def_funcs, max_def_structs);
     uint32_t decl_workers    = std::max(num_tus, 128u);
     constexpr uint32_t STRUCT_FBUF_CAP = 512u;
@@ -1104,6 +1172,10 @@ void gpu_run_backend_arch_d(
 
     uint32_t h_dctrl[16] = {};
     METAL_CHECK(metal_memcpy(h_dctrl, d_decl_ctrl, sizeof(h_dctrl), metalMemcpyDeviceToHost));
+    if (h_dctrl[0] > max_def_funcs || h_dctrl[1] > max_def_structs || h_dctrl[2] > max_def_inits) {
+        fprintf(stderr, "[GPUCC WARN] Deferred decl overflow: funcs=%u/%u structs=%u/%u inits=%u/%u\n",
+                h_dctrl[0], max_def_funcs, h_dctrl[1], max_def_structs, h_dctrl[2], max_def_inits);
+    }
     uint32_t n_def_funcs   = std::min(h_dctrl[0], max_def_funcs);
     uint32_t n_def_structs = std::min(h_dctrl[1], max_def_structs);
     uint32_t n_def_inits   = std::min(h_dctrl[2], max_def_inits);
@@ -1156,7 +1228,7 @@ void gpu_run_backend_arch_d(
         // Layout convergence loop (up to 4 outer rounds if unparsed structs wait on sizeof(other))
         for (int outer = 0; outer < 4; outer++) {
             uint32_t pending = 0u;
-            for (int pass = 0; pass < 8; pass++) {
+            for (int pass = 0; pass < 16; pass++) {
                 METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 24u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
                 mtl_d::DeclDeferredStructsLayoutArgs la{};
                 la.d_def_structs = (uint64_t)d_def_structs;
@@ -1164,7 +1236,7 @@ void gpu_run_backend_arch_d(
                 la.d_pending_cnt = (uint64_t)d_decl_ctrl + 24ull; // [6]
                 la.d_envs = (uint64_t)d_envs;
                 la.max_def_structs = max_def_structs;
-                la.force_complete = (outer == 3 && pass == 7) ? 1u : 0u;
+                la.force_complete = (outer == 3 && pass == 15) ? 1u : 0u;
                 uint32_t lg = std::max(1u, (n_def_structs + 63u) / 64u);
                 METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_layout", std::min(lg, 256u), 64, la));
                 METAL_CHECK(metal_sync());
@@ -1284,7 +1356,7 @@ void gpu_run_backend_arch_d(
     METAL_CHECK(metal_malloc(&d_vals_out, sizeof(uint32_t) * job_alloc));
 
     t0 = now_ms();
-    {
+    if (total_funcs > 0u) {
         mtl_d::CompactFuncJobsArgs ca{};
         ca.d_raw_jobs = (uint64_t)d_raw_jobs;
         ca.d_tu_counts = (uint64_t)d_fcnt;
@@ -1297,7 +1369,129 @@ void gpu_run_backend_arch_d(
         ca.num_tus = num_tus;
         ca.max_jobs_per_tu = MAX_JOBS_TU;
         METAL_CHECK(metal_launch(lib_name, "k_compact_func_jobs_d", num_tus, 128, ca));
+        METAL_CHECK(metal_sync());
     }
+
+    // GPU-Parallel Dead `static inline` Elimination (BFS Reachability) for kernel builds
+    void* d_sym_to_job = nullptr;
+    if (!is_arm64 && (compile_flags & CF_KERNEL_MODEL) != 0u && total_funcs > 0u) {
+        void* d_job_alive   = nullptr;
+        void* d_bfs_queue   = nullptr;
+        void* d_q_tail      = nullptr;
+        void* d_live_tu_cnt = nullptr;
+        void* d_live_tu_off = nullptr;
+        METAL_CHECK(metal_malloc(&d_sym_to_job,  (size_t)num_tus * MAX_SYMS_TU * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_job_alive,   (size_t)total_funcs * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_bfs_queue,   (size_t)total_funcs * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_q_tail,      sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_live_tu_cnt, (size_t)num_tus * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_live_tu_off, (size_t)num_tus * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_q_tail, 0, sizeof(uint32_t)));
+
+        mtl_d::ReachSeedArgs rsa{};
+        rsa.d_ts = (uint64_t)d_ts;
+        rsa.d_flat_raw = (uint64_t)d_jobs;
+        rsa.d_tu_offsets = (uint64_t)d_foff;
+        rsa.d_tu_counts = (uint64_t)d_fcnt;
+        rsa.d_envs = (uint64_t)d_envs;
+        rsa.d_sym_to_job = (uint64_t)d_sym_to_job;
+        rsa.d_job_alive = (uint64_t)d_job_alive;
+        rsa.d_bfs_queue = (uint64_t)d_bfs_queue;
+        rsa.d_q_tail = (uint64_t)d_q_tail;
+        rsa.num_tus = num_tus;
+        rsa.max_syms_tu = MAX_SYMS_TU;
+        METAL_CHECK(metal_launch(lib_name, "k_arch_d_reach_seed", num_tus, 256, rsa));
+        METAL_CHECK(metal_sync());
+
+        uint32_t q_head = 0u, q_tail = 0u;
+        METAL_CHECK(metal_memcpy(&q_tail, d_q_tail, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        for (int iter = 0; iter < 32 && q_head < q_tail; iter++) {
+            uint32_t fcnt = q_tail - q_head;
+            mtl_d::ReachExpandArgs rea{};
+            rea.d_ts = (uint64_t)d_ts;
+            rea.d_flat_raw = (uint64_t)d_jobs;
+            rea.d_envs = (uint64_t)d_envs;
+            rea.d_sym_to_job = (uint64_t)d_sym_to_job;
+            rea.d_front_curr = (uint64_t)d_bfs_queue + (uint64_t)q_head * sizeof(uint32_t);
+            rea.d_job_alive = (uint64_t)d_job_alive;
+            rea.d_bfs_queue = (uint64_t)d_bfs_queue;
+            rea.d_q_tail = (uint64_t)d_q_tail;
+            rea.front_cnt = fcnt;
+            rea.max_syms_tu = MAX_SYMS_TU;
+            METAL_CHECK(metal_launch(lib_name, "k_arch_d_reach_expand", fcnt, 128, rea));
+            METAL_CHECK(metal_sync());
+            q_head = q_tail;
+            METAL_CHECK(metal_memcpy(&q_tail, d_q_tail, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        }
+
+        if (q_tail > 0u) {
+            mtl_d::ClassifyInlinesArgs cia{};
+            cia.d_ts = (uint64_t)d_ts;
+            cia.d_envs = (uint64_t)d_envs;
+            cia.d_jobs = (uint64_t)d_jobs;
+            cia.d_bfs_queue = (uint64_t)d_bfs_queue;
+            cia.d_job_alive = (uint64_t)d_job_alive;
+            cia.num_jobs = q_tail;
+            cia.pad = 0u;
+            METAL_CHECK(metal_launch(lib_name, "k_arch_d_classify_inlines", (q_tail + 127u) / 128u, 128, cia));
+            METAL_CHECK(metal_sync());
+            // Pass 2: propagate 2-level constant-return wrappers (e.g. folio_is_zone_device, is_ia32_frame)
+            METAL_CHECK(metal_launch(lib_name, "k_arch_d_classify_inlines", (q_tail + 127u) / 128u, 128, cia));
+            METAL_CHECK(metal_sync());
+        }
+
+        mtl_d::ReachPruneCountArgs rpa{};
+        rpa.d_flat_raw = (uint64_t)d_jobs;
+        rpa.d_tu_offsets = (uint64_t)d_foff;
+        rpa.d_tu_counts = (uint64_t)d_fcnt;
+        rpa.d_envs = (uint64_t)d_envs;
+        rpa.d_job_alive = (uint64_t)d_job_alive;
+        rpa.d_live_tu_cnt = (uint64_t)d_live_tu_cnt;
+        rpa.num_tus = num_tus;
+        rpa.pad = 0u;
+        METAL_CHECK(metal_launch(lib_name, "k_arch_d_reach_prune_count", num_tus, 256, rpa));
+        METAL_CHECK(metal_sync());
+
+        std::vector<uint32_t> h_lcnt(num_tus), h_loff(num_tus);
+        METAL_CHECK(metal_memcpy(h_lcnt.data(), d_live_tu_cnt, sizeof(uint32_t) * num_tus, metalMemcpyDeviceToHost));
+        uint32_t live_total = 0u;
+        for (uint32_t t = 0; t < num_tus; t++) { h_loff[t] = live_total; live_total += h_lcnt[t]; }
+        METAL_CHECK(metal_memcpy(d_live_tu_off, h_loff.data(), sizeof(uint32_t) * num_tus, metalMemcpyHostToDevice));
+
+        void* d_live_jobs = nullptr;
+        uint32_t live_alloc = live_total ? live_total : 1u;
+        METAL_CHECK(metal_malloc(&d_live_jobs, sizeof(FuncJob) * live_alloc));
+        mtl_d::ReachCompactArgs rca{};
+        rca.d_flat_raw = (uint64_t)d_jobs;
+        rca.d_tu_offsets = (uint64_t)d_foff;
+        rca.d_tu_counts = (uint64_t)d_fcnt;
+        rca.d_live_tu_off = (uint64_t)d_live_tu_off;
+        rca.d_live_tu_cnt = (uint64_t)d_live_tu_cnt;
+        rca.d_job_alive = (uint64_t)d_job_alive;
+        rca.d_tus = (uint64_t)d_tus;
+        rca.d_live_jobs = (uint64_t)d_live_jobs;
+        rca.d_sort_keys = (uint64_t)d_keys_in;
+        rca.d_sort_vals = (uint64_t)d_vals_in;
+        rca.num_tus = num_tus;
+        rca.pad = 0u;
+        METAL_CHECK(metal_launch(lib_name, "k_arch_d_reach_compact", num_tus, 32, rca));
+        METAL_CHECK(metal_sync());
+
+        if (getenv("GPUCC_TRACE")) {
+            fprintf(stderr, "[TRACE-BFS] raw_funcs=%u -> bfs_alive=%u -> live_funcs=%u\n",
+                    total_funcs, q_tail, live_total);
+        }
+
+        metal_free(d_jobs);
+        d_jobs = d_live_jobs;
+        job_alloc = live_alloc;
+        total_funcs = live_total;
+        prof.total_funcs = live_total;
+
+        metal_free(d_job_alive); metal_free(d_bfs_queue);
+        metal_free(d_q_tail); metal_free(d_live_tu_cnt); metal_free(d_live_tu_off);
+    }
+
     if (total_funcs > 1u) {
         metal_radix_sort_pairs_u32((const uint32_t*)d_keys_in, (uint32_t*)d_keys_out,
                                    (const uint32_t*)d_vals_in, (uint32_t*)d_vals_out,
@@ -1308,23 +1502,12 @@ void gpu_run_backend_arch_d(
     METAL_CHECK(metal_sync());
     prof.gpu_func_sort_ms = now_ms() - t0;
 
-    if (!is_arm64 && (compile_flags & CF_KERNEL_MODEL) != 0u && total_funcs > 0u) {
-        mtl_d::ClassifyInlinesArgs cia{};
-        cia.d_ts = (uint64_t)d_ts;
-        cia.d_envs = (uint64_t)d_envs;
-        cia.d_jobs = (uint64_t)d_jobs;
-        cia.num_jobs = total_funcs;
-        cia.pad = 0u;
-        METAL_CHECK(metal_launch(lib_name, "k_arch_d_classify_inlines", (total_funcs + 127u) / 128u, 128, cia));
-        METAL_CHECK(metal_sync());
-    }
-
     metal_free(d_raw_jobs); metal_free(d_fcnt); metal_free(d_foff); metal_free(d_decl_scratches);
     metal_free(d_keys_in); metal_free(d_keys_out); metal_free(d_vals_in);
 
     // Arena sizing for D1/D2/D3
-    const uint32_t IR_ARENA_CAP    = 16u * 1024u * 1024u; // 16M IrOps = 256 MB
-    const uint32_t CODE_ARENA_CAP  = 192u * 1024u * 1024u;
+    const uint32_t IR_ARENA_CAP    = heavy_tu ? (32u * 1024u * 1024u) : (16u * 1024u * 1024u);
+    const uint32_t CODE_ARENA_CAP  = heavy_tu ? (256u * 1024u * 1024u) : (192u * 1024u * 1024u);
     const uint32_t RELOC_ARENA_CAP = 4u * 1024u * 1024u;
 
     void* d_ir_arena    = nullptr;
@@ -1499,7 +1682,37 @@ void gpu_run_backend_arch_d(
         METAL_CHECK(metal_sync());
     }
     prof.gpu_func_parse_ir_ms = now_ms() - t0;
+
+    {
+        uint32_t ir_bump_chk = 0u;
+        METAL_CHECK(metal_memcpy(&ir_bump_chk, (uint8_t*)d_bumps + 4u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        if (ir_bump_chk >= IR_ARENA_CAP) {
+            fprintf(stderr, "gpucc: IR arena overflow (%u >= %u); reduce --batch-size\n", ir_bump_chk, IR_ARENA_CAP);
+            exit(1);
+        }
+    }
     metal_free(d_scratches);
+
+    // Post-IR dead static function pruning (eliminates undefs referenced only from dead static helpers)
+    if (!is_arm64 && (compile_flags & CF_KERNEL_MODEL) != 0u && total_funcs > 0u && d_sym_to_job != nullptr) {
+        void* d_post_alive = nullptr;
+        METAL_CHECK(metal_malloc(&d_post_alive, (size_t)job_alloc * sizeof(uint32_t)));
+        mtl_d::PostIrPruneArgs ppa{};
+        ppa.d_tus = (uint64_t)d_tus;
+        ppa.d_envs = (uint64_t)d_envs;
+        ppa.d_jobs = (uint64_t)d_jobs;
+        ppa.d_ir_meta = (uint64_t)d_ir_meta;
+        ppa.d_ir_arena = (uint64_t)d_ir_arena;
+        ppa.d_src = (uint64_t)ts.d_src;
+        ppa.d_sym_to_job = (uint64_t)d_sym_to_job;
+        ppa.d_post_alive = (uint64_t)d_post_alive;
+        ppa.num_tus = num_tus;
+        ppa.max_syms_tu = MAX_SYMS_TU;
+        METAL_CHECK(metal_launch(lib_name, "k_arch_d_post_ir_prune", num_tus, 256, ppa));
+        METAL_CHECK(metal_sync());
+        metal_free(d_post_alive);
+    }
+    if (d_sym_to_job != nullptr) { metal_free(d_sym_to_job); d_sym_to_job = nullptr; }
 
     // D2: Warp-Cooperative Peephole Optimizer + Branch Fusion + Callee-Saved RegAlloc
     t0 = now_ms();
