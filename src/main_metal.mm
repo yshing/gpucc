@@ -62,6 +62,22 @@ static std::string resolve_shader_dir() {
     return "build/shaders";
 }
 
+static std::string resolve_macos_sdk() {
+    static std::string cached;
+    if (!cached.empty()) return cached;
+    FILE* p = ::popen("xcrun --show-sdk-path 2>/dev/null", "r");
+    if (p) {
+        char buf[1024];
+        if (fgets(buf, sizeof(buf), p)) {
+            size_t n = strlen(buf);
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+            if (n > 0 && std::filesystem::is_directory(buf)) cached = buf;
+        }
+        ::pclose(p);
+    }
+    return cached;
+}
+
 struct CliOpts {
     std::vector<std::string> inputs;
     std::vector<std::string> link_inputs;
@@ -73,6 +89,7 @@ struct CliOpts {
     std::string out_dir;
     std::string emit_archive;
     std::string sysroot;
+    std::string target;
     std::string builtin_inc = resolve_builtin_inc();
     GpuArchMode arch = ARCH_D_IR_PIPELINE;
     uint32_t batch_size = 96;
@@ -138,6 +155,8 @@ static void print_usage(FILE* fp) {
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
+        "  --target=<triple>      arm64-darwin | x86_64-linux (default: arm64-darwin unless GPUCC_SYSROOT/GPUCC_LINKER set)\n"
+        "  --native               Alias for --target=arm64-darwin\n"
         "  --daemon               Run persistent GPU compiler daemon\n"
         "  --client               Compile via resident daemon\n"
         "  --daemon-stop          Stop running daemon\n"
@@ -164,6 +183,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
         else if (a == "--arch=C" || a == "--arch=c") { opt.arch = ARCH_C_FUNC_DIRECT; }
         else if (a == "--arch=D" || a == "--arch=d") { opt.arch = ARCH_D_IR_PIPELINE; }
+        else if (a == "--native" || a == "--target=arm64-darwin" || a == "--target=aarch64-apple-darwin" || a == "--target=arm64-apple-darwin") { opt.target = "arm64-darwin"; }
+        else if (a == "--target=x86_64-linux" || a == "--target=x86_64-linux-gnu") { opt.target = "x86_64-linux"; }
+        else if (a == "--target" && i + 1 < argc) { opt.target = argv[++i]; }
         else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
         else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
@@ -199,6 +221,19 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     return !opt.inputs.empty();
 }
 
+static bool resolve_target_arm64(const CliOpts& opt) {
+    if (opt.target == "arm64-darwin" || opt.target == "aarch64-apple-darwin" || opt.target == "arm64-apple-darwin") {
+        return true;
+    }
+    if (opt.target == "x86_64-linux" || opt.target == "x86_64-linux-gnu") {
+        return false;
+    }
+    const char* sr = getenv("GPUCC_SYSROOT");
+    const char* lk = getenv("GPUCC_LINKER");
+    if ((sr && sr[0]) || (lk && lk[0]) || !opt.sysroot.empty()) return false;
+    return true;
+}
+
 static void init_metal_once() {
     static bool done = false;
     if (done) return;
@@ -211,7 +246,20 @@ static void init_metal_once() {
 static int run_compile(const CliOpts& opt) {
     init_metal_once();
 
-    if (!opt.sysroot.empty()) setenv("GPUCC_SYSROOT", opt.sysroot.c_str(), 1);
+    bool is_arm64_darwin = resolve_target_arm64(opt);
+    uint32_t compile_flags = opt.compile_flags;
+    if (is_arm64_darwin) compile_flags |= CF_TARGET_ARM64_DARWIN;
+    else compile_flags &= ~CF_TARGET_ARM64_DARWIN;
+
+    std::string prev_sysroot;
+    bool had_prev_sysroot = false;
+    if (const char* ps = getenv("GPUCC_SYSROOT")) { had_prev_sysroot = true; prev_sysroot = ps; }
+    if (!opt.sysroot.empty()) {
+        setenv("GPUCC_SYSROOT", opt.sysroot.c_str(), 1);
+    } else if (is_arm64_darwin) {
+        std::string sdk = resolve_macos_sdk();
+        if (!sdk.empty()) setenv("GPUCC_SYSROOT", sdk.c_str(), 1);
+    }
 
     auto wall_t0 = std::chrono::high_resolution_clock::now();
     CompileProfile prof{};
@@ -221,8 +269,10 @@ static int run_compile(const CliOpts& opt) {
     HostVfsBuilder vfs_b;
     std::vector<int32_t> tu_fids = vfs_b.build_host(
         opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
-        opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
+        opt.force_includes, opt.nostdinc, compile_flags, opt.is_c11,
         nullptr, 0u, nullptr);
+    if (had_prev_sysroot) setenv("GPUCC_SYSROOT", prev_sysroot.c_str(), 1);
+    else unsetenv("GPUCC_SYSROOT");
     if (tu_fids.empty() && !opt.inputs.empty()) return 1;
 
     GpuVfs vfs{};
@@ -244,10 +294,11 @@ static int run_compile(const CliOpts& opt) {
     gpu_run_frontend(vfs, d_tus, num_tus, ts, prof);
 
     CompiledObjResult res{};
-    if (opt.arch == ARCH_A_TU_THREAD)      gpu_run_backend_arch_a(ts, d_tus, num_tus, prof, res);
-    else if (opt.arch == ARCH_B_TU_WARP)   gpu_run_backend_arch_b(ts, d_tus, num_tus, prof, res);
-    else if (opt.arch == ARCH_C_FUNC_DIRECT) gpu_run_backend_arch_c(ts, d_tus, num_tus, prof, res);
-    else                                   gpu_run_backend_arch_d(ts, d_tus, num_tus, prof, res, opt.compile_flags, nullptr, nullptr);
+    if (is_arm64_darwin)                     gpu_run_backend_arch_d(ts, d_tus, num_tus, prof, res, compile_flags, nullptr, nullptr);
+    else if (opt.arch == ARCH_A_TU_THREAD)   gpu_run_backend_arch_a(ts, d_tus, num_tus, prof, res);
+    else if (opt.arch == ARCH_B_TU_WARP)     gpu_run_backend_arch_b(ts, d_tus, num_tus, prof, res);
+    else if (opt.arch == ARCH_C_FUNC_DIRECT) gpu_run_backend_arch_c(ts, d_tus, num_tus, prof, res, compile_flags);
+    else                                     gpu_run_backend_arch_d(ts, d_tus, num_tus, prof, res, compile_flags, nullptr, nullptr);
 
     // Ensure output directory exists
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
@@ -360,9 +411,16 @@ static int run_compile_and_link(const CliOpts& opt) {
         }
 
         const char* env_linker = getenv("GPUCC_LINKER");
-        std::string linker = (env_linker && env_linker[0]) ? env_linker : "cc";
+        bool is_arm64_darwin = resolve_target_arm64(opt);
+        std::string linker = is_arm64_darwin
+            ? std::string("/usr/bin/clang")
+            : ((env_linker && env_linker[0]) ? std::string(env_linker) : std::string("cc"));
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
         std::vector<std::string> args = { linker };
+        if (is_arm64_darwin) {
+            args.push_back("-arch");
+            args.push_back("arm64");
+        }
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
@@ -493,6 +551,7 @@ static int run_daemon_server(const std::string& sock_path) {
     METAL_CHECK(metal_preload_library("arch_abc"));
 #ifdef GPUCC_HAS_ARCH_D
     METAL_CHECK(metal_preload_library("arch_d"));
+    METAL_CHECK(metal_preload_library("arch_d_arm64"));
 #endif
 
     ::unlink(sock_path.c_str());

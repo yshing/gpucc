@@ -424,7 +424,8 @@ void gpu_run_backend_arch_c(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
-    CompiledObjResult& out)
+    CompiledObjResult& out,
+    uint32_t compile_flags)
 {
     METAL_CHECK(metal_preload_library("arch_abc"));
 
@@ -439,6 +440,8 @@ void gpu_run_backend_arch_c(
     const uint32_t MAX_DATA_TU   = single_giant ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
     const uint32_t MAX_DRELOC_TU = heavy_tu ? 65536u : 32768u;
     const uint32_t MAX_SYNTH_TU  = single_giant ? (1024u * 1024u) : (256u * 1024u);
+    const uint32_t MAX_CSECS_TU  = 64u;
+    const uint32_t MAX_CDATA_TU  = 4096u;
     const uint32_t MAX_JOBS_TU   = heavy_tu ? 16384u : 8192u;
 
     void* d_all_types   = nullptr;
@@ -451,6 +454,8 @@ void gpu_run_backend_arch_c(
     void* d_all_data    = nullptr;
     void* d_all_drelocs = nullptr;
     void* d_all_synth   = nullptr;
+    void* d_all_csecs   = nullptr;
+    void* d_all_cdata   = nullptr;
     void* d_envs        = nullptr;
     void* d_ts          = nullptr;
 
@@ -464,12 +469,16 @@ void gpu_run_backend_arch_c(
     METAL_CHECK(metal_malloc(&d_all_data,    (size_t)num_tus * MAX_DATA_TU));
     METAL_CHECK(metal_malloc(&d_all_drelocs, (size_t)num_tus * MAX_DRELOC_TU * sizeof(mtl::RelocRec)));
     METAL_CHECK(metal_malloc(&d_all_synth,   (size_t)num_tus * MAX_SYNTH_TU));
+    METAL_CHECK(metal_malloc(&d_all_csecs,   (size_t)num_tus * MAX_CSECS_TU  * sizeof(mtl::CustomSecRec)));
+    METAL_CHECK(metal_malloc(&d_all_cdata,   (size_t)num_tus * MAX_CDATA_TU  * sizeof(mtl::CustomDataItem)));
     METAL_CHECK(metal_malloc(&d_envs,        (size_t)num_tus * sizeof(mtl::TuEnv)));
     METAL_CHECK(metal_malloc(&d_ts,          sizeof(TokenStreamSoA)));
 
     METAL_CHECK(metal_memset(d_all_shash, 0xFF, (size_t)num_tus * mtl::TU_SYM_HASH_CAP * sizeof(int32_t)));
     METAL_CHECK(metal_memset(d_all_thash, 0xFF, (size_t)num_tus * mtl::TU_SYM_HASH_CAP * sizeof(int32_t)));
     METAL_CHECK(metal_memset(d_all_data,  0x00, (size_t)num_tus * MAX_DATA_TU));
+    METAL_CHECK(metal_memset(d_all_csecs, 0x00, (size_t)num_tus * MAX_CSECS_TU * sizeof(mtl::CustomSecRec)));
+    METAL_CHECK(metal_memset(d_all_cdata, 0x00, (size_t)num_tus * MAX_CDATA_TU * sizeof(mtl::CustomDataItem)));
     METAL_CHECK(metal_memcpy(d_ts, &ts, sizeof(TokenStreamSoA), metalMemcpyHostToDevice));
 
     std::vector<mtl::TuEnv> h_envs(num_tus);
@@ -494,7 +503,12 @@ void gpu_run_backend_arch_c(
         e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = (uint64_t)d_all_synth   + (uint64_t)t * MAX_SYNTH_TU;
         e.synth_cap       = MAX_SYNTH_TU;
+        e.custom_secs     = (uint64_t)d_all_csecs   + (uint64_t)t * MAX_CSECS_TU * sizeof(mtl::CustomSecRec);
+        e.max_custom_secs = MAX_CSECS_TU;
+        e.cdata_items     = (uint64_t)d_all_cdata   + (uint64_t)t * MAX_CDATA_TU * sizeof(mtl::CustomDataItem);
+        e.max_cdata_items = MAX_CDATA_TU;
         e.single_threaded = 1u;
+        e.compile_flags   = compile_flags;
     }
     METAL_CHECK(metal_memcpy(d_envs, h_envs.data(), sizeof(mtl::TuEnv) * num_tus, metalMemcpyHostToDevice));
 
@@ -722,6 +736,7 @@ void gpu_run_backend_arch_c(
     metal_free(d_all_types); metal_free(d_all_fields); metal_free(d_all_params);
     metal_free(d_all_syms); metal_free(d_all_shash); metal_free(d_all_thash);
     metal_free(d_all_rodata); metal_free(d_all_data); metal_free(d_all_drelocs); metal_free(d_all_synth);
+    metal_free(d_all_csecs); metal_free(d_all_cdata);
     metal_free(d_envs); metal_free(d_ts); metal_free(d_jobs);
     metal_free(d_code_arena); metal_free(d_reloc_arena); metal_free(d_bumps);
     metal_free(d_elf_out); metal_free(d_elf_szs); metal_free(d_elf_offs);

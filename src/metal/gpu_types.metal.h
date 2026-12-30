@@ -273,7 +273,11 @@ inline void tu_init_builtin_types(device TuEnv& env) {
     tu_set_builtin(env, TID_F80,     TY_F80,   0u, 16u, 16u);
     tu_set_builtin(env, TID_VOIDPTR, TY_PTR,   1u, 8u,  8u, TID_VOID);
     tu_set_builtin(env, TID_CHARPTR, TY_PTR,   1u, 8u,  8u, TID_I8);
-    tu_set_builtin(env, TID_VA_LIST, TY_VA_LIST, 0u, 24u, 8u);
+    if (env.compile_flags & CF_TARGET_ARM64_DARWIN) {
+        tu_set_builtin(env, TID_VA_LIST, TY_VA_LIST, 0u, 8u, 8u);
+    } else {
+        tu_set_builtin(env, TID_VA_LIST, TY_VA_LIST, 0u, 24u, 8u);
+    }
     tu_set_builtin(env, TID_I128,    TY_I128,  0u, 16u, 16u);
     tu_set_builtin(env, TID_U128,    TY_U128,  1u, 16u, 16u);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;

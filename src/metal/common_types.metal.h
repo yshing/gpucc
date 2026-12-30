@@ -4,10 +4,11 @@
 // Must match host src/common.cuh EXACTLY (same field types, order, and sizes)!
 
 enum CompileFlags : uint32_t {
-    CF_NONE          = 0,
-    CF_KERNEL_MODEL  = 1u << 0,
-    CF_NO_SSE        = 1u << 1,
-    CF_UNSIGNED_CHAR = 1u << 2,
+    CF_NONE                = 0,
+    CF_KERNEL_MODEL        = 1u << 0,
+    CF_NO_SSE              = 1u << 1,
+    CF_UNSIGNED_CHAR       = 1u << 2,
+    CF_TARGET_ARM64_DARWIN = 1u << 3,
 };
 
 enum TokKind : uint8_t {

@@ -221,7 +221,58 @@ GPUCC_NOINLINE uint32_t fc_parse_type_name(
     return tid;
 }
 
-template <typename EmitT>
+struct A64HfaInfo {
+    uint8_t is_hfa;    // 1 if Homogeneous Floating-point Aggregate (1..4 float or double fields)
+    uint8_t is_f32;    // 1 for float, 0 for double
+    uint8_t count;     // 1..4
+    uint8_t pad;
+};
+
+GPUCC_NOINLINE A64HfaInfo classify_a64_hfa(device const TuEnv& env, uint32_t root_tid) {
+    A64HfaInfo res = {0u, 0u, 0u, 0u};
+    TypeRec rt = env.types[root_tid];
+    if ((rt.kind != TY_STRUCT && rt.kind != TY_UNION) || rt.size == 0u || rt.size > 32u) return res;
+    uint32_t stk[16];
+    int sp = 0;
+    stk[sp++] = root_tid;
+    bool have_kind = false;
+    uint8_t f32 = 0u;
+    uint32_t cnt = 0u;
+    while (sp > 0) {
+        uint32_t tid = stk[--sp];
+        TypeRec t = env.types[tid];
+        if (t.kind == TY_F32 || t.kind == TY_F64) {
+            uint8_t cur_f32 = (t.kind == TY_F32) ? 1u : 0u;
+            if (!have_kind) { have_kind = true; f32 = cur_f32; }
+            else if (f32 != cur_f32) return A64HfaInfo{0u, 0u, 0u, 0u};
+            cnt++;
+            if (cnt > 4u) return A64HfaInfo{0u, 0u, 0u, 0u};
+        } else if (t.kind == TY_ARRAY) {
+            if (t.array_len == 0u || t.array_len > 4u) return A64HfaInfo{0u, 0u, 0u, 0u};
+            for (uint32_t i = 0u; i < t.array_len; i++) {
+                if (sp >= 16) return A64HfaInfo{0u, 0u, 0u, 0u};
+                stk[sp++] = t.base;
+            }
+        } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
+            if (t.members_count == 0u) return A64HfaInfo{0u, 0u, 0u, 0u};
+            for (uint32_t i = 0u; i < t.members_count; i++) {
+                if (sp >= 16) return A64HfaInfo{0u, 0u, 0u, 0u};
+                stk[sp++] = env.fields[t.members_start + i].type_id;
+            }
+        } else {
+            return A64HfaInfo{0u, 0u, 0u, 0u};
+        }
+    }
+    if (have_kind && cnt >= 1u && cnt <= 4u &&
+        (env.types[root_tid].size == cnt * (f32 ? 4u : 8u))) {
+        res = A64HfaInfo{1u, f32, uint8_t(cnt), 0u};
+    }
+    return res;
+}
+
+constant constexpr uint8_t FC_A64_PHYS = 0x40u;
+
+template <typename EmitT, bool IsArm64Darwin = false>
 struct FuncCompilerT {
     TokCursor           cur;
     device TuEnv*       env;
@@ -490,6 +541,11 @@ struct FuncCompilerT {
 
     GPUCC_NOINLINE void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0u) {
         TypeRec t = env->types[tid];
+        if (IsArm64Darwin && t.kind == TY_VA_LIST) {
+            a.mov_rm64(R11, RAX, 0);
+            a.mov_mr64(base_reg, disp, R11);
+            return;
+        }
         if (ty_is_agg(t) && t.size > 0u) {
             if (t.kind == TY_I128 || t.kind == TY_U128) {
                 if (base_reg == RAX && disp == 0) return;
@@ -1025,6 +1081,148 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void emit_call_finish(device CallState& cs) {
+        if (IsArm64Darwin) {
+            uint8_t a64_gp[8] = {
+                uint8_t(FC_A64_PHYS | 0u), uint8_t(FC_A64_PHYS | 1u),
+                uint8_t(FC_A64_PHYS | 2u), uint8_t(FC_A64_PHYS | 3u),
+                uint8_t(FC_A64_PHYS | 4u), uint8_t(FC_A64_PHYS | 5u),
+                uint8_t(FC_A64_PHYS | 6u), uint8_t(FC_A64_PHYS | 7u)
+            };
+            int32_t fn_ptr_slot = 0;
+            if (cs.direct_sym < 0) {
+                fn_ptr_slot = alloc_stack(8u, 8u);
+                a.pop(RAX);
+                a.mov_mr64(RBP, fn_ptr_slot, RAX);
+            }
+            int gp_idx = 0, fp_idx = 0, stack_qwords = 0;
+            bool on_stack[FC_MAX_CALL_ARGS];
+            uint32_t n = cs.nargs;
+            for (uint32_t i = 0u; i < n; i++) {
+                on_stack[i] = false;
+                bool is_va_arg_i = cs.is_var && (i >= cs.nparams);
+                TypeRec at = env->types[cs.args[i].tid];
+                if (is_va_arg_i) {
+                    on_stack[i] = true;
+                    stack_qwords += (ty_is_agg(at) && at.size > 0u && at.size <= 16u) ? (int)((at.size + 7u) / 8u) : 1;
+                } else if (ty_is_agg(at)) {
+                    A64HfaInfo hfa = classify_a64_hfa(*env, cs.args[i].tid);
+                    if (hfa.is_hfa) {
+                        if (fp_idx + hfa.count <= 8) fp_idx += hfa.count;
+                        else { on_stack[i] = true; stack_qwords += (int)((at.size + 7u) / 8u); }
+                    } else if (at.size <= 16u) {
+                        int ng = (at.size > 8u) ? 2 : 1;
+                        if (gp_idx + ng <= 8) gp_idx += ng;
+                        else { on_stack[i] = true; stack_qwords += ng; }
+                    } else {
+                        // >16B struct passed via pointer
+                        if (gp_idx < 8) gp_idx++;
+                        else { on_stack[i] = true; stack_qwords++; }
+                    }
+                } else if (ty_is_float(at)) {
+                    if (fp_idx < 8) fp_idx++;
+                    else { on_stack[i] = true; stack_qwords++; }
+                } else {
+                    if (gp_idx < 8) gp_idx++;
+                    else { on_stack[i] = true; stack_qwords++; }
+                }
+            }
+
+            int32_t stack_bytes = ((stack_qwords * 8 + 15) & ~15);
+            a.mov_rr64(R11, RSP);
+            a.sub_ri64(RSP, 16);
+            a.mov_mr64(RSP, 0, R11);
+            if (stack_bytes > 0) a.sub_ri64(RSP, stack_bytes);
+
+            int32_t stk_off = 0;
+            for (uint32_t i = 0u; i < n; i++) {
+                if (!on_stack[i]) continue;
+                TypeRec at = env->types[cs.args[i].tid];
+                if (ty_is_agg(at) && at.size > 16u) {
+                    a.lea(RAX, RBP, cs.args[i].rbp_off, at.size);
+                    a.mov_mr64(RSP, stk_off, RAX);
+                    stk_off += 8;
+                } else if (ty_is_agg(at)) {
+                    int nq = (int)((at.size + 7u) / 8u);
+                    if (nq < 1) nq = 1;
+                    for (int q = 0; q < nq; q++) {
+                        a.mov_rm64(RAX, RBP, cs.args[i].rbp_off + q * 8);
+                        a.mov_mr64(RSP, stk_off + q * 8, RAX);
+                    }
+                    stk_off += nq * 8;
+                } else {
+                    a.mov_rm64(RAX, RBP, cs.args[i].rbp_off);
+                    a.mov_mr64(RSP, stk_off, RAX);
+                    stk_off += 8;
+                }
+            }
+
+            gp_idx = 0; fp_idx = 0;
+            if (cs.ret_mem) {
+                uint32_t rsz = env->types[cs.rtid].size;
+                a.lea(uint8_t(FC_A64_PHYS | 8u), RBP, cs.ret_slot, rsz ? rsz : 8u);
+            }
+            for (uint32_t i = 0u; i < n; i++) {
+                if (on_stack[i]) continue;
+                TypeRec at = env->types[cs.args[i].tid];
+                if (ty_is_agg(at)) {
+                    A64HfaInfo hfa = classify_a64_hfa(*env, cs.args[i].tid);
+                    if (hfa.is_hfa) {
+                        uint32_t esz = hfa.is_f32 ? 4u : 8u;
+                        for (uint32_t c = 0u; c < hfa.count; c++) {
+                            if (hfa.is_f32) a.movss_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off + int32_t(c * esz));
+                            else a.movsd_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off + int32_t(c * esz));
+                        }
+                    } else if (at.size <= 16u) {
+                        a.mov_rm64(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off);
+                        if (at.size > 8u) a.mov_rm64(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off + 8);
+                    } else {
+                        a.lea(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off, at.size);
+                    }
+                } else if (ty_is_float(at)) {
+                    if (at.kind == TY_F32) a.movss_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off);
+                    else a.movsd_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off);
+                } else {
+                    a.mov_rm64(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off);
+                }
+            }
+
+            if (cs.direct_sym >= 0) a.call_sym((uint32_t)cs.direct_sym);
+            else { a.mov_rm64(R10, RBP, fn_ptr_slot); a.call_r64(R10); }
+
+            if (stack_bytes > 0) a.add_ri64(RSP, stack_bytes);
+            a.mov_rm64(RSP, RSP, 0);
+
+            TypeRec rt = env->types[cs.rtid];
+            if (ty_is_agg(rt) && rt.size > 0u) {
+                if (!cs.ret_mem) {
+                    A64HfaInfo hfa = classify_a64_hfa(*env, cs.rtid);
+                    if (hfa.is_hfa) {
+                        uint32_t esz = hfa.is_f32 ? 4u : 8u;
+                        for (uint32_t c = 0u; c < hfa.count; c++) {
+                            if (hfa.is_f32) a.movss_mx(RBP, cs.ret_slot + int32_t(c * esz), (uint8_t)c);
+                            else a.movsd_mx(RBP, cs.ret_slot + int32_t(c * esz), (uint8_t)c);
+                        }
+                    } else {
+                        a.mov_mr64(RBP, cs.ret_slot, uint8_t(FC_A64_PHYS | 0u));
+                        if (rt.size > 8u) a.mov_mr64(RBP, cs.ret_slot + 8, uint8_t(FC_A64_PHYS | 1u));
+                    }
+                }
+                a.lea(RAX, RBP, cs.ret_slot, rt.size);
+            } else {
+                if (rt.kind == TY_I8) a.movsx_rr8(RAX, RAX);
+                else if (rt.kind == TY_U8 || rt.kind == TY_BOOL) a.movzx_rr8(RAX, RAX);
+                else if (rt.kind == TY_I16) a.movsx_rr16(RAX, RAX);
+                else if (rt.kind == TY_U16) a.movzx_rr16(RAX, RAX);
+                else if (rt.kind == TY_I32) a.movsxd_rr(RAX, RAX);
+                else if (rt.kind == TY_U32) a.mov_rr32(RAX, RAX);
+                else if (rt.kind == TY_ENUM) {
+                    if (rt.size == 1u) { if (rt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
+                    else if (rt.size == 2u) { if (rt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
+                    else if (rt.size == 4u) { if (rt.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
+                }
+            }
+            return;
+        }
         uint8_t gp_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
         int32_t fn_ptr_slot = 0;
         if (cs.direct_sym < 0) {
@@ -1200,7 +1398,12 @@ struct FuncCompilerT {
         int32_t ret_slot = 0;
         if (ty_is_agg(rt) && rt.size > 0u) {
             ret_slot = alloc_stack(rt.size, rt.align ? rt.align : 8u);
-            if (classify_sysv_agg(*env, rtid).n_eightbytes == 0u) ret_mem = true;
+            if (IsArm64Darwin) {
+                A64HfaInfo hfa = classify_a64_hfa(*env, rtid);
+                if (!hfa.is_hfa && rt.size > 16u) ret_mem = true;
+            } else {
+                if (classify_sysv_agg(*env, rtid).n_eightbytes == 0u) ret_mem = true;
+            }
         }
         device CallState& cs = sc->call_stack[call_sp++];
         cs.fn_tid = fn_tid;
@@ -1216,8 +1419,140 @@ struct FuncCompilerT {
     }
 
     inline bool is_builtin_tok(uint8_t k) const {
-        return (k >= TK_BUILTIN_VA_START && k <= TK_BUILTIN_ALLOCA && k != TK_BUILTIN_OFFSETOF)
+        return (k >= TK_BUILTIN_VA_START && k <= TK_BUILTIN_ALLOCA)
             || k == TK_BUILTIN_OFFSETOF;
+    }
+
+    // Check if token span [s, e) is a pure compile-time constant expression (no runtime identifiers/calls)
+    GPUCC_NOINLINE bool is_pure_const_arg_span(uint32_t s, uint32_t e) const {
+        if (s >= e) return false;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t k = cur.kinds[p];
+            if (k == TK_INT || k == TK_CHAR || k == TK_FLOAT || k == TK_STR ||
+                k == TK_LPAREN || k == TK_RPAREN ||
+                k == TK_PLUS || k == TK_MINUS || k == TK_STAR || k == TK_SLASH || k == TK_PERCENT ||
+                k == TK_SHL || k == TK_SHR || k == TK_LT || k == TK_GT || k == TK_LE || k == TK_GE ||
+                k == TK_EQ || k == TK_NE || k == TK_AMP || k == TK_CARET || k == TK_PIPE ||
+                k == TK_LAND || k == TK_LOR || k == TK_BANG || k == TK_TILDE ||
+                k == TK_QUEST || k == TK_COLON) {
+                continue;
+            }
+            if (k == TK_SIZEOF || k == TK_ALIGNOF) {
+                if (p + 1u < e && cur.kinds[p + 1u] == TK_LPAREN) {
+                    int pd = 1;
+                    p += 2u;
+                    while (p < e && pd > 0) {
+                        if (cur.kinds[p] == TK_LPAREN) pd++;
+                        else if (cur.kinds[p] == TK_RPAREN) pd--;
+                        p++;
+                    }
+                    p--;
+                    continue;
+                }
+                return false;
+            }
+            if (k == TK_IDENT) {
+                uint64_t h = cur.ts->d_val[p];
+                uint32_t no = cur.ts->d_off[p];
+                uint32_t nl = cur.ts->d_len[p];
+                if (find_local(h, cur.src + no, nl) >= 0) return false;
+                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cur.src + no, nl);
+                if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) continue;
+                return false;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // Try to evaluate a simple compile-time constant condition span [s, e) (supports !, __builtin_constant_p(...), const exprs)
+    GPUCC_NOINLINE bool try_eval_const_cond(uint32_t s, uint32_t e, thread int64_t& out_val) const {
+        while (s < e && cur.kinds[s] == TK_LPAREN && cur.kinds[e - 1u] == TK_RPAREN) {
+            int pd = 0; bool wraps = true;
+            for (uint32_t p = s; p + 1u < e; p++) {
+                if (cur.kinds[p] == TK_LPAREN) pd++;
+                else if (cur.kinds[p] == TK_RPAREN) { pd--; if (pd == 0) { wraps = false; break; } }
+            }
+            if (!wraps) break;
+            s++; e--;
+        }
+        if (s >= e) return false;
+        bool inv = false;
+        while (s < e && cur.kinds[s] == TK_BANG) { inv = !inv; s++; }
+        if (s < e && cur.kinds[s] == TK_BUILTIN_CONSTANT_P && s + 1u < e && cur.kinds[s + 1u] == TK_LPAREN) {
+            uint32_t p = s + 2u; int pd = 1;
+            while (p < e && pd > 0) {
+                if (cur.kinds[p] == TK_LPAREN) pd++;
+                else if (cur.kinds[p] == TK_RPAREN) pd--;
+                p++;
+            }
+            if (p == e) {
+                int64_t v = is_pure_const_arg_span(s + 2u, e - 1u) ? 1ll : 0ll;
+                out_val = inv ? (v == 0ll ? 1ll : 0ll) : v;
+                return true;
+            }
+        }
+        if (!inv && is_pure_const_arg_span(s, e)) {
+            TokCursor cc = cur;
+            cc.pos = s; cc.end = e;
+            LocalTypedefTable lt = get_ltabs();
+            int64_t v = eval_const_expr_lt(cc, *env, &lt);
+            if (cc.pos == e) { out_val = v; return true; }
+        }
+        return false;
+    }
+
+    GPUCC_NOINLINE void skip_stmt_tokens() {
+        uint32_t guard = 0u;
+        uint32_t need = 1u;
+        while (need > 0u && cur.pos < cur.end && cur.kind() != TK_EOF && guard++ < 65536u) {
+            uint8_t k = cur.kind();
+            if (k == TK_LBRACE) {
+                uint32_t m = cur.ts->d_match[cur.pos];
+                if (m != UINT32_MAX && m < cur.end) cur.pos = m + 1u;
+                else cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+                need--;
+                if (need == 0u && cur.match(TK_ELSE)) need = 1u;
+                continue;
+            }
+            if (k == TK_SEMI) {
+                cur.pos++;
+                need--;
+                if (need == 0u && cur.match(TK_ELSE)) need = 1u;
+                continue;
+            }
+            if (k == TK_IF) {
+                cur.pos++;
+                if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                continue;
+            }
+            if (k == TK_ELSE) {
+                cur.pos++;
+                continue;
+            }
+            if (k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
+                cur.pos++;
+                if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                continue;
+            }
+            if (k == TK_LPAREN) { cur.skip_balanced(TK_LPAREN, TK_RPAREN); continue; }
+            cur.pos++;
+        }
+    }
+
+    GPUCC_NOINLINE void skip_expr_to_delim(uint8_t d1, uint8_t d2) {
+        int pd = 0, bd = 0, kd = 0;
+        while (cur.pos < cur.end) {
+            uint8_t k = cur.kind();
+            if (k == TK_LPAREN) pd++;
+            else if (k == TK_RPAREN) { if (pd == 0 && (d1 == TK_RPAREN || d2 == TK_RPAREN)) return; if (pd > 0) pd--; }
+            else if (k == TK_LBRACE) bd++;
+            else if (k == TK_RBRACE) { if (bd == 0) return; bd--; }
+            else if (k == TK_LBRACK) kd++;
+            else if (k == TK_RBRACK) { if (kd > 0) kd--; }
+            else if (pd == 0 && bd == 0 && kd == 0 && (k == d1 || k == d2 || k == TK_SEMI)) return;
+            cur.pos++;
+        }
     }
 
     GPUCC_NOINLINE void emit_zero_mem(int32_t rbp_off, uint32_t sz) {
@@ -1456,6 +1791,28 @@ struct FuncCompilerT {
                 // `if (cond) stmt [else stmt]`
                 if (k == TK_IF) {
                     cur.pos++; cur.match(TK_LPAREN);
+                    uint32_t cs = cur.pos;
+                    int pd = 1; uint32_t ce = cs;
+                    while (ce < cur.end && pd > 0) {
+                        uint8_t tk = cur.kinds[ce];
+                        if (tk == TK_LPAREN) pd++;
+                        else if (tk == TK_RPAREN) { pd--; if (pd == 0) break; }
+                        ce++;
+                    }
+                    int64_t cv = 0;
+                    if (pd == 0 && try_eval_const_cond(cs, ce, cv)) {
+                        cur.pos = ce + 1u;
+                        if (cv != 0) {
+                            vm_push(FuncVmFrame{VM_IF, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        } else {
+                            skip_stmt_tokens();
+                            if (cur.match(TK_ELSE)) {
+                                vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            }
+                        }
+                        break;
+                    }
                     vm_push(FuncVmFrame{VM_IF, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     break;
@@ -1600,8 +1957,11 @@ struct FuncCompilerT {
                     } else {
                         a.patch_branch(fr.u0, a.pos);
                     }
-                } else {
+                } else if (fr.phase == 2u) {
                     a.patch_branch(fr.u0, a.pos);
+                } else if (fr.phase == 3u) {
+                    // Constant-true `if`: skip untaken `else` branch without referencing dead symbols
+                    if (cur.match(TK_ELSE)) skip_stmt_tokens();
                 }
                 break;
             
@@ -1811,6 +2171,19 @@ struct FuncCompilerT {
                             a.mov_ri32(RCX, rt.size);
                             a.rep_movsb();
                             a.mov_rm64(RAX, RBP, sret_rbp_off);
+                        } else if (IsArm64Darwin) {
+                            a.mov_rr64(R10, RAX);
+                            A64HfaInfo hfa = classify_a64_hfa(*env, ret_tid);
+                            if (hfa.is_hfa) {
+                                uint32_t esz = hfa.is_f32 ? 4u : 8u;
+                                for (uint32_t c = 0u; c < hfa.count; c++) {
+                                    if (hfa.is_f32) a.movss_xm((uint8_t)c, R10, int32_t(c * esz));
+                                    else a.movsd_xm((uint8_t)c, R10, int32_t(c * esz));
+                                }
+                            } else {
+                                a.mov_rm64(uint8_t(FC_A64_PHYS | 0u), R10, 0);
+                                if (rt.size > 8u) a.mov_rm64(uint8_t(FC_A64_PHYS | 1u), R10, 8);
+                            }
                         } else {
                             SysvClass rc = classify_sysv_agg(*env, ret_tid);
                             a.mov_rr64(R10, RAX);
@@ -1841,6 +2214,20 @@ struct FuncCompilerT {
                 uint16_t dflags = (uint16_t)(fr.u1 & 0xFFFFu);
                 uint16_t dalign = (uint16_t)(fr.u1 >> 16);
                 if (fr.phase == 0u) {
+                    // GNU `__auto_type x = expr;`
+                    if (cur.kind() == TK_AUTO_TYPE || (cur.kind() == TK_CONST && cur.kind(1u) == TK_AUTO_TYPE)) {
+                        if (cur.kind() == TK_CONST) cur.pos++;
+                        cur.pos++; // consume __auto_type
+                        if (cur.kind() == TK_IDENT) {
+                            uint32_t nt = cur.pos++;
+                            cur.match(TK_ASSIGN);
+                            vm_push(FuncVmFrame{VM_DECL_INIT, 5u, 0u, 0u, 0u, 0u, 0u, nt, 0, 0, {}});
+                            vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        } else {
+                            cur.match(TK_SEMI);
+                        }
+                        break;
+                    }
                     LocalTypedefTable lt = get_ltabs();
                     DeclAttrInfo battr = {};
                     base_tid = decl_parse_type_spec_iter(cur, *env, dflags, dalign, &lt, &battr);
@@ -1848,6 +2235,18 @@ struct FuncCompilerT {
                     fr.u0 = base_tid;
                     fr.u1 = (uint32_t)dflags | ((uint32_t)dalign << 16);
                     fr.phase = 1u;
+                }
+                if (fr.phase == 5u) {
+                    // Complete `__auto_type ident = rhs;`
+                    ExprVal rhs = val_pop();
+                    uint32_t nt = fr.u3;
+                    uint32_t dtid = ty_decay(*env, rhs.type_id);
+                    TypeRec vt = env->types[dtid];
+                    int32_t slot = alloc_stack(vt.size ? vt.size : 8u, vt.align ? vt.align : 8u);
+                    if (!sizeof_depth) emit_store(dtid, RBP, slot);
+                    add_local(cur.ts->d_val[nt], cur.ts->d_off[nt], cur.ts->d_len[nt], dtid, slot, 0u);
+                    cur.match(TK_SEMI);
+                    break;
                 }
                 if (fr.phase == 2u) {
                     ExprVal iv = val_pop();
@@ -2157,7 +2556,7 @@ struct FuncCompilerT {
                             uint32_t rtid = ty_decay(*env, rv.type_id);
                             // Save RHS, pop LHS addr, load LHS
                             emit_push_val(rtid);
-                            a.mov_rm64(R10, RSP, ty_is_float(env->types[rtid]) ? 16 : 8);
+                            a.mov_rm64(R10, RSP, (IsArm64Darwin || ty_is_float(env->types[rtid])) ? 16 : 8);
                             // Wait: simpler sequence using a stack slot for LHS addr!
                             int32_t addr_slot = alloc_stack(8u, 8u);
                             a.mov_mr64(RBP, addr_slot, R10);
@@ -2192,8 +2591,47 @@ struct FuncCompilerT {
         case VM_COND: {
 
                 if (fr.phase == 0u) {
+                    // Check for compile-time constant ternary `const_cond ? a : b` (eliminates dead branch!)
+                    uint32_t cs = cur.pos, qp = cs;
+                    int pd = 0, bd = 0, kd = 0;
+                    while (qp < cur.end) {
+                        uint8_t tk = cur.kinds[qp];
+                        if (tk == TK_LPAREN) pd++;
+                        else if (tk == TK_RPAREN) { if (pd == 0) break; pd--; }
+                        else if (tk == TK_LBRACE) bd++;
+                        else if (tk == TK_RBRACE) { if (bd == 0) break; bd--; }
+                        else if (tk == TK_LBRACK) kd++;
+                        else if (tk == TK_RBRACK) { if (kd == 0) break; kd--; }
+                        else if (pd == 0 && bd == 0 && kd == 0) {
+                            if (tk == TK_QUEST || tk == TK_COMMA || tk == TK_SEMI || tk == TK_COLON) break;
+                        }
+                        qp++;
+                    }
+                    int64_t cv = 0;
+                    if (qp < cur.end && cur.kinds[qp] == TK_QUEST && try_eval_const_cond(cs, qp, cv)) {
+                        cur.pos = qp + 1u;
+                        if (cv != 0) {
+                            vm_push(FuncVmFrame{VM_COND, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        } else {
+                            int tpd = 0, tqd = 0;
+                            while (cur.pos < cur.end) {
+                                uint8_t tk = cur.kind();
+                                if (tk == TK_LPAREN) tpd++;
+                                else if (tk == TK_RPAREN) { if (tpd > 0) tpd--; else break; }
+                                else if (tk == TK_QUEST && tpd == 0) tqd++;
+                                else if (tk == TK_COLON && tpd == 0) { if (tqd == 0) { cur.pos++; break; } tqd--; }
+                                cur.pos++;
+                            }
+                            vm_push(FuncVmFrame{VM_COND, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        }
+                        break;
+                    }
                     vm_push(FuncVmFrame{VM_COND, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_LOR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                } else if (fr.phase == 4u) {
+                    if (cur.match(TK_COLON)) skip_expr_to_delim(TK_COMMA, TK_RPAREN);
+                    break;
                 } else if (fr.phase == 1u) {
                     if (!cur.match(TK_QUEST)) break; // leave LOR result on val_stack
                     ExprVal cv = val_pop();
@@ -2737,7 +3175,10 @@ struct FuncCompilerT {
                 ExprVal av = val_pop();
                 if (call_sp > 0u) {
                     device CallState& cs = sc->call_stack[call_sp - 1u];
-                    if (!sizeof_depth) emit_emit_call_arg_store(cs, ty_decay(*env, av.type_id));
+                    if (!sizeof_depth) {
+                        if (IsArm64Darwin && env->types[av.type_id].kind == TY_VA_LIST) a.mov_rm64(RAX, RAX, 0);
+                        emit_emit_call_arg_store(cs, ty_decay(*env, av.type_id));
+                    }
                     if (cur.match(TK_COMMA)) {
                         vm_push(fr);
                         vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -3058,9 +3499,32 @@ struct FuncCompilerT {
                         break;
                     }
                     if (bk == TK_BUILTIN_CONSTANT_P) {
-                        cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-                        if (!sizeof_depth) a.xor_rr32(RAX, RAX);
+                        cur.pos++;
+                        uint32_t as = cur.pos + (cur.kind() == TK_LPAREN ? 1u : 0u);
+                        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        uint32_t ae = (cur.pos > as) ? (cur.pos - 1u) : as;
+                        uint32_t cval = is_pure_const_arg_span(as, ae) ? 1u : 0u;
+                        if (!sizeof_depth) {
+                            if (cval) a.mov_ri32(RAX, 1u);
+                            else a.xor_rr32(RAX, RAX);
+                        }
                         val_push(ExprVal{TID_I32, 0u, 0u, 0u, 0u});
+                        break;
+                    }
+                    if (bk == TK_GENERIC) {
+                        cur.pos++; cur.match(TK_LPAREN);
+                        uint32_t save_szd = sizeof_depth;
+                        uint32_t save_ap = a.pos, save_ar = a.num_relocs;
+                        uint32_t save_aov = a.overflow ? 1u : 0u;
+                        sizeof_depth++;
+                        vm_push(FuncVmFrame{VM_BUILTIN, 4u, bk, (uint8_t)save_aov, save_szd, save_ap, save_ar, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        break;
+                    }
+                    if (bk == TK_BUILTIN_ADD_OVF || bk == TK_BUILTIN_SUB_OVF || bk == TK_BUILTIN_MUL_OVF) {
+                        cur.pos++; cur.match(TK_LPAREN);
+                        vm_push(FuncVmFrame{VM_BUILTIN, 1u, bk, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                         break;
                     }
                     if (bk == TK_BUILTIN_TYPES_COMPAT) {
@@ -3177,6 +3641,14 @@ struct FuncCompilerT {
                     break;
                 }
                 if (fr.phase == 1u) {
+                    if (bk == TK_BUILTIN_ADD_OVF || bk == TK_BUILTIN_SUB_OVF || bk == TK_BUILTIN_MUL_OVF) {
+                        val_pop();
+                        if (!sizeof_depth) a.push(RAX);
+                        cur.match(TK_COMMA);
+                        vm_push(FuncVmFrame{VM_BUILTIN, 2u, bk, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        break;
+                    }
                     if (bk == TK_BUILTIN_VA_START) {
                         val_pop();
                         cur.match(TK_COMMA);
@@ -3189,10 +3661,15 @@ struct FuncCompilerT {
                         }
                         cur.match(TK_RPAREN);
                         if (!sizeof_depth) {
-                            a.mov_ri32(RCX, va_gp_start); a.mov_mr32(RAX, 0, RCX);
-                            a.mov_ri32(RCX, va_fp_start); a.mov_mr32(RAX, 4, RCX);
-                            a.lea(RCX, RBP, va_overflow_off); a.mov_mr64(RAX, 8, RCX);
-                            a.lea(RCX, RBP, rsa_rbp_off, 176u); a.mov_mr64(RAX, 16, RCX);
+                            if (IsArm64Darwin) {
+                                a.lea(RCX, RBP, va_overflow_off);
+                                a.mov_mr64(RAX, 0, RCX);
+                            } else {
+                                a.mov_ri32(RCX, va_gp_start); a.mov_mr32(RAX, 0, RCX);
+                                a.mov_ri32(RCX, va_fp_start); a.mov_mr32(RAX, 4, RCX);
+                                a.lea(RCX, RBP, va_overflow_off); a.mov_mr64(RAX, 8, RCX);
+                                a.lea(RCX, RBP, rsa_rbp_off, 176u); a.mov_mr64(RAX, 16, RCX);
+                            }
                         }
                         val_push(ExprVal{TID_VOID, 0u, 0u, 0u, 0u});
                         break;
@@ -3215,7 +3692,14 @@ struct FuncCompilerT {
                         if (!sizeof_depth) {
                             a.pop(R10);
                             TypeRec vt = env->types[vtid];
-                            if (ty_is_float(vt)) {
+                            if (IsArm64Darwin) {
+                                uint32_t step = (vt.size > 8u) ? ((vt.size + 7u) & ~7u) : 8u;
+                                a.mov_rm64(RDX, R10, 0);
+                                a.lea(RCX, RDX, (int32_t)step);
+                                a.mov_mr64(R10, 0, RCX);
+                                if (ty_is_agg(vt)) a.mov_rr64(RAX, RDX);
+                                else emit_load(vtid, RDX, 0);
+                            } else if (ty_is_float(vt)) {
                                 a.mov_rm32(RCX, R10, 4);
                                 a.cmp_ri32(RCX, 160);
                                 uint32_t j_ovf = a.jcc_rel32(CC_A);
@@ -3309,13 +3793,26 @@ struct FuncCompilerT {
                     break;
                 }
                 if (fr.phase == 2u) {
+                    if (bk == TK_BUILTIN_ADD_OVF || bk == TK_BUILTIN_SUB_OVF || bk == TK_BUILTIN_MUL_OVF) {
+                        val_pop();
+                        if (!sizeof_depth) a.push(RAX);
+                        cur.match(TK_COMMA);
+                        vm_push(FuncVmFrame{VM_BUILTIN, 3u, bk, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        break;
+                    }
                     if (bk == TK_BUILTIN_VA_COPY) {
                         val_pop();
                         if (!sizeof_depth) {
                             a.pop(RCX);
-                            for (int off = 0; off < 24; off += 8) {
-                                a.mov_rm64(RDX, RAX, off);
-                                a.mov_mr64(RCX, off, RDX);
+                            if (IsArm64Darwin) {
+                                a.mov_rm64(RDX, RAX, 0);
+                                a.mov_mr64(RCX, 0, RDX);
+                            } else {
+                                for (int off = 0; off < 24; off += 8) {
+                                    a.mov_rm64(RDX, RAX, off);
+                                    a.mov_mr64(RCX, off, RDX);
+                                }
                             }
                         }
                         cur.match(TK_RPAREN);
@@ -3331,6 +3828,121 @@ struct FuncCompilerT {
                         }
                         cur.match(TK_RPAREN);
                     }
+                } else if (fr.phase == 3u) {
+                    if (bk == TK_BUILTIN_ADD_OVF || bk == TK_BUILTIN_SUB_OVF || bk == TK_BUILTIN_MUL_OVF) {
+                        ExprVal vp = val_pop();
+                        cur.match(TK_RPAREN);
+                        if (!sizeof_depth) {
+                            uint32_t dt = ty_decay(*env, vp.type_id);
+                            uint32_t res_tid = (env->types[dt].kind == TY_PTR) ? env->types[dt].base : TID_U64;
+                            TypeRec rt = env->types[res_tid];
+                            bool is64 = (rt.size == 8u);
+                            bool is_u = (rt.is_unsigned != 0u);
+                            if (IsArm64Darwin) {
+                                int32_t ps = alloc_stack(8u, 8u);
+                                a.mov_mr64(RBP, ps, RAX); // save res_ptr
+                                a.pop(R11);               // b
+                                a.pop(R8);                // a
+                                a.mov_rr64(RAX, R8);
+                                if (bk == TK_BUILTIN_ADD_OVF) {
+                                    if (is64) a.add_rr64(RAX, R11); else a.add_rr32(RAX, R11);
+                                } else if (bk == TK_BUILTIN_SUB_OVF) {
+                                    if (is64) a.sub_rr64(RAX, R11); else a.sub_rr32(RAX, R11);
+                                } else {
+                                    if (is64) a.imul_rr64(RAX, R11); else a.imul_rr32(RAX, R11);
+                                }
+                                a.mov_rm64(R10, RBP, ps);
+                                emit_store(res_tid, R10, 0);
+                                if (bk == TK_BUILTIN_ADD_OVF) {
+                                    if (is_u) {
+                                        if (is64) a.cmp_rr64(RAX, R8); else a.cmp_rr32(RAX, R8);
+                                        a.setcc(CC_B, RCX);
+                                    } else {
+                                        a.mov_rr64(R9, RAX); a.xor_rr64(R9, R8);
+                                        a.mov_rr64(R10, RAX); a.xor_rr64(R10, R11);
+                                        a.and_rr64(R9, R10);
+                                        if (is64) a.test_rr64(R9, R9); else a.test_rr32(R9, R9);
+                                        a.setcc(CC_S, RCX);
+                                    }
+                                } else if (bk == TK_BUILTIN_SUB_OVF) {
+                                    if (is_u) {
+                                        if (is64) a.cmp_rr64(R8, R11); else a.cmp_rr32(R8, R11);
+                                        a.setcc(CC_B, RCX);
+                                    } else {
+                                        a.mov_rr64(R9, R8); a.xor_rr64(R9, R11);
+                                        a.mov_rr64(R10, R8); a.xor_rr64(R10, RAX);
+                                        a.and_rr64(R9, R10);
+                                        if (is64) a.test_rr64(R9, R9); else a.test_rr32(R9, R9);
+                                        a.setcc(CC_S, RCX);
+                                    }
+                                } else {
+                                    a.xor_rr32(RCX, RCX);
+                                    if (is64) a.test_rr64(R8, R8); else a.test_rr32(R8, R8);
+                                    uint32_t jz = a.jcc_rel32(CC_E);
+                                    if (is_u) {
+                                        if (is64) a.div64(R8); else a.div32(R8);
+                                    } else {
+                                        if (is64) { a.cqo(); a.idiv64(R8); } else { a.cdq(); a.idiv32(R8); }
+                                    }
+                                    if (is64) a.cmp_rr64(RAX, R11); else a.cmp_rr32(RAX, R11);
+                                    a.setcc(CC_NE, RCX);
+                                    a.patch_branch(jz, a.pos);
+                                }
+                                a.movzx_rr8(RAX, RCX);
+                            } else {
+                                a.mov_rr64(R10, RAX);
+                                a.pop(R11);
+                                a.pop(RAX);
+                                if (bk == TK_BUILTIN_ADD_OVF) {
+                                    if (is64) a.add_rr64(RAX, R11); else a.add_rr32(RAX, R11);
+                                    a.setcc(is_u ? CC_B : CC_O, RCX);
+                                } else if (bk == TK_BUILTIN_SUB_OVF) {
+                                    if (is64) a.sub_rr64(RAX, R11); else a.sub_rr32(RAX, R11);
+                                    a.setcc(is_u ? CC_B : CC_O, RCX);
+                                } else {
+                                    if (is64) a.imul_rr64(RAX, R11); else a.imul_rr32(RAX, R11);
+                                    a.setcc(CC_O, RCX);
+                                }
+                                emit_store(res_tid, R10, 0);
+                                a.movzx_rr8(RAX, RCX);
+                            }
+                        }
+                        val_push(ExprVal{TID_BOOL, 0u, 0u, 0u, 0u});
+                    }
+                } else if (fr.phase == 4u) {
+                    ExprVal ctrl = val_pop();
+                    sizeof_depth = fr.u0;
+                    a.pos = fr.u1;
+                    a.num_relocs = fr.u2;
+                    a.overflow = (fr.flag != 0u);
+                    uint32_t ctrl_tid = ty_decay(*env, ctrl.type_id);
+                    cur.match(TK_COMMA);
+                    uint32_t matched_pos = UINT32_MAX, default_pos = UINT32_MAX;
+                    LocalTypedefTable lt = get_ltabs();
+                    while (cur.pos < cur.end && cur.kind() != TK_RPAREN) {
+                        bool is_def = cur.match(TK_DEFAULT);
+                        uint32_t cand_tid = TID_VOID;
+                        if (!is_def) cand_tid = fc_parse_type_name(cur, *env, &lt);
+                        cur.match(TK_COLON);
+                        uint32_t epos = cur.pos;
+                        if (is_def) default_pos = epos;
+                        else if (matched_pos == UINT32_MAX && ty_are_compatible(*env, ctrl_tid, cand_tid)) matched_pos = epos;
+                        skip_expr_to_delim(TK_COMMA, TK_RPAREN);
+                        if (!cur.match(TK_COMMA)) break;
+                    }
+                    cur.match(TK_RPAREN);
+                    uint32_t after_g = cur.pos;
+                    uint32_t pick = (matched_pos != UINT32_MAX) ? matched_pos : default_pos;
+                    if (pick != UINT32_MAX) {
+                        cur.pos = pick;
+                        vm_push(FuncVmFrame{VM_BUILTIN, 5u, bk, 0u, after_g, 0u, 0u, 0u, 0, 0, {}});
+                        vm_push(FuncVmFrame{VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    } else {
+                        if (!sizeof_depth) a.xor_rr32(RAX, RAX);
+                        val_push(ExprVal{TID_I32, 0u, 0u, 0u, 0u});
+                    }
+                } else if (fr.phase == 5u) {
+                    cur.pos = fr.u0;
                 }
                 break;
             
@@ -3339,7 +3951,11 @@ struct FuncCompilerT {
 
     GPUCC_NOINLINE void run_vm() {
         uint32_t guard = 0u;
-        while (vm_sp > 0u && err_code == 0 && guard++ < 4000000u) {
+        uint32_t max_steps = ((cur.end > cur.pos) ? (cur.end - cur.pos) : 0u) * 64u + 65536u;
+        if (max_steps > 4000000u) max_steps = 4000000u;
+        uint32_t prev_pos = cur.pos, prev_sp = vm_sp, stall = 0u;
+        while (vm_sp > 0u && err_code == 0) {
+            if (++guard > max_steps) { err_code = -97; break; }
             FuncVmFrame fr = sc->vm_stack[--vm_sp];
             switch (fr.kind) {
             case VM_STMT:       vm_step_stmt(); break;
@@ -3366,6 +3982,13 @@ struct FuncCompilerT {
             case VM_STMT_EXPR:  vm_step_primary_addr(fr); break;
             case VM_BUILTIN:    vm_step_builtin(fr); break;
             default: break;
+            }
+            if (cur.pos == prev_pos && vm_sp == prev_sp) {
+                if (++stall > 64u) { err_code = -97; break; }
+            } else {
+                stall = 0u;
+                prev_pos = cur.pos;
+                prev_sp = vm_sp;
             }
         }
     }
@@ -3395,8 +4018,8 @@ struct FuncCompilerT {
         uint32_t frame_imm_at = a.pos;
         a.emit32(0u);
 
-        // Save 176B Register Save Area for variadic functions
-        if (ft.is_variadic) {
+        // Save 176B Register Save Area for variadic functions (SysV x86-64 only)
+        if (!IsArm64Darwin && ft.is_variadic) {
             rsa_rbp_off = alloc_stack(176u, 16u);
             a.mov_mr64(RBP, rsa_rbp_off + 0,  RDI);
             a.mov_mr64(RBP, rsa_rbp_off + 8,  RSI);
@@ -3409,6 +4032,95 @@ struct FuncCompilerT {
             }
         }
 
+        if (IsArm64Darwin) {
+            uint8_t a64_gp[8] = {
+                uint8_t(FC_A64_PHYS | 0u), uint8_t(FC_A64_PHYS | 1u),
+                uint8_t(FC_A64_PHYS | 2u), uint8_t(FC_A64_PHYS | 3u),
+                uint8_t(FC_A64_PHYS | 4u), uint8_t(FC_A64_PHYS | 5u),
+                uint8_t(FC_A64_PHYS | 6u), uint8_t(FC_A64_PHYS | 7u)
+            };
+            int gp_idx = 0, fp_idx = 0;
+            int32_t caller_stk_off = 32; // stp x29,x30,[sp,#-32]!; str x28,[sp,#16]; mov x29,sp
+            TypeRec rt = env->types[ret_tid];
+            if (ty_is_agg(rt) && rt.size > 0u) {
+                A64HfaInfo rhfa = classify_a64_hfa(*env, ret_tid);
+                if (!rhfa.is_hfa && rt.size > 16u) {
+                    sret_rbp_off = alloc_stack(8u, 8u);
+                    a.mov_mr64(RBP, sret_rbp_off, uint8_t(FC_A64_PHYS | 8u));
+                }
+            }
+            for (uint32_t i = 0u; i < ft.members_count && ft.members_start + i < env->max_params; i++) {
+                FuncParamRec pr = env->params[ft.members_start + i];
+                TypeRec pt = env->types[pr.type_id];
+                int32_t slot = alloc_stack(pt.size ? pt.size : 8u, pt.align ? pt.align : 8u);
+                if (ty_is_agg(pt)) {
+                    A64HfaInfo hfa = classify_a64_hfa(*env, pr.type_id);
+                    if (hfa.is_hfa) {
+                        uint32_t esz = hfa.is_f32 ? 4u : 8u;
+                        if (fp_idx + hfa.count <= 8) {
+                            for (uint32_t c = 0u; c < hfa.count; c++) {
+                                if (hfa.is_f32) a.movss_mx(RBP, slot + int32_t(c * esz), (uint8_t)fp_idx++);
+                                else a.movsd_mx(RBP, slot + int32_t(c * esz), (uint8_t)fp_idx++);
+                            }
+                        } else {
+                            int nq = (int)((pt.size + 7u) / 8u);
+                            for (int q = 0; q < nq; q++) {
+                                a.mov_rm64(R10, RBP, caller_stk_off + q * 8);
+                                a.mov_mr64(RBP, slot + q * 8, R10);
+                            }
+                            caller_stk_off += nq * 8;
+                        }
+                    } else if (pt.size <= 16u) {
+                        int ng = (pt.size > 8u) ? 2 : 1;
+                        if (gp_idx + ng <= 8) {
+                            a.mov_mr64(RBP, slot, a64_gp[gp_idx++]);
+                            if (ng == 2) a.mov_mr64(RBP, slot + 8, a64_gp[gp_idx++]);
+                        } else {
+                            for (int q = 0; q < ng; q++) {
+                                a.mov_rm64(R10, RBP, caller_stk_off + q * 8);
+                                a.mov_mr64(RBP, slot + q * 8, R10);
+                            }
+                            caller_stk_off += ng * 8;
+                        }
+                    } else {
+                        // >16B struct passed by pointer: copy into local slot
+                        if (gp_idx < 8) a.mov_rr64(RSI, a64_gp[gp_idx++]);
+                        else { a.mov_rm64(RSI, RBP, caller_stk_off); caller_stk_off += 8; }
+                        a.lea(RDI, RBP, slot, pt.size);
+                        a.mov_ri32(RCX, pt.size);
+                        a.rep_movsb();
+                    }
+                } else if (ty_is_float(pt)) {
+                    if (fp_idx < 8) {
+                        if (pt.kind == TY_F32) a.movss_mx(RBP, slot, (uint8_t)fp_idx++);
+                        else a.movsd_mx(RBP, slot, (uint8_t)fp_idx++);
+                    } else {
+                        a.mov_rm64(R10, RBP, caller_stk_off);
+                        a.mov_mr64(RBP, slot, R10);
+                        caller_stk_off += 8;
+                    }
+                } else {
+                    if (gp_idx < 8) {
+                        uint8_t r = a64_gp[gp_idx++];
+                        if (pt.size == 1u) a.mov_mr8(RBP, slot, r);
+                        else if (pt.size == 2u) a.mov_mr16(RBP, slot, r);
+                        else if (pt.size == 4u) a.mov_mr32(RBP, slot, r);
+                        else a.mov_mr64(RBP, slot, r);
+                    } else {
+                        a.mov_rm64(R10, RBP, caller_stk_off);
+                        if (pt.size == 1u) a.mov_mr8(RBP, slot, R10);
+                        else if (pt.size == 2u) a.mov_mr16(RBP, slot, R10);
+                        else if (pt.size == 4u) a.mov_mr32(RBP, slot, R10);
+                        else a.mov_mr64(RBP, slot, R10);
+                        caller_stk_off += 8;
+                    }
+                }
+                if (pr.name_len > 0u) add_local(pr.name_hash, pr.name_off, pr.name_len, pr.type_id, slot, 0u);
+            }
+            va_gp_start = 0u;
+            va_fp_start = 0u;
+            va_overflow_off = caller_stk_off;
+        } else {
         uint8_t gp_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
         int gp_idx = 0, fp_idx = 0;
         int32_t caller_stk_off = 16;
@@ -3475,6 +4187,7 @@ struct FuncCompilerT {
         va_gp_start = (uint32_t)(gp_idx * 8);
         va_fp_start = (uint32_t)(48 + fp_idx * 16);
         va_overflow_off = caller_stk_off;
+        }
 
         // Run zero-recursion Continuation-VM over function body `{ ... }`
         vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -3504,4 +4217,4 @@ struct FuncCompilerT {
     }
 };
 
-using FuncCompiler = FuncCompilerT<X64Asm>;
+using FuncCompiler = FuncCompilerT<X64Asm, false>;

@@ -108,7 +108,7 @@ kernel void k_arch_d_parse_to_ir(
         FuncCompilerIr fc;
         fc.cur = make_cursor(a.d_ts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
         fc.env = &a.d_envs[fj.tu_id];
-        fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u};
+        fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
         my_sc->dscr.param_sp = 0u;
         fc.func_sym_id = fj.sym_id;

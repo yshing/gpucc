@@ -406,6 +406,88 @@ struct ArchDLowerX86Args {
     uint32_t pad;
 };
 
+struct ArchDLowerArm64Args {
+    uint64_t d_jobs;
+    uint64_t d_sorted_job_idx;
+    uint64_t d_envs;
+    uint64_t d_next_job;
+    uint64_t d_ir_arena;
+    uint64_t d_meta;
+    uint64_t d_ir_to_byte;
+    uint64_t d_code_arena;
+    uint64_t d_code_bump;
+    uint64_t d_reloc_arena;
+    uint64_t d_reloc_bump;
+    uint32_t num_jobs;
+    uint32_t code_arena_cap;
+    uint32_t reloc_arena_cap;
+    uint32_t pad;
+};
+
+struct MachoLayoutDesc {
+    uint32_t out_off;
+    uint32_t out_size;
+    uint32_t text_off;
+    uint32_t text_size;
+    uint32_t const_off;
+    uint32_t const_size;
+    uint32_t data_off;
+    uint32_t data_size;
+    uint32_t bss_size;
+    uint32_t text_rel_off;
+    uint32_t text_rel_cnt;
+    uint32_t data_rel_off;
+    uint32_t data_rel_cnt;
+    uint32_t symtab_off;
+    uint32_t n_local;
+    uint32_t n_extdef;
+    uint32_t n_undef;
+    uint32_t strtab_off;
+    uint32_t strtab_size;
+    uint32_t pad;
+};
+
+struct MachoLayoutArgs {
+    uint64_t d_tus;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_reloc_arena;
+    uint64_t d_src;
+    uint64_t d_out;
+    uint64_t d_tu_sizes;
+    uint64_t d_func_rel_off;
+    uint32_t num_tus;
+    uint32_t total_jobs;
+};
+
+struct MachoEmitTusArgs {
+    uint64_t d_tus;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_code_arena;
+    uint64_t d_reloc_arena;
+    uint64_t d_src;
+    uint64_t d_out;
+    uint64_t d_tu_offsets;
+    uint64_t d_buf;
+    uint64_t d_sym_to_idx;
+    uint32_t num_tus;
+    uint32_t max_syms_per_tu;
+};
+
+struct MachoEmitFuncsArgs {
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_code_arena;
+    uint64_t d_reloc_arena;
+    uint64_t d_out;
+    uint64_t d_buf;
+    uint64_t d_sym_to_idx;
+    uint64_t d_func_rel_off;
+    uint32_t num_jobs;
+    uint32_t max_syms_per_tu;
+};
+
 struct ElfLayoutArgs {
     uint64_t d_tus;
     uint64_t d_envs;
@@ -476,7 +558,9 @@ void gpu_run_backend_arch_d(
     const GpuPchContext* /*pch*/,
     const int8_t* /*d_tu_pch_id*/)
 {
-    METAL_CHECK(metal_preload_library("arch_d"));
+    bool is_arm64 = (compile_flags & CF_TARGET_ARM64_DARWIN) != 0u;
+    const char* lib_name = is_arm64 ? "arch_d_arm64" : "arch_d";
+    METAL_CHECK(metal_preload_library(lib_name));
 
     uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1u);
     bool heavy_tu = (avg_tok > 120000u) || (num_tus <= 8u && ts.total_tokens > 200000u);
@@ -489,6 +573,8 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_DATA_TU   = single_giant ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
     const uint32_t MAX_DRELOC_TU = heavy_tu ? 65536u : 32768u;
     const uint32_t MAX_SYNTH_TU  = single_giant ? (1024u * 1024u) : (256u * 1024u);
+    const uint32_t MAX_CSECS_TU  = 64u;
+    const uint32_t MAX_CDATA_TU  = 4096u;
     const uint32_t MAX_JOBS_TU   = heavy_tu ? 16384u : 8192u;
 
     void* d_all_types   = nullptr;
@@ -501,6 +587,8 @@ void gpu_run_backend_arch_d(
     void* d_all_data    = nullptr;
     void* d_all_drelocs = nullptr;
     void* d_all_synth   = nullptr;
+    void* d_all_csecs   = nullptr;
+    void* d_all_cdata   = nullptr;
     void* d_envs        = nullptr;
     void* d_ts          = nullptr;
 
@@ -514,12 +602,16 @@ void gpu_run_backend_arch_d(
     METAL_CHECK(metal_malloc(&d_all_data,    (size_t)num_tus * MAX_DATA_TU));
     METAL_CHECK(metal_malloc(&d_all_drelocs, (size_t)num_tus * MAX_DRELOC_TU * sizeof(mtl_d::RelocRec)));
     METAL_CHECK(metal_malloc(&d_all_synth,   (size_t)num_tus * MAX_SYNTH_TU));
+    METAL_CHECK(metal_malloc(&d_all_csecs,   (size_t)num_tus * MAX_CSECS_TU  * sizeof(mtl_d::CustomSecRec)));
+    METAL_CHECK(metal_malloc(&d_all_cdata,   (size_t)num_tus * MAX_CDATA_TU  * sizeof(mtl_d::CustomDataItem)));
     METAL_CHECK(metal_malloc(&d_envs,        (size_t)num_tus * sizeof(mtl_d::TuEnv)));
     METAL_CHECK(metal_malloc(&d_ts,          sizeof(TokenStreamSoA)));
 
     METAL_CHECK(metal_memset(d_all_shash, 0xFF, (size_t)num_tus * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t)));
     METAL_CHECK(metal_memset(d_all_thash, 0xFF, (size_t)num_tus * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t)));
     METAL_CHECK(metal_memset(d_all_data,  0x00, (size_t)num_tus * MAX_DATA_TU));
+    METAL_CHECK(metal_memset(d_all_csecs, 0x00, (size_t)num_tus * MAX_CSECS_TU * sizeof(mtl_d::CustomSecRec)));
+    METAL_CHECK(metal_memset(d_all_cdata, 0x00, (size_t)num_tus * MAX_CDATA_TU * sizeof(mtl_d::CustomDataItem)));
     METAL_CHECK(metal_memcpy(d_ts, &ts, sizeof(TokenStreamSoA), metalMemcpyHostToDevice));
 
     std::vector<mtl_d::TuEnv> h_envs(num_tus);
@@ -544,6 +636,10 @@ void gpu_run_backend_arch_d(
         e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = (uint64_t)d_all_synth   + (uint64_t)t * MAX_SYNTH_TU;
         e.synth_cap       = MAX_SYNTH_TU;
+        e.custom_secs     = (uint64_t)d_all_csecs   + (uint64_t)t * MAX_CSECS_TU * sizeof(mtl_d::CustomSecRec);
+        e.max_custom_secs = MAX_CSECS_TU;
+        e.cdata_items     = (uint64_t)d_all_cdata   + (uint64_t)t * MAX_CDATA_TU * sizeof(mtl_d::CustomDataItem);
+        e.max_cdata_items = MAX_CDATA_TU;
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
     }
@@ -571,7 +667,7 @@ void gpu_run_backend_arch_d(
         da.d_decl_scratches = (uint64_t)d_decl_scratches;
         da.num_tus = num_tus;
         da.max_jobs_per_tu = MAX_JOBS_TU;
-        METAL_CHECK(metal_launch("arch_d", "k_decl_pass", num_tus, 1, da));
+        METAL_CHECK(metal_launch(lib_name, "k_decl_pass", num_tus, 1, da));
     }
     metal_exclusive_sum_u32((const uint32_t*)d_fcnt, (uint32_t*)d_foff, num_tus + 1u);
     uint32_t total_funcs = 0;
@@ -603,7 +699,7 @@ void gpu_run_backend_arch_d(
         ca.d_sort_vals = (uint64_t)d_vals_in;
         ca.num_tus = num_tus;
         ca.max_jobs_per_tu = MAX_JOBS_TU;
-        METAL_CHECK(metal_launch("arch_d", "k_compact_func_jobs_d", num_tus, 128, ca));
+        METAL_CHECK(metal_launch(lib_name, "k_compact_func_jobs_d", num_tus, 128, ca));
     }
     if (total_funcs > 1u) {
         metal_radix_sort_pairs_u32((const uint32_t*)d_keys_in, (uint32_t*)d_keys_out,
@@ -661,7 +757,7 @@ void gpu_run_backend_arch_d(
         pa.d_meta = (uint64_t)d_ir_meta;
         pa.num_jobs = total_funcs;
         pa.ir_arena_cap = IR_ARENA_CAP;
-        METAL_CHECK(metal_launch("arch_d", "k_arch_d_parse_to_ir", num_workers, 1, pa));
+        METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_to_ir" : "k_arch_d_parse_to_ir", num_workers, 1, pa));
         METAL_CHECK(metal_sync());
     }
     prof.gpu_func_parse_ir_ms = now_ms() - t0;
@@ -685,7 +781,7 @@ void gpu_run_backend_arch_d(
         oa.d_meta = (uint64_t)d_ir_meta;
         oa.num_jobs = total_funcs;
         oa.pad = 0u;
-        METAL_CHECK(metal_launch("arch_d", "k_arch_d_opt_regalloc", opt_tgs, 128, oa));
+        METAL_CHECK(metal_launch(lib_name, "k_arch_d_opt_regalloc", opt_tgs, 128, oa));
         METAL_CHECK(metal_sync());
     }
     prof.gpu_ir_opt_regalloc_ms = now_ms() - t0;
@@ -699,22 +795,42 @@ void gpu_run_backend_arch_d(
         if (low_tgs > max_low_tgs) low_tgs = max_low_tgs;
         if (low_tgs < 1u) low_tgs = 1u;
 
-        mtl_d::ArchDLowerX86Args la{};
-        la.d_jobs = (uint64_t)d_jobs;
-        la.d_sorted_job_idx = (uint64_t)d_vals_out;
-        la.d_next_job = (uint64_t)d_bumps + 12ull;
-        la.d_ir_arena = (uint64_t)d_ir_arena;
-        la.d_meta = (uint64_t)d_ir_meta;
-        la.d_ir_to_byte = (uint64_t)d_ir_to_byte;
-        la.d_code_arena = (uint64_t)d_code_arena;
-        la.d_code_bump = (uint64_t)d_bumps + 16ull;
-        la.d_reloc_arena = (uint64_t)d_reloc_arena;
-        la.d_reloc_bump = (uint64_t)d_bumps + 20ull;
-        la.num_jobs = total_funcs;
-        la.code_arena_cap = CODE_ARENA_CAP;
-        la.reloc_arena_cap = RELOC_ARENA_CAP;
-        la.pad = 0u;
-        METAL_CHECK(metal_launch("arch_d", "k_arch_d_lower_x86", low_tgs, 128, la));
+        if (is_arm64) {
+            mtl_d::ArchDLowerArm64Args la{};
+            la.d_jobs = (uint64_t)d_jobs;
+            la.d_sorted_job_idx = (uint64_t)d_vals_out;
+            la.d_envs = (uint64_t)d_envs;
+            la.d_next_job = (uint64_t)d_bumps + 12ull;
+            la.d_ir_arena = (uint64_t)d_ir_arena;
+            la.d_meta = (uint64_t)d_ir_meta;
+            la.d_ir_to_byte = (uint64_t)d_ir_to_byte;
+            la.d_code_arena = (uint64_t)d_code_arena;
+            la.d_code_bump = (uint64_t)d_bumps + 16ull;
+            la.d_reloc_arena = (uint64_t)d_reloc_arena;
+            la.d_reloc_bump = (uint64_t)d_bumps + 20ull;
+            la.num_jobs = total_funcs;
+            la.code_arena_cap = CODE_ARENA_CAP;
+            la.reloc_arena_cap = RELOC_ARENA_CAP;
+            la.pad = 0u;
+            METAL_CHECK(metal_launch(lib_name, "k_arch_d_lower_arm64", low_tgs, 128, la));
+        } else {
+            mtl_d::ArchDLowerX86Args la{};
+            la.d_jobs = (uint64_t)d_jobs;
+            la.d_sorted_job_idx = (uint64_t)d_vals_out;
+            la.d_next_job = (uint64_t)d_bumps + 12ull;
+            la.d_ir_arena = (uint64_t)d_ir_arena;
+            la.d_meta = (uint64_t)d_ir_meta;
+            la.d_ir_to_byte = (uint64_t)d_ir_to_byte;
+            la.d_code_arena = (uint64_t)d_code_arena;
+            la.d_code_bump = (uint64_t)d_bumps + 16ull;
+            la.d_reloc_arena = (uint64_t)d_reloc_arena;
+            la.d_reloc_bump = (uint64_t)d_bumps + 20ull;
+            la.num_jobs = total_funcs;
+            la.code_arena_cap = CODE_ARENA_CAP;
+            la.reloc_arena_cap = RELOC_ARENA_CAP;
+            la.pad = 0u;
+            METAL_CHECK(metal_launch(lib_name, "k_arch_d_lower_x86", low_tgs, 128, la));
+        }
         METAL_CHECK(metal_sync());
     }
     prof.gpu_x86_lower_ms = now_ms() - t0;
@@ -743,7 +859,100 @@ void gpu_run_backend_arch_d(
     metal_free(d_ir_to_byte);
     metal_free(d_vals_out);
 
-    // D4: Parallel ELF64 .o Builder
+    // D4: Parallel Object Emitter (Mach-O 64-bit ARM64 or ELF64 x86-64)
+    if (is_arm64) {
+        void* d_mo_out  = nullptr;
+        void* d_mo_szs  = nullptr;
+        void* d_mo_offs = nullptr;
+        void* d_sym_map = nullptr;
+        void* d_func_rel_off = nullptr;
+        METAL_CHECK(metal_malloc(&d_mo_out,  sizeof(mtl_d::MachoLayoutDesc) * num_tus));
+        METAL_CHECK(metal_malloc(&d_mo_szs,  sizeof(uint32_t) * (num_tus + 1u)));
+        METAL_CHECK(metal_malloc(&d_mo_offs, sizeof(uint32_t) * (num_tus + 1u)));
+        METAL_CHECK(metal_malloc(&d_sym_map, (size_t)num_tus * MAX_SYMS_TU * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_func_rel_off, (size_t)job_alloc * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_mo_szs, 0, sizeof(uint32_t) * (num_tus + 1u)));
+
+        t0 = now_ms();
+        {
+            mtl_d::MachoLayoutArgs ma{};
+            ma.d_tus = (uint64_t)d_tus;
+            ma.d_envs = (uint64_t)d_envs;
+            ma.d_jobs = (uint64_t)d_jobs;
+            ma.d_reloc_arena = (uint64_t)d_reloc_arena;
+            ma.d_src = (uint64_t)ts.d_src;
+            ma.d_out = (uint64_t)d_mo_out;
+            ma.d_tu_sizes = (uint64_t)d_mo_szs;
+            ma.d_func_rel_off = (uint64_t)d_func_rel_off;
+            ma.num_tus = num_tus;
+            ma.total_jobs = total_funcs;
+            METAL_CHECK(metal_launch(lib_name, "k_macho_layout_tus", num_tus, 1, ma));
+        }
+        metal_exclusive_sum_u32((const uint32_t*)d_mo_szs, (uint32_t*)d_mo_offs, num_tus + 1u);
+        uint32_t total_mo_bytes = 0;
+        METAL_CHECK(metal_memcpy(&total_mo_bytes, (uint8_t*)d_mo_offs + num_tus * sizeof(uint32_t), sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+        void* d_mo_buf = nullptr;
+        METAL_CHECK(metal_malloc(&d_mo_buf, total_mo_bytes + 64u));
+        if (total_mo_bytes > 0u) METAL_CHECK(metal_memset(d_mo_buf, 0, total_mo_bytes));
+        {
+            mtl_d::MachoEmitTusArgs ma{};
+            ma.d_tus = (uint64_t)d_tus;
+            ma.d_envs = (uint64_t)d_envs;
+            ma.d_jobs = (uint64_t)d_jobs;
+            ma.d_code_arena = (uint64_t)d_code_arena;
+            ma.d_reloc_arena = (uint64_t)d_reloc_arena;
+            ma.d_src = (uint64_t)ts.d_src;
+            ma.d_out = (uint64_t)d_mo_out;
+            ma.d_tu_offsets = (uint64_t)d_mo_offs;
+            ma.d_buf = (uint64_t)d_mo_buf;
+            ma.d_sym_to_idx = (uint64_t)d_sym_map;
+            ma.num_tus = num_tus;
+            ma.max_syms_per_tu = MAX_SYMS_TU;
+            METAL_CHECK(metal_launch(lib_name, "k_macho_emit_tus", num_tus, 256, ma));
+        }
+        if (total_funcs > 0u) {
+            uint32_t fg = (total_funcs + 127u) / 128u;
+            mtl_d::MachoEmitFuncsArgs mfa{};
+            mfa.d_envs = (uint64_t)d_envs;
+            mfa.d_jobs = (uint64_t)d_jobs;
+            mfa.d_code_arena = (uint64_t)d_code_arena;
+            mfa.d_reloc_arena = (uint64_t)d_reloc_arena;
+            mfa.d_out = (uint64_t)d_mo_out;
+            mfa.d_buf = (uint64_t)d_mo_buf;
+            mfa.d_sym_to_idx = (uint64_t)d_sym_map;
+            mfa.d_func_rel_off = (uint64_t)d_func_rel_off;
+            mfa.num_jobs = total_funcs;
+            mfa.max_syms_per_tu = MAX_SYMS_TU;
+            METAL_CHECK(metal_launch(lib_name, "k_macho_emit_funcs", fg, 128, mfa));
+        }
+        METAL_CHECK(metal_sync());
+        prof.gpu_elf_build_ms = now_ms() - t0;
+
+        double td0 = now_ms();
+        std::vector<mtl_d::MachoLayoutDesc> h_mo_out(num_tus);
+        out.elf_buf.resize(total_mo_bytes);
+        out.tu_off.resize(num_tus);
+        out.tu_size.resize(num_tus);
+        out.tu_text_size.resize(num_tus);
+        METAL_CHECK(metal_memcpy(h_mo_out.data(), d_mo_out, sizeof(mtl_d::MachoLayoutDesc) * num_tus, metalMemcpyDeviceToHost));
+        if (total_mo_bytes > 0u) {
+            METAL_CHECK(metal_memcpy(out.elf_buf.data(), d_mo_buf, total_mo_bytes, metalMemcpyDeviceToHost));
+        }
+        prof.d2h_ms = now_ms() - td0;
+
+        uint64_t code_sum = 0;
+        for (uint32_t i = 0; i < num_tus; i++) {
+            out.tu_off[i]       = h_mo_out[i].out_off;
+            out.tu_size[i]      = h_mo_out[i].out_size;
+            out.tu_text_size[i] = h_mo_out[i].text_size;
+            code_sum += h_mo_out[i].text_size;
+        }
+        prof.total_code_bytes = code_sum;
+
+        metal_free(d_mo_out); metal_free(d_mo_szs); metal_free(d_mo_offs);
+        metal_free(d_sym_map); metal_free(d_func_rel_off); metal_free(d_mo_buf);
+    } else {
     void* d_elf_out = nullptr;
     void* d_elf_szs = nullptr;
     void* d_elf_offs = nullptr;
@@ -832,11 +1041,14 @@ void gpu_run_backend_arch_d(
     }
     prof.total_code_bytes = code_sum;
 
+    metal_free(d_elf_out); metal_free(d_elf_szs); metal_free(d_elf_offs);
+    metal_free(d_sym_map); metal_free(d_elf_buf);
+    }
+
     metal_free(d_all_types); metal_free(d_all_fields); metal_free(d_all_params);
     metal_free(d_all_syms); metal_free(d_all_shash); metal_free(d_all_thash);
     metal_free(d_all_rodata); metal_free(d_all_data); metal_free(d_all_drelocs); metal_free(d_all_synth);
+    metal_free(d_all_csecs); metal_free(d_all_cdata);
     metal_free(d_envs); metal_free(d_ts); metal_free(d_jobs);
     metal_free(d_code_arena); metal_free(d_reloc_arena); metal_free(d_bumps);
-    metal_free(d_elf_out); metal_free(d_elf_szs); metal_free(d_elf_offs);
-    metal_free(d_sym_map); metal_free(d_elf_buf);
 }

@@ -10,14 +10,17 @@ METAL_LIBS := -framework Metal -framework Foundation
 METAL_HEADERS := src/metal/metal_compat.metal.h src/metal/common_types.metal.h \
                  src/metal/gpu_x86_enc.metal.h src/metal/gpu_types.metal.h \
                  src/metal/gpu_decl_pass.metal.h src/metal/gpu_func_codegen.metal.h \
-                 src/metal/gpu_ir.metal.h src/metal/gpu_elf.metal.h
+                 src/metal/gpu_ir.metal.h src/metal/gpu_elf.metal.h \
+                 src/metal/gpu_arm64_enc.metal.h src/metal/gpu_arm64_lower.metal.h \
+                 src/metal/gpu_macho.metal.h
 
 SHADERS := build/shaders/metal_primitives.metal \
            build/shaders/gpu_preprocess.metal \
            build/shaders/gpu_lexer.metal \
            build/shaders/gpu_struct_index.metal \
            build/shaders/arch_abc.metal \
-           build/shaders/arch_d.metal
+           build/shaders/arch_d.metal \
+           build/shaders/arch_d_arm64.metal
 
 MTL_OBJS := build/metal_runtime.o \
             build/metal_primitives.o \
@@ -67,6 +70,11 @@ build/shaders/arch_d.metal: src/metal/arch_d.metal $(METAL_HEADERS) build/metal_
 	python3 scripts/check_no_recursion.py $@
 	./build/metal_compile_check $@
 
+build/shaders/arch_d_arm64.metal: src/metal/arch_d_arm64.metal $(METAL_HEADERS) build/metal_compile_check | build
+	python3 scripts/bundle_metal.py $< -o $@
+	python3 scripts/check_no_recursion.py $@
+	./build/metal_compile_check $@
+
 build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
@@ -100,6 +108,14 @@ test: all
 	GPUCC_SYSROOT="$(CURDIR)/build/linux-sysroot" GPUCC_LINKER="$(CURDIR)/scripts/docker_x86_64_cc.sh" \
 		./build/gpucc --arch=C --profile tests/c99_torture.c -lm -o build/test_c99_torture_c && \
 		./scripts/docker_x86_64_run.sh timeout 30 ./build/test_c99_torture_c
+	@echo "==> Running kernel features test suite (Metal Arch D)..."
+	GPUCC_SYSROOT="$(CURDIR)/build/linux-sysroot" GPUCC_LINKER="$(CURDIR)/scripts/docker_x86_64_cc.sh" \
+		./build/gpucc --arch=D --profile -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features_d && \
+		./scripts/docker_x86_64_run.sh timeout 30 ./build/test_kernel_features_d
+	@echo "==> Running kernel features test suite (Metal Arch C)..."
+	GPUCC_SYSROOT="$(CURDIR)/build/linux-sysroot" GPUCC_LINKER="$(CURDIR)/scripts/docker_x86_64_cc.sh" \
+		./build/gpucc --arch=C --profile -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features_c && \
+		./scripts/docker_x86_64_run.sh timeout 30 ./build/test_kernel_features_c
 	@echo "==> Metal test suites passed!"
 
 test-sqlite: all
@@ -118,10 +134,35 @@ test-sqlite: all
 	@rm -f build/sqlite_ref_out.txt build/sqlite_gpucc_d_out.txt
 	@echo "==> SQLite 3.47 BIT-IDENTICAL VERIFICATION PASSED!"
 
+test-native: all
+	@echo "==> Running C99 torture suite (NATIVE Apple Silicon ARM64 Mach-O)..."
+	./build/gpucc --target=arm64-darwin --profile tests/c99_torture.c -o build/test_c99_arm64 && \
+		file build/test_c99_arm64 && \
+		./build/test_c99_arm64
+	@echo "==> Running kernel features test suite (NATIVE Apple Silicon ARM64 Mach-O)..."
+	./build/gpucc --target=arm64-darwin --profile -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features_arm64 && \
+		./build/test_kernel_features_arm64
+	@echo "==> Native ARM64 test suites passed!"
+
+test-sqlite-native: all
+	@if [ ! -f build/sqlite3_ref_clang ]; then \
+		echo "==> Building SQLite 3.47 native clang -O2 reference..."; \
+		clang -O2 $(SQLITE_FLAGS) $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/shell.c -o build/sqlite3_ref_clang; \
+	fi
+	@echo "==> Compiling SQLite 3.47 with gpucc (NATIVE ARM64 Mach-O, ZERO Docker!)..."
+	./build/gpucc --target=arm64-darwin --profile $(SQLITE_FLAGS) $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/shell.c -o build/sqlite3_gpucc_arm64
+	@echo "==> Verifying bit-identical output vs native clang -O2..."
+	./build/sqlite3_ref_clang < scripts/sqlite_verify.sql > build/sqlite_ref_clang_out.txt
+	./build/sqlite3_gpucc_arm64 < scripts/sqlite_verify.sql > build/sqlite_gpucc_arm64_out.txt
+	diff -u build/sqlite_ref_clang_out.txt build/sqlite_gpucc_arm64_out.txt
+	shasum -a 256 build/sqlite_ref_clang_out.txt build/sqlite_gpucc_arm64_out.txt
+	@rm -f build/sqlite_ref_clang_out.txt build/sqlite_gpucc_arm64_out.txt
+	@echo "==> NATIVE ARM64 SQLite 3.47 BIT-IDENTICAL VERIFICATION PASSED!"
+
 clean:
 	rm -f build/*.o build/gpucc build/gpucc-client build/metal_compile_check build/test_* build/shaders/*.metal build/sqlite3_gpucc*
 
-.PHONY: all test test-sqlite clean
+.PHONY: all test test-sqlite test-native test-sqlite-native clean
 
 else
 

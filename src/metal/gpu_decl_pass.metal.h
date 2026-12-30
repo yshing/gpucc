@@ -300,11 +300,36 @@ GPUCC_NOINLINE void skip_gnu_attrs(
         if (k == TK_ASM) {
             cur.pos++;
             if (cur.match(TK_LPAREN)) {
-                if (cur.kind() == TK_STR && asm_off && asm_len) {
-                    uint32_t so = cur.tok_off();
-                    uint32_t sl = cur.tok_len();
-                    if (sl >= 2u) { *asm_off = so + 1u; *asm_len = sl - 2u; }
-                    if (attr && sl >= 2u) { attr->asm_off = so + 1u; attr->asm_len = sl - 2u; }
+                if (asm_off && asm_len && cur.kind() == TK_STR) {
+                    // Check for single vs concatenated string literals (e.g. __asm("_" "fopen") in macOS SDK!)
+                    uint32_t s0 = cur.pos;
+                    uint32_t nstr = 0u, tot_len = 0u;
+                    while (s0 + nstr < cur.end && cur.kinds[s0 + nstr] == TK_STR) {
+                        uint32_t sl = cur.lens[s0 + nstr];
+                        if (sl >= 2u) tot_len += (sl - 2u);
+                        nstr++;
+                    }
+                    if (nstr == 1u && tot_len > 0u) {
+                        uint32_t so = cur.offs[s0];
+                        *asm_off = so + 1u; *asm_len = tot_len;
+                        if (attr) { attr->asm_off = so + 1u; attr->asm_len = tot_len; }
+                    } else if (nstr > 1u && tot_len > 0u) {
+                        uint32_t synth_off = tu_alloc_synth(env, tot_len);
+                        if (synth_off != UINT32_MAX) {
+                            uint32_t w = 0u;
+                            for (uint32_t k2 = 0u; k2 < nstr; k2++) {
+                                uint32_t so = cur.offs[s0 + k2];
+                                uint32_t sl = cur.lens[s0 + k2];
+                                if (sl >= 2u) {
+                                    for (uint32_t j = 0u; j < sl - 2u; j++) {
+                                        env.synth_names[synth_off + w++] = cur.src[so + 1u + j];
+                                    }
+                                }
+                            }
+                            *asm_off = synth_off | 0x80000000u; *asm_len = tot_len;
+                            if (attr) { attr->asm_off = synth_off | 0x80000000u; attr->asm_len = tot_len; }
+                        }
+                    }
                 }
                 int d = 1;
                 while (cur.pos < cur.end && d > 0) {
@@ -1333,11 +1358,24 @@ GPUCC_NOINLINE uint32_t decl_parse_type_spec_iter(
                             DeclSuffix fsufs[6];
                             int fnsuf = 0;
                             if (bc.kind() == TK_LPAREN && bc.kind(1u) == TK_STAR) {
-                                // Function pointer field: `int (*xOpen)(sqlite3_vfs*, const char*, ...);`
+                                // Function pointer field: `int (*xOpen)(...);` or nested `void (*(*xDlSym)(...))(void);`
                                 is_fp = true;
                                 bc.pos += 2u;
                                 while (bc.kind() == TK_STAR) bc.pos++;
                                 while (bc.kind() == TK_CONST || bc.kind() == TK_VOLATILE || bc.kind() == TK_RESTRICT) bc.pos++;
+                                if (bc.kind() == TK_LPAREN && bc.kind(1u) == TK_STAR) {
+                                    bc.pos += 2u;
+                                    while (bc.kind() == TK_STAR) bc.pos++;
+                                    while (bc.kind() == TK_CONST || bc.kind() == TK_VOLATILE || bc.kind() == TK_RESTRICT) bc.pos++;
+                                    if (bc.kind() == TK_IDENT) fnt = bc.pos++;
+                                    while (bc.pos < bc.end && bc.kind() != TK_RPAREN) bc.pos++;
+                                    bc.match(TK_RPAREN);
+                                    while (bc.kind() == TK_LPAREN) bc.skip_balanced(TK_LPAREN, TK_RPAREN);
+                                    while (bc.pos < bc.end && bc.kind() != TK_RPAREN) bc.pos++;
+                                    bc.match(TK_RPAREN);
+                                    while (bc.kind() == TK_LPAREN) bc.skip_balanced(TK_LPAREN, TK_RPAREN);
+                                    ft = TID_VOIDPTR;
+                                } else {
                                 if (bc.kind() == TK_IDENT) fnt = bc.pos++;
                                 while (bc.kind() == TK_LBRACK) {
                                     bc.pos++;
@@ -1385,7 +1423,7 @@ GPUCC_NOINLINE uint32_t decl_parse_type_spec_iter(
                                             uint8_t pk = env.types[ptid].kind;
                                             if (pk == TY_ARRAY) ptid = tu_make_ptr(env, env.types[ptid].base);
                                             else if (pk == TY_FUNC) ptid = tu_make_ptr(env, ptid);
-                                            else if (pk == TY_VA_LIST) ptid = TID_VOIDPTR;
+                                            else if (pk == TY_VA_LIST && !(env.compile_flags & CF_TARGET_ARM64_DARWIN)) ptid = TID_VOIDPTR;
                                             if (fp_np < mlp && bc.dscr) {
                                                 FuncParamRec pr = {}; pr.type_id = ptid;
                                                 bc.dscr->param_stack[pm + fp_np++] = pr;
@@ -1420,6 +1458,7 @@ GPUCC_NOINLINE uint32_t decl_parse_type_spec_iter(
                                 ft = tu_make_ptr(env, fntid);
                                 for (int s_i = fnsuf - 1; s_i >= 0; s_i--) {
                                     ft = tu_make_array(env, ft, fsufs[s_i].data, true);
+                                }
                                 }
                             } else {
                                 if (bc.kind() == TK_IDENT) fnt = bc.pos++;
@@ -1636,7 +1675,7 @@ GPUCC_NOINLINE uint32_t decl_parse_declarator_iter(
                         uint8_t pk = env.types[ptid].kind;
                         if (pk == TY_ARRAY) ptid = tu_make_ptr(env, env.types[ptid].base);
                         else if (pk == TY_FUNC) ptid = tu_make_ptr(env, ptid);
-                        else if (pk == TY_VA_LIST) ptid = TID_VOIDPTR;
+                        else if (pk == TY_VA_LIST && !(env.compile_flags & CF_TARGET_ARM64_DARWIN)) ptid = TID_VOIDPTR;
 
                         if ((uint32_t)np < max_lp && cur.dscr) {
                             FuncParamRec pr = {};
@@ -1891,7 +1930,11 @@ GPUCC_NOINLINE void emit_global_init(
     // Push initial item
     stk[sp++] = InitFrame{root_off, root_tid, 0u, cur.end, 0u, {0u, 0u, 0u}};
 
-    while (sp > 0) {
+    uint32_t init_guard = 0u;
+    const uint32_t init_max_iters = (cur.end > cur.pos ? (cur.end - cur.pos) : 0u) * 8u + 4096u;
+    while (sp > 0 && init_guard++ < init_max_iters) {
+        uint32_t iter_prev_pos = cur.pos;
+        int iter_prev_sp = sp;
         thread InitFrame& fr = stk[sp - 1];
         TypeRec t = env.types[fr.tid];
 
@@ -1972,9 +2015,30 @@ GPUCC_NOINLINE void emit_global_init(
         if (t.kind == TY_ARRAY) {
             if (cur.kind() == TK_LBRACK) {
                 cur.pos++;
-                int64_t idx = parse_const_expr(cur, env);
+                int64_t lo = parse_const_expr(cur, env);
+                int64_t hi = lo;
+                bool is_range = false;
+                if (cur.match(TK_ELLIPSIS)) {
+                    hi = parse_const_expr(cur, env);
+                    is_range = true;
+                }
                 if (cur.match(TK_RBRACK)) cur.match(TK_ASSIGN);
-                fr.idx = (uint32_t)(idx >= 0 ? idx : 0);
+                if (lo < 0) lo = 0;
+                if (hi < lo) hi = lo;
+                if (is_range && hi > lo) {
+                    uint32_t elem_tid = t.base;
+                    uint32_t esz = env.types[elem_tid].size;
+                    if (ty_is_scalar(env.types[elem_tid])) {
+                        GlobalInitVal rv = eval_global_scalar_init(cur, env);
+                        uint32_t max_idx = (t.is_complete && esz > 0u) ? (t.size / esz) : uint32_t(hi + 1);
+                        for (int64_t k = lo; k <= hi && uint32_t(k) < max_idx; k++) {
+                            write_data_scalar(env, fr.data_off + uint32_t(k) * esz, elem_tid, rv, target_sec);
+                        }
+                        fr.idx = uint32_t(hi + 1);
+                        continue;
+                    }
+                }
+                fr.idx = uint32_t(lo);
             }
             uint32_t elem_tid = t.base;
             uint32_t elem_off = fr.data_off + fr.idx * env.types[elem_tid].size;
@@ -1987,19 +2051,44 @@ GPUCC_NOINLINE void emit_global_init(
             uint8_t f_bo = 0u, f_bw = 0u;
             bool found = false;
             if (cur.kind() == TK_DOT && cur.kind(1u) == TK_IDENT) {
-                cur.pos++;
-                FieldRec fld = {};
-                uint32_t ex = 0u;
-                if (tu_find_field(env, cur.src, fr.tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), fld, ex)) {
-                    f_off = fr.data_off + ex + fld.offset;
-                    f_tid = fld.type_id; f_bo = fld.bit_offset; f_bw = fld.bit_width;
-                    found = true;
-                    // Update fr.idx to next field after this top-level field
-                    for (uint32_t fi = 0u; fi < t.members_count; fi++) {
-                        if (env.fields[t.members_start + fi].offset == ex + fld.offset) { fr.idx = fi + 1u; break; }
+                uint32_t cur_tid = fr.tid;
+                uint32_t cur_off = fr.data_off;
+                bool first_desig = true;
+                while (cur.pos < fr.end_pos) {
+                    if (cur.kind() == TK_DOT && cur.kind(1u) == TK_IDENT) {
+                        cur.pos++;
+                        FieldRec fld = {};
+                        uint32_t ex = 0u;
+                        if (tu_find_field(env, cur.src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), fld, ex)) {
+                            cur_off += ex + fld.offset;
+                            cur_tid = fld.type_id;
+                            f_bo = fld.bit_offset; f_bw = fld.bit_width;
+                            found = true;
+                            if (first_desig) {
+                                for (uint32_t fi = 0u; fi < t.members_count; fi++) {
+                                    if (env.fields[t.members_start + fi].offset == ex + fld.offset) { fr.idx = fi + 1u; break; }
+                                }
+                            }
+                        } else {
+                            found = false;
+                        }
+                        cur.pos++;
+                        first_desig = false;
+                    } else if (cur.kind() == TK_LBRACK && env.types[cur_tid].kind == TY_ARRAY) {
+                        cur.pos++;
+                        int64_t idx = parse_const_expr(cur, env);
+                        if (idx < 0) idx = 0;
+                        cur.match(TK_RBRACK);
+                        uint32_t et = env.types[cur_tid].base;
+                        cur_off += uint32_t(idx) * env.types[et].size;
+                        cur_tid = et;
+                        f_bo = 0u; f_bw = 0u;
+                    } else {
+                        break;
                     }
                 }
-                cur.pos++;
+                f_off = cur_off;
+                f_tid = cur_tid;
                 cur.match(TK_ASSIGN);
             } else if (fr.idx < t.members_count) {
                 FieldRec fld = env.fields[t.members_start + fr.idx++];
@@ -2037,6 +2126,9 @@ GPUCC_NOINLINE void emit_global_init(
         // Scalar wrapped in braces `{ 42 }`
         GlobalInitVal v = eval_global_scalar_init(cur, env);
         write_data_scalar(env, fr.data_off, fr.tid, v, target_sec);
+        if (cur.pos == iter_prev_pos && sp == iter_prev_sp) {
+            if (cur.pos < cur.end) cur.pos++; else sp--;
+        }
     }
 }
 
@@ -2080,6 +2172,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
         bool first_decl = true;
         bool broke_for_func = false;
         while (cur.pos < cur.end && cur.kind() != TK_SEMI && cur.kind() != TK_EOF) {
+            uint32_t d_start_pos = cur.pos;
             uint32_t name_tok = UINT32_MAX;
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags;
@@ -2234,6 +2327,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
             }
             first_decl = false;
             if (!cur.match(TK_COMMA)) break;
+            if (cur.pos == d_start_pos) { cur.pos++; break; }
         }
         if (!broke_for_func) cur.match(TK_SEMI);
         if (cur.pos == start_pos) cur.pos++;

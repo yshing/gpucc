@@ -99,6 +99,7 @@ struct X64IrRec {
     uint32_t     num_relocs;
     bool         overflow;
     uint8_t      next_seg; // 0=none, 1=%gs:, 2=%fs:
+    bool         last_cmp_fp;
 
     inline void set_next_seg(uint8_t seg) { next_seg = seg; }
 
@@ -106,6 +107,15 @@ struct X64IrRec {
         uint32_t idx = pos;
         uint8_t fl = uint8_t((next_seg & 3u) << 4);
         next_seg = 0u;
+        if (op == IR_UCOMISD || op == IR_UCOMISS) {
+            last_cmp_fp = true;
+        } else if (op == IR_SETCC || op == IR_JCC) {
+            if (last_cmp_fp) fl |= 0x08u;
+        } else if ((op >= IR_ADD_RR64 && op <= IR_CMP_RI32) ||
+                   (op >= IR_IMUL_RR64 && op <= IR_SAR_I64) ||
+                   (op >= IR_BSR32 && op <= IR_POPCNT64)) {
+            last_cmp_fp = false;
+        }
         if (pos < cap) {
             ops[pos] = IrOp{op, r1, r2, fl, aux, imm};
         } else {
@@ -398,7 +408,7 @@ GPUCC_NOINLINE void opt_regalloc_warp(
     uint32_t nsyms = env.num_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        ops[i].flags &= 0x30u;
+        ops[i].flags &= 0x38u; // preserve FP cond bit (3) and segment prefix bits (4..5)
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = uint32_t(ops[i].imm);
@@ -440,6 +450,7 @@ GPUCC_NOINLINE void opt_regalloc_warp(
         for (uint32_t i = c_s; i < c_e; i++) {
             uint8_t op = ops[i].op;
             if ((ops[i].flags & 0x30u) != 0u) continue;
+            if ((ops[i].flags & 0x08u) != 0u) continue;
             if (op != IR_PUSH && op != IR_LEA && op != IR_ADD_RI64 && op != IR_SUB_RI64 && op != IR_MOV_RR64 &&
                 op != IR_CMP_RR64 && op != IR_CMP_RR32 && op != IR_CMP_RI64 && op != IR_CMP_RI32) continue;
 
@@ -784,6 +795,7 @@ GPUCC_NOINLINE void opt_regalloc_warp(
         for (uint32_t i = c_s; i < c_e; i++) {
             uint8_t op = ops[i].op;
             if ((ops[i].flags & 0x30u) != 0u) continue;
+            if ((ops[i].flags & 0x08u) != 0u) continue;
             if (op != IR_MOV_RR64 && op != IR_MOV_RR32 && op != IR_MOVSXD_RR) continue;
 
             // 3A: Store-reload / copy-back elimination
