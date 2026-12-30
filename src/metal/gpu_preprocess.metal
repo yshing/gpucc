@@ -55,6 +55,7 @@ constant constexpr uint8_t  GAP_UNBAL_PAREN = 1u << 2;
 constant constexpr uint32_t CHK_VERBATIM    = 1u << 0;
 constant constexpr uint32_t CHK_IN_VFS      = 1u << 1;
 constant constexpr uint32_t CHK_CLEAN       = 1u << 2;
+constant constexpr uint32_t CHK_PASSTHROUGH = 1u << 3;
 
 enum VmdFlags : uint8_t {
     VMD_NONE         = 0,
@@ -4045,79 +4046,54 @@ kernel void k_pp_split_emit(
 }
 
 // ============================================================
-// Kernel 2: Pass 2 Parallel Chunk Macro Expander (TG s_bloom + Shared Pool!)
+// Kernel 2A: Cooperative Fast-Scan (128 thr/TG, 8KB s_bloom, zero-copy passthrough)
 // ============================================================
-struct PpPass2Args {
-    GpuVfs                    vfs;
-    device const PpTuMem*     d_tumems;
-    device PpChunk*           d_flat_chunks;
-    device PpWorkerScratch*   d_ws;
-    device char*              d_stage_buf;
-    device uint32_t*          d_stage_bump_16; // in 16-byte units!
-    device uint32_t*          d_next_chunk;
-    device const VfsMacroDef* d_defs;
-    device const PpParamSpan* d_params;
-    device const char*        d_vmd_text;
-    device const uint32_t*    d_num_defs;
-    uint32_t                  total_chunks;
-    uint32_t                  stage_cap_16;
-    uint32_t                  max_defs;
-    uint32_t                  _pad;
+struct PpFastScanArgs {
+    device const char*     d_vfs_data;
+    device const PpTuMem*  d_tumems;
+    device const uint32_t* d_tu_coff;
+    device PpChunk*        d_flat_chunks;
+    uint32_t               num_tus;
+    uint32_t               _pad;
 };
 
-kernel void k_pp_expand_chunks(
-    constant PpPass2Args& a [[buffer(0)]],
-    uint wid [[threadgroup_position_in_grid]])
+kernel void k_pp_fast_scan_chunks(
+    constant PpFastScanArgs& a [[buffer(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tu_id [[threadgroup_position_in_grid]])
 {
     threadgroup uint32_t s_bloom[PP_BLOOM_WORDS]; // 8 KB on-chip Bloom!
-    uint32_t cached_tu = UINT32_MAX;
+    if (tu_id >= a.num_tus) return;
 
-    device PpWorkerScratch& ws = a.d_ws[wid];
-    uint32_t nd = *a.d_num_defs;
-    if (nd > a.max_defs) nd = a.max_defs;
-    PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
+    device const PpTuMem& tm = a.d_tumems[tu_id];
+    for (uint32_t i = tid; i < PP_BLOOM_WORDS; i += 128u) {
+        s_bloom[i] = tm.bloom[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    while (true) {
-        uint32_t cid = atomicAdd(a.d_next_chunk, 1u);
-        if (cid >= a.total_chunks) break;
-
+    uint32_t base = a.d_tu_coff[tu_id];
+    uint32_t end  = a.d_tu_coff[tu_id + 1u];
+    for (uint32_t cid = base + tid; cid < end; cid += 128u) {
         PpChunk ch = a.d_flat_chunks[cid];
-        device const PpTuMem& tm = a.d_tumems[ch.tu_id];
-        if (ch.tu_id != cached_tu) {
-            for (uint32_t i = 0u; i < PP_BLOOM_WORDS; i++) s_bloom[i] = tm.bloom[i];
-            cached_tu = ch.tu_id;
-        }
-
-        device const char* src = nullptr;
         uint32_t slen = ch.gap_len;
         if (slen == 0u) {
             a.d_flat_chunks[cid].out_off = 0u;
             a.d_flat_chunks[cid].out_len = 0u;
+            a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
             continue;
         }
-        if (ch.flags & CHK_IN_VFS) {
-            if (ch.flags & CHK_CLEAN) {
-                src = a.vfs.d_data + ch.gap_off;
-            } else {
-                slen = pp_clean_gap_preserve_nl(a.vfs.d_data + ch.gap_off, ch.gap_len, ws.clean_buf, ws.clean_cap);
-                src = ws.clean_buf;
-            }
-        } else {
-            src = tm.gap_buf + ch.gap_off;
-        }
-        if (slen == 0u) {
-            a.d_flat_chunks[cid].out_off = 0u;
-            a.d_flat_chunks[cid].out_len = 0u;
-            continue;
-        }
+        bool is_vfs   = (ch.flags & CHK_IN_VFS) != 0u;
+        bool is_clean = (ch.flags & CHK_CLEAN) != 0u;
+        bool is_verb  = (ch.flags & CHK_VERBATIM) != 0u;
 
-        uint32_t elen = 0u;
-        device const char* final_ptr = src;
-        if (ch.flags & CHK_VERBATIM) {
-            elen = slen;
-            final_ptr = src;
-        } else {
-            // Fast on-chip TG Bloom-filter pre-scan: skip expansion if 0 macro hits!
+        if (is_vfs && is_clean) {
+            if (is_verb) {
+                a.d_flat_chunks[cid].out_off = ch.gap_off;
+                a.d_flat_chunks[cid].out_len = slen;
+                a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
+                continue;
+            }
+            device const char* src = a.d_vfs_data + ch.gap_off;
             bool might_expand = false;
             for (uint32_t i = 0u; i < slen; ) {
                 uchar c = (uchar)src[i];
@@ -4147,6 +4123,117 @@ kernel void k_pp_expand_chunks(
                     continue;
                 }
                 i++;
+            }
+            if (!might_expand) {
+                a.d_flat_chunks[cid].out_off = ch.gap_off;
+                a.d_flat_chunks[cid].out_len = slen;
+                a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
+                continue;
+            }
+        }
+    }
+}
+
+// ============================================================
+// Kernel 2B: High-Occupancy Chunk Macro Expander (uniform wid, staticTG=0, sequential TU locality!)
+// ============================================================
+struct PpPass2Args {
+    GpuVfs                    vfs;
+    device const PpTuMem*     d_tumems;
+    device PpChunk*           d_flat_chunks;
+    device PpWorkerScratch*   d_ws;
+    device char*              d_stage_buf;
+    device uint32_t*          d_stage_bump_16; // in 16-byte units!
+    device uint32_t*          d_next_chunk;
+    device const VfsMacroDef* d_defs;
+    device const PpParamSpan* d_params;
+    device const char*        d_vmd_text;
+    device const uint32_t*    d_num_defs;
+    uint32_t                  total_chunks;
+    uint32_t                  stage_cap_16;
+    uint32_t                  max_defs;
+    uint32_t                  _pad;
+};
+
+kernel void k_pp_expand_chunks(
+    constant PpPass2Args& a [[buffer(0)]],
+    uint wid [[threadgroup_position_in_grid]])
+{
+    device PpWorkerScratch& ws = a.d_ws[wid];
+    uint32_t nd = *a.d_num_defs;
+    if (nd > a.max_defs) nd = a.max_defs;
+    PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
+
+    while (true) {
+        uint32_t cid = atomicAdd(a.d_next_chunk, 1u);
+        if (cid >= a.total_chunks) break;
+
+        PpChunk ch = a.d_flat_chunks[cid];
+        if (ch.flags & CHK_PASSTHROUGH) continue;
+        device const PpTuMem& tm = a.d_tumems[ch.tu_id];
+
+        device const char* src = nullptr;
+        uint32_t slen = ch.gap_len;
+        if (slen == 0u) {
+            a.d_flat_chunks[cid].out_off = 0u;
+            a.d_flat_chunks[cid].out_len = 0u;
+            continue;
+        }
+        bool is_vfs   = (ch.flags & CHK_IN_VFS) != 0u;
+        bool is_clean = (ch.flags & CHK_CLEAN) != 0u;
+        if (is_vfs) {
+            if (is_clean) {
+                src = a.vfs.d_data + ch.gap_off;
+            } else {
+                slen = pp_clean_gap_preserve_nl(a.vfs.d_data + ch.gap_off, ch.gap_len, ws.clean_buf, ws.clean_cap);
+                src = ws.clean_buf;
+            }
+        } else {
+            src = tm.gap_buf + ch.gap_off;
+        }
+        if (slen == 0u) {
+            a.d_flat_chunks[cid].out_off = 0u;
+            a.d_flat_chunks[cid].out_len = 0u;
+            continue;
+        }
+
+        uint32_t elen = 0u;
+        device const char* final_ptr = src;
+        if (ch.flags & CHK_VERBATIM) {
+            elen = slen;
+            final_ptr = src;
+        } else {
+            bool might_expand = (is_vfs && is_clean);
+            if (!might_expand) {
+                for (uint32_t i = 0u; i < slen; ) {
+                    uchar c = (uchar)src[i];
+                    if (c == '"' || c == '\'') {
+                        uchar q = c; i++;
+                        while (i < slen) {
+                            if (src[i] == '\\' && i + 1u < slen) { i += 2u; continue; }
+                            if ((uchar)src[i] == q) { i++; break; }
+                            i++;
+                        }
+                        continue;
+                    }
+                    if (is_ident_start_ch(c)) {
+                        uint32_t id_s = i;
+                        uint64_t h = 14695981039346656037ull;
+                        while (i < slen && is_ident_cont_ch((uchar)src[i])) {
+                            h ^= (uchar)src[i++];
+                            h *= 1099511628211ull;
+                        }
+                        if (h == 0ull) h = 1ull;
+                        uint32_t id_l = i - id_s;
+                        if (pp_bloom_test(tm.bloom, h) ||
+                            (id_l >= 8u && src[id_s] == '_' && src[id_s + 1u] == '_')) {
+                            might_expand = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    i++;
+                }
             }
             if (!might_expand) {
                 elen = slen;
@@ -4213,6 +4300,7 @@ struct PpGatherArgs {
     device const PpChunk*  d_flat_chunks;
     device const uint32_t* d_chunk_dst_off; // prefix sum of (out_len + trailing '\0' for last chunk of TU)
     device const char*     d_stage_buf;
+    device const char*     d_vfs_data;
     device char*           d_out_src;
     device const uint32_t* d_tu_coff;
     device TuDesc*         d_tus;
@@ -4229,7 +4317,9 @@ kernel void k_pp_gather_chunks(
     PpChunk ch = a.d_flat_chunks[bid];
     uint32_t dst_off = a.d_chunk_dst_off[bid];
     uint32_t len = ch.out_len;
-    device const char* src = a.d_stage_buf + ch.out_off;
+    device const char* src = (ch.flags & CHK_PASSTHROUGH)
+        ? (a.d_vfs_data + ch.out_off)
+        : (a.d_stage_buf + ch.out_off);
     device char* dst = a.d_out_src + dst_off;
     for (uint32_t i = tid; i < len; i += 128u) {
         dst[i] = src[i];

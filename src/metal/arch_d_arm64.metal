@@ -31,9 +31,9 @@ struct ArchDParseToIrArgs {
 
 kernel void k_arch_d_arm64_parse_to_ir(
     constant ArchDParseToIrArgs& a [[buffer(0)]],
-    uint gid [[thread_position_in_grid]])
+    uint wid [[threadgroup_position_in_grid]])
 {
-    device FuncScratch* my_sc = &a.d_scratches[gid];
+    device FuncScratch* my_sc = &a.d_scratches[wid];
     while (true) {
         uint32_t slot = atomicAdd(a.d_next_job, 1u);
         if (slot >= a.num_jobs) break;

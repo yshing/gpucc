@@ -244,7 +244,42 @@ static void init_metal_once() {
     METAL_CHECK(metal_set_shader_dir(shdir.c_str()));
 }
 
-static int run_compile(const CliOpts& opt) {
+struct MetalDaemonState {
+    PersistentVfsSlab  vfs_slab;
+    DaemonVfsCache     vfs_cache;
+    DaemonVfsSnapshot  vfs_snap;
+    GpuPchContext      cached_pch;
+    uint64_t           cached_pch_sig_lo = 0;
+    uint64_t           cached_pch_sig_hi = 0;
+    bool               cached_pch_valid  = false;
+    int8_t*            d_tu_pch_id       = nullptr;
+    uint32_t           d_pch_id_cap      = 0;
+
+    int8_t* ensure_d_pch_id(uint32_t n) {
+        if (n > d_pch_id_cap) {
+            if (d_tu_pch_id) metal_free(d_tu_pch_id);
+            METAL_CHECK(metal_malloc((void**)&d_tu_pch_id, n));
+            d_pch_id_cap = n;
+        }
+        return d_tu_pch_id;
+    }
+
+    void release_all() {
+        vfs_snap.invalidate();
+        if (cached_pch_valid) {
+            gpu_release_multi_pch(cached_pch);
+            cached_pch_valid = false;
+        }
+        cached_pch_sig_lo = 0;
+        cached_pch_sig_hi = 0;
+        if (d_tu_pch_id) { metal_free(d_tu_pch_id); d_tu_pch_id = nullptr; d_pch_id_cap = 0; }
+        vfs_slab.release();
+        gpu_frontend_release_cache();
+        gpu_arch_d_release_pool();
+    }
+};
+
+static int run_compile(const CliOpts& opt, MetalDaemonState* daemon = nullptr) {
     init_metal_once();
 
     bool is_arm64_darwin = resolve_target_arm64(opt);
@@ -280,19 +315,85 @@ static int run_compile(const CliOpts& opt) {
         if (max_pchs == 0u) enable_pch = false;
     }
 
+    std::string env_key, req_key;
+    if (daemon) {
+        char cwdbuf[4096];
+        std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
+        env_key.reserve(1024);
+        env_key.append(cwd); env_key.push_back('\0');
+        env_key.append(std::to_string(compile_flags)); env_key.push_back('\0');
+        env_key.push_back(opt.is_c11 ? '1' : '0');
+        env_key.push_back(opt.nostdinc ? '1' : '0');
+        env_key.push_back('\0');
+        env_key.append(opt.builtin_inc); env_key.push_back('\0');
+        for (const auto& s : opt.inc_dirs)       { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& s : opt.defines)        { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
+
+        req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
+        req_key.append(env_key);
+        req_key.push_back(enable_pch ? 'P' : 'N');
+        req_key.push_back(getenv("GPUCC_NO_COMP_PCH") ? 'S' : 'C');
+        req_key.append(std::to_string(max_pchs)); req_key.push_back('\0');
+        for (const auto& s : opt.inputs) { req_key.append(s); req_key.push_back('\0'); }
+    }
+
     auto t0 = std::chrono::high_resolution_clock::now();
     HostVfsBuilder vfs_b;
     MultiPchPlan pch_plan;
-    std::vector<int32_t> tu_fids = vfs_b.build_host(
-        opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
-        opt.force_includes, opt.nostdinc, compile_flags, opt.is_c11,
-        enable_pch ? &pch_plan : nullptr, max_pchs, nullptr);
-    if (had_prev_sysroot) setenv("GPUCC_SYSROOT", prev_sysroot.c_str(), 1);
-    else unsetenv("GPUCC_SYSROOT");
-    if (tu_fids.empty() && !opt.inputs.empty()) return 1;
-
+    std::vector<int32_t> tu_fids;
     GpuVfs vfs{};
-    vfs_b.upload_to_gpu(vfs, nullptr);
+    bool vfs_tier1_hit = false;
+    uint64_t cur_pch_sig_lo = 0, cur_pch_sig_hi = 0;
+    bool have_tracking = false;
+    std::vector<VfsTrackedFile> tracked_files;
+    std::vector<VfsTrackedDir>  tracked_dirs;
+
+    if (daemon && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
+        daemon->vfs_snap.validate_disk_unchanged())
+    {
+        vfs_tier1_hit  = true;
+        vfs            = daemon->vfs_snap.cached_vfs;
+        tu_fids        = daemon->vfs_snap.cached_tu_fids;
+        pch_plan       = daemon->vfs_snap.cached_pch_plan;
+        cur_pch_sig_lo = daemon->vfs_snap.pch_sig_lo;
+        cur_pch_sig_hi = daemon->vfs_snap.pch_sig_hi;
+        if (had_prev_sysroot) setenv("GPUCC_SYSROOT", prev_sysroot.c_str(), 1);
+        else unsetenv("GPUCC_SYSROOT");
+        if (getenv("GPUCC_TRACE")) {
+            fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
+                    daemon->vfs_snap.tracked_files.size(), daemon->vfs_snap.tracked_dirs.size());
+            fflush(stderr);
+        }
+    } else {
+        if (daemon) daemon->vfs_snap.invalidate();
+        tu_fids = vfs_b.build_host(
+            opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
+            opt.force_includes, opt.nostdinc, compile_flags, opt.is_c11,
+            enable_pch ? &pch_plan : nullptr, max_pchs,
+            daemon ? &daemon->vfs_cache : nullptr);
+        if (had_prev_sysroot) setenv("GPUCC_SYSROOT", prev_sysroot.c_str(), 1);
+        else unsetenv("GPUCC_SYSROOT");
+        if (tu_fids.empty() && !opt.inputs.empty()) return 1;
+
+        if (daemon) {
+            gpu_frontend_invalidate_pp_cache();
+            have_tracking = vfs_b.collect_tracking_and_pch_sig(
+                env_key, pch_plan, tracked_files, tracked_dirs, cur_pch_sig_lo, cur_pch_sig_hi);
+        }
+        vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+        if (daemon && have_tracking) {
+            daemon->vfs_snap.req_key        = req_key;
+            daemon->vfs_snap.tracked_files  = std::move(tracked_files);
+            daemon->vfs_snap.tracked_dirs   = std::move(tracked_dirs);
+            daemon->vfs_snap.cached_vfs     = vfs;
+            daemon->vfs_snap.cached_tu_fids = tu_fids;
+            daemon->vfs_snap.cached_pch_plan = pch_plan;
+            daemon->vfs_snap.pch_sig_lo     = cur_pch_sig_lo;
+            daemon->vfs_snap.pch_sig_hi     = cur_pch_sig_hi;
+            daemon->vfs_snap.valid          = true;
+        }
+    }
     prof.host_vfs_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
     uint32_t num_tus = (uint32_t)tu_fids.size();
@@ -301,8 +402,41 @@ static int run_compile(const CliOpts& opt) {
     const GpuPchContext* active_pch = nullptr;
     double pch_build_ms = 0.0;
     if (enable_pch && !pch_plan.synth_fids.empty()) {
-        gpu_build_multi_pch(vfs, pch_plan.synth_fids, compile_flags, local_pch_ctx, pch_build_ms);
-        if (local_pch_ctx.num_pchs > 0u) active_pch = &local_pch_ctx;
+        if (daemon && (vfs_tier1_hit || have_tracking)) {
+            bool pch_sig_match = daemon->cached_pch_valid &&
+                                 daemon->cached_pch.num_pchs == pch_plan.synth_fids.size() &&
+                                 daemon->cached_pch_sig_lo == cur_pch_sig_lo &&
+                                 daemon->cached_pch_sig_hi == cur_pch_sig_hi;
+            if (vfs_tier1_hit && pch_sig_match) {
+                active_pch = &daemon->cached_pch;
+                pch_build_ms = 0.0;
+                if (getenv("GPUCC_TRACE")) {
+                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n", active_pch->num_pchs);
+                    fflush(stderr);
+                }
+            } else if (pch_sig_match) {
+                gpu_pp_refresh_pch_states(vfs, pch_plan.synth_fids, pch_build_ms);
+                active_pch = &daemon->cached_pch;
+                if (getenv("GPUCC_TRACE")) {
+                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-2 VRAM PCH cache HIT (%u PCHs, refresh=%.2fms!)\n",
+                            active_pch->num_pchs, pch_build_ms);
+                    fflush(stderr);
+                }
+            } else {
+                if (daemon->cached_pch_valid) {
+                    gpu_release_multi_pch(daemon->cached_pch);
+                    daemon->cached_pch_valid = false;
+                }
+                gpu_build_multi_pch(vfs, pch_plan.synth_fids, compile_flags, daemon->cached_pch, pch_build_ms);
+                daemon->cached_pch_sig_lo = cur_pch_sig_lo;
+                daemon->cached_pch_sig_hi = cur_pch_sig_hi;
+                daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0u);
+                if (daemon->cached_pch_valid) active_pch = &daemon->cached_pch;
+            }
+        } else {
+            gpu_build_multi_pch(vfs, pch_plan.synth_fids, compile_flags, local_pch_ctx, pch_build_ms);
+            if (local_pch_ctx.num_pchs > 0u) active_pch = &local_pch_ctx;
+        }
     }
 
     // Ensure output directory exists once before wave loop
@@ -330,7 +464,9 @@ static int run_compile(const CliOpts& opt) {
 
     int8_t* d_tu_pch_id = nullptr;
     if (active_pch) {
-        METAL_CHECK(metal_malloc((void**)&d_tu_pch_id, std::min(wave_sz, num_tus)));
+        uint32_t pid_n = std::min(wave_sz, num_tus);
+        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(pid_n);
+        else METAL_CHECK(metal_malloc((void**)&d_tu_pch_id, pid_n));
     }
 
     for (uint32_t w_start = 0; w_start < num_tus; w_start += wave_sz) {
@@ -416,10 +552,12 @@ static int run_compile(const CliOpts& opt) {
     }
 
     uint32_t npchs = active_pch ? active_pch->num_pchs : 0u;
-    if (d_tu_pch_id) metal_free(d_tu_pch_id);
-    if (local_pch_ctx.num_pchs > 0u) gpu_release_multi_pch(local_pch_ctx);
-    gpu_frontend_invalidate_pp_cache();
-    HostVfsBuilder::free_gpu(vfs);
+    if (!daemon) {
+        if (d_tu_pch_id) metal_free(d_tu_pch_id);
+        if (local_pch_ctx.num_pchs > 0u) gpu_release_multi_pch(local_pch_ctx);
+        gpu_frontend_invalidate_pp_cache();
+        HostVfsBuilder::free_gpu(vfs);
+    }
 
     double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - wall_t0).count();
     prof.total_wall_ms = wall_ms;
@@ -464,10 +602,10 @@ static int run_compile(const CliOpts& opt) {
     return 0;
 }
 
-static int run_compile_and_link(const CliOpts& opt) {
+static int run_compile_and_link(const CliOpts& opt, MetalDaemonState* daemon = nullptr) {
     bool auto_link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
                      !has_suffix(opt.out_file, ".o");
-    if (!auto_link) return run_compile(opt);
+    if (!auto_link) return run_compile(opt, daemon);
 
     std::string tmp_dir = "/tmp/gpucc_link_" + std::to_string(::getpid());
     std::error_code ec;
@@ -478,7 +616,7 @@ static int run_compile_and_link(const CliOpts& opt) {
     comp_opt.out_file.clear();
     comp_opt.out_dir = tmp_dir;
 
-    int rc = run_compile(comp_opt);
+    int rc = run_compile(comp_opt, daemon);
     if (rc == 0) {
         std::unordered_map<std::string, int> stem_counts;
         for (const auto& p : comp_opt.inputs) stem_counts[fast_stem(p)]++;
@@ -650,8 +788,11 @@ static int run_daemon_server(const std::string& sock_path) {
     int tf_err = make_unlinked_tmpfd("/tmp/gpucc_dm_err_XXXXXX");
 
     static const char* ENV_KEYS[] = {
-        "GPUCC_SYSROOT", "GPUCC_LINKER", "GPUCC_SHADER_DIR", "GPUCC_INCLUDE_DIR", "GPUCC_TRACE"
+        "GPUCC_SYSROOT", "GPUCC_LINKER", "GPUCC_SHADER_DIR", "GPUCC_INCLUDE_DIR", "GPUCC_TRACE",
+        "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH"
     };
+
+    MetalDaemonState daemon;
 
     while (true) {
         int cfd = ::accept(srv, nullptr, nullptr);
@@ -659,6 +800,7 @@ static int run_daemon_server(const std::string& sock_path) {
         uint32_t magic = 0, cmd = 0;
         if (!r_u32(cfd, magic) || magic != DAEMON_MAGIC || !r_u32(cfd, cmd)) { ::close(cfd); continue; }
         if (cmd == DCMD_STOP) {
+            daemon.release_all();
             std::vector<uint8_t> resp; w_u32(resp, 0); w_str(resp, ""); w_str(resp, "");
             write_all_fd(cfd, resp.data(), resp.size());
             ::close(cfd); break;
@@ -691,7 +833,7 @@ static int run_daemon_server(const std::string& sock_path) {
             print_usage(opt.show_help ? stdout : stderr);
             rc = opt.show_help ? 0 : 1;
         } else {
-            rc = run_compile_and_link(opt);
+            rc = run_compile_and_link(opt, &daemon);
         }
 
         fflush(stdout); fflush(stderr);

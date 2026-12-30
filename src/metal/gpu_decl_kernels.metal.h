@@ -943,8 +943,42 @@ struct ClonePchEnvsArgs {
     uint32_t               _pad;
 };
 
-static inline void block_zero_u8(device uint8_t* dst, size_t off, size_t end, uint32_t tid, uint32_t bsz) {
-    for (size_t p = off + tid; p < end; p += bsz) dst[p] = 0u;
+static inline void block_zero_u128(device uint8_t* dst, size_t off, size_t end, uint32_t tid, uint32_t bsz) {
+    if (off >= end) return;
+    uintptr_t addr0 = (uintptr_t)(dst + off);
+    size_t head = (16u - (addr0 & 15u)) & 15u;
+    size_t p_vec = off + head;
+    if (p_vec > end) p_vec = end;
+    for (size_t p = off + tid; p < p_vec; p += bsz) dst[p] = 0u;
+    size_t rem = end - p_vec;
+    size_t n16 = rem >> 4;
+    device uint4* vdst = (device uint4*)(dst + p_vec);
+    uint4 z = uint4(0u, 0u, 0u, 0u);
+    for (size_t i = tid; i < n16; i += bsz) vdst[i] = z;
+    size_t tail = p_vec + (n16 << 4);
+    for (size_t p = tail + tid; p < end; p += bsz) dst[p] = 0u;
+}
+
+static inline void block_copy_u128(device uint8_t* dst, device const uint8_t* src, size_t nbytes, uint32_t tid, uint32_t bsz) {
+    if (nbytes == 0u) return;
+    uintptr_t align = ((uintptr_t)dst) | ((uintptr_t)src);
+    if ((align & 15u) == 0u) {
+        size_t n16 = nbytes >> 4;
+        device uint4* vdst = (device uint4*)dst;
+        device const uint4* vsrc = (device const uint4*)src;
+        for (size_t i = tid; i < n16; i += bsz) vdst[i] = vsrc[i];
+        size_t tail = n16 << 4;
+        for (size_t p = tail + tid; p < nbytes; p += bsz) dst[p] = src[p];
+    } else if ((align & 3u) == 0u) {
+        size_t n4 = nbytes >> 2;
+        device uint32_t* wdst = (device uint32_t*)dst;
+        device const uint32_t* wsrc = (device const uint32_t*)src;
+        for (size_t i = tid; i < n4; i += bsz) wdst[i] = wsrc[i];
+        size_t tail = n4 << 2;
+        for (size_t p = tail + tid; p < nbytes; p += bsz) dst[p] = src[p];
+    } else {
+        for (size_t p = tid; p < nbytes; p += bsz) dst[p] = src[p];
+    }
 }
 
 kernel void k_clone_pch_envs(
@@ -958,12 +992,16 @@ kernel void k_clone_pch_envs(
     device TuEnv& dst = a.d_envs[tu];
 
     if (pid < 0) {
-        for (uint32_t i = tid; i < TU_SYM_HASH_CAP; i += bsz) {
-            dst.sym_hash[i] = -1;
-            dst.tag_hash[i] = -1;
+        int4 neg1 = int4(-1, -1, -1, -1);
+        uint32_t nh4 = TU_SYM_HASH_CAP >> 2;
+        device int4* dsh4 = (device int4*)dst.sym_hash;
+        device int4* dth4 = (device int4*)dst.tag_hash;
+        for (uint32_t i = tid; i < nh4; i += bsz) {
+            dsh4[i] = neg1;
+            dth4[i] = neg1;
         }
-        block_zero_u8((device uint8_t*)dst.syms, 0u, (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
-        block_zero_u8(dst.data, 0u, (size_t)dst.data_cap, tid, bsz);
+        block_zero_u128((device uint8_t*)dst.syms, 0u, (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
+        block_zero_u128(dst.data, 0u, (size_t)dst.data_cap, tid, bsz);
         if (tid == 0u) a.d_tu_func_counts[tu] = 0u;
         return;
     }
@@ -973,32 +1011,30 @@ kernel void k_clone_pch_envs(
     uint32_t nf = (src.num_fields < dst.max_fields) ? src.num_fields : dst.max_fields;
     uint32_t np = (src.num_params < dst.max_params) ? src.num_params : dst.max_params;
     uint32_t ns = (src.num_syms   < dst.max_syms)   ? src.num_syms   : dst.max_syms;
-    for (uint32_t i = tid; i < nt; i += bsz) dst.types[i]  = src.types[i];
-    for (uint32_t i = tid; i < nf; i += bsz) dst.fields[i] = src.fields[i];
-    for (uint32_t i = tid; i < np; i += bsz) dst.params[i] = src.params[i];
-    for (uint32_t i = tid; i < ns; i += bsz) dst.syms[i]   = src.syms[i];
-    block_zero_u8((device uint8_t*)dst.syms, (size_t)ns * sizeof(SymRec), (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
+    block_copy_u128((device uint8_t*)dst.types,  (device const uint8_t*)src.types,  (size_t)nt * sizeof(TypeRec),      tid, bsz);
+    block_copy_u128((device uint8_t*)dst.fields, (device const uint8_t*)src.fields, (size_t)nf * sizeof(FieldRec),     tid, bsz);
+    block_copy_u128((device uint8_t*)dst.params, (device const uint8_t*)src.params, (size_t)np * sizeof(FuncParamRec), tid, bsz);
+    block_copy_u128((device uint8_t*)dst.syms,   (device const uint8_t*)src.syms,   (size_t)ns * sizeof(SymRec),       tid, bsz);
+    block_zero_u128((device uint8_t*)dst.syms,   (size_t)ns * sizeof(SymRec), (size_t)dst.max_syms * sizeof(SymRec),   tid, bsz);
 
-    for (uint32_t i = tid; i < TU_SYM_HASH_CAP; i += bsz) {
-        dst.sym_hash[i] = src.sym_hash[i];
-        dst.tag_hash[i] = src.tag_hash[i];
-    }
+    block_copy_u128((device uint8_t*)dst.sym_hash, (device const uint8_t*)src.sym_hash, (size_t)TU_SYM_HASH_CAP * sizeof(int32_t), tid, bsz);
+    block_copy_u128((device uint8_t*)dst.tag_hash, (device const uint8_t*)src.tag_hash, (size_t)TU_SYM_HASH_CAP * sizeof(int32_t), tid, bsz);
 
     uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
-    for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
+    block_copy_u128(dst.rodata, src.rodata, (size_t)rsz, tid, bsz);
     uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
-    for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
-    block_zero_u8(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
+    block_copy_u128(dst.data, src.data, (size_t)dsz, tid, bsz);
+    block_zero_u128(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
     uint32_t ndr = (src.num_data_relocs <= dst.max_data_relocs) ? src.num_data_relocs : dst.max_data_relocs;
-    for (uint32_t i = tid; i < ndr; i += bsz) dst.data_relocs[i] = src.data_relocs[i];
+    block_copy_u128((device uint8_t*)dst.data_relocs, (device const uint8_t*)src.data_relocs, (size_t)ndr * sizeof(RelocRec), tid, bsz);
     uint32_t ssz = (src.synth_used <= dst.synth_cap) ? src.synth_used : dst.synth_cap;
-    for (uint32_t i = tid; i < ssz; i += bsz) dst.synth_names[i] = src.synth_names[i];
+    block_copy_u128((device uint8_t*)dst.synth_names, (device const uint8_t*)src.synth_names, (size_t)ssz, tid, bsz);
     uint32_t ncs = (src.num_custom_secs <= dst.max_custom_secs) ? src.num_custom_secs : dst.max_custom_secs;
     for (uint32_t i = tid; i < ncs; i += bsz) dst.custom_secs[i] = src.custom_secs[i];
     uint32_t ncd = (src.num_cdata_items <= dst.max_cdata_items) ? src.num_cdata_items : dst.max_cdata_items;
     for (uint32_t i = tid; i < ncd; i += bsz) dst.cdata_items[i] = src.cdata_items[i];
     uint32_t asz = (src.asm_text_used <= dst.asm_text_cap) ? src.asm_text_used : dst.asm_text_cap;
-    for (uint32_t i = tid; i < asz; i += bsz) dst.asm_text[i] = src.asm_text[i];
+    block_copy_u128((device uint8_t*)dst.asm_text, (device const uint8_t*)src.asm_text, (size_t)asz, tid, bsz);
 
     uint32_t nj = a.d_pch_fcnt[(uint32_t)pid];
     if (nj > a.max_jobs_per_tu) nj = a.max_jobs_per_tu;
