@@ -1,8 +1,12 @@
 #pragma once
 #include "common.cuh"
+#ifdef GPUCC_METAL
+#include "metal_ir_host_defs.hpp"
+#else
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_ir.cuh"
+#endif
 #include "host_mini_x86_asm.hpp"
 #include <string>
 #include <vector>
@@ -312,11 +316,23 @@ static inline void emit_ir_func_body(
                 break;
             case IR_JMP: {
                 uint32_t tgt = (uint32_t)o.imm;
-                out.append("\tjmp .Lir_", 10); app_u64(out, sym_id); out.push_back('_');
-                if (tgt < n) app_u64(out, tgt); else out.append("end", 3);
-                out.push_back('\n');
+                if (o.r1 != 0) {
+                    // Fixed 5-byte jump-table slot (must NOT shrink to rel8!)
+                    out.append("\t.byte 0xe9\n\t.long .Lir_", 24); app_u64(out, sym_id); out.push_back('_');
+                    if (tgt < n) app_u64(out, tgt); else out.append("end", 3);
+                    out.append(" - . - 4\n", 9);
+                } else {
+                    out.append("\tjmp .Lir_", 10); app_u64(out, sym_id); out.push_back('_');
+                    if (tgt < n) app_u64(out, tgt); else out.append("end", 3);
+                    out.push_back('\n');
+                }
                 break;
             }
+#ifdef GPUCC_METAL
+            case IR_JT_BR:
+                out.append("\tleaq 9(%rip), %rcx\n\tleaq (%rcx,%rax,4), %rcx\n\taddq %rax, %rcx\n\tjmp *%rcx\n", 74);
+                break;
+#endif
             case IR_JCC: {
                 uint32_t tgt = (uint32_t)o.imm;
                 out.append("\tj", 2); out.append(cc_name(o.r1)); out.append(" .Lir_", 6); app_u64(out, sym_id); out.push_back('_');
@@ -466,6 +482,7 @@ static inline std::string serialize_mini_tu_to_gas(const MiniGasWavePack& pack, 
     return out;
 }
 
+#ifndef GPUCC_METAL
 // ============================================================
 // Mode 2: Full-TU GAS Fallback (ONLY for the <1% TUs with arbitrary file-scope asm)
 // ============================================================
@@ -748,6 +765,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
     out.append("\t.section .note.GNU-stack,\"\",@progbits\n");
     return out;
 }
+#endif // !GPUCC_METAL
 
 // Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
@@ -757,7 +775,11 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
 
     char opath[128];
+#ifdef __APPLE__
+    snprintf(opath, sizeof(opath), "/tmp/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
+#else
     snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
+#endif
 
     if (keep_s) {
         char spath[128];
@@ -767,7 +789,13 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     }
 
     int pfd[2];
+#ifdef __APPLE__
+    if (pipe(pfd) != 0) return false;
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#else
     if (pipe2(pfd, O_CLOEXEC) != 0) return false;
+#endif
 
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
@@ -775,9 +803,16 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
     posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
+#ifdef __APPLE__
+    char* argv[] = { (char*)"clang", (char*)"-target", (char*)"x86_64-linux-gnu",
+                     (char*)"-c", (char*)"-x", (char*)"assembler", (char*)"-", (char*)"-o", opath, nullptr };
+    pid_t cpid = -1;
+    int rc = posix_spawn(&cpid, "/usr/bin/clang", &fa, nullptr, argv, environ);
+#else
     char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
     pid_t cpid = -1;
     int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
+#endif
     posix_spawn_file_actions_destroy(&fa);
     close(pfd[0]);
 
@@ -831,6 +866,9 @@ static inline bool can_assemble_mini_func_inproc(const MiniGasWavePack& pack, co
     const size_t asz = pack.asms.size();
     const IrOp* ops = pack.ops.data() + fd.op_off;
     for (uint32_t i = 0; i < fd.op_len; i++) {
+#ifdef GPUCC_METAL
+        if (ops[i].op == IR_JT_BR) return false;
+#endif
         if (ops[i].op == IR_INLINE_ASM) {
             uint32_t aoff = (uint32_t)(ops[i].imm & 0xFFFFFFFFULL);
             uint32_t alen = (uint32_t)(ops[i].imm >> 32);

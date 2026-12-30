@@ -125,6 +125,7 @@ enum VmFrameKind : uint8_t {
     VM_CALL       = 20,
     VM_STMT_EXPR  = 21,
     VM_BUILTIN    = 22,
+    VM_ASM        = 23,
 };
 
 struct FuncVmFrame {
@@ -139,6 +140,54 @@ struct FuncVmFrame {
     int32_t  i0;
     int32_t  i1;
     ExprVal  ev;
+};
+
+constant constexpr uint32_t FC_MAX_ASM_OPS = 24u;
+
+struct AsmOp {
+    uint64_t name_hash;
+    uint32_t name_off, name_len;
+    uint32_t expr_s, expr_e;
+    uint32_t expr_tid;
+    uint32_t sym_id;
+    int64_t  imm_val;
+    int32_t  addr_slot;
+    int32_t  val_slot;
+    uint32_t lbl_off, lbl_len;
+    uint8_t  kind;          // 0=reg, 1=mem_reg, 2=mem_sym, 3=imm_const, 4=imm_sym, 5=cc_flag, 6=goto_lbl, 7=rodata_str
+    uint8_t  reg;
+    uint8_t  size_bytes;
+    uint8_t  is_output;
+    uint8_t  addr_space;
+    uint8_t  is_rw;
+    uint8_t  is_early;
+    uint8_t  cc_code;
+    uint8_t  allow_reg;
+    uint8_t  allow_mem;
+    uint8_t  allow_imm;
+    uint8_t  want_qreg;
+    uint8_t  is_reg_var;
+    int8_t   fixed_reg;
+    int8_t   tied_to;
+    uint8_t  pad0;
+};
+
+struct AsmScratch {
+    AsmOp    ops[FC_MAX_ASM_OPS];
+    char     tpl[4096];
+    char     inst[8192];
+    uint32_t tpl_tok_s;
+    uint32_t tpl_tok_e;
+    uint32_t saved_end;
+    uint32_t after_semi;
+    uint32_t clobber_mask;
+    uint32_t used_regs;
+    int32_t  n_ops;
+    int32_t  n_outputs;
+    int32_t  cur_op;
+    int32_t  csave_slot[5];
+    uint8_t  is_goto;
+    uint8_t  pad[3];
 };
 
 struct FuncScratch {
@@ -161,6 +210,7 @@ struct FuncScratch {
     ExprVal           val_stack[FC_MAX_VALS];
     CallState         call_stack[FC_MAX_CALLS];
     DeclScratch       dscr;
+    AsmScratch        asm_st;
 };
 
 constant constexpr uint32_t PAR_MAX_FUNCS           = 64u;
@@ -402,6 +452,8 @@ struct FuncCompilerT {
     uint32_t cur_inline_id;
     uint32_t sizeof_depth;
     int32_t  err_code;
+    uint32_t asm_seq;
+    bool     has_inline_asm;
 
     uint32_t vm_sp;
     uint32_t val_sp;
@@ -1878,10 +1930,14 @@ struct FuncCompilerT {
                     cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); break;
                 }
                 if (k == TK_ASM) {
-                    cur.pos++;
-                    while (cur.kind() == TK_VOLATILE || cur.kind() == TK_CONST || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO) cur.pos++;
-                    if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-                    cur.match(TK_SEMI);
+                    if (!IsArm64Darwin) {
+                        vm_push(FuncVmFrame{VM_ASM, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    } else {
+                        cur.pos++;
+                        while (cur.kind() == TK_VOLATILE || cur.kind() == TK_CONST || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO) cur.pos++;
+                        if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                        cur.match(TK_SEMI);
+                    }
                     break;
                 }
                 if (try_parse_pragma_pack(cur, *env)) break;
@@ -1899,6 +1955,7 @@ struct FuncCompilerT {
                     if (num_labels < FC_MAX_LABELS) {
                         sc->labels[num_labels++] = LabelRec{cur.tok_val(), cur.tok_off(), cur.tok_len(), a.pos, cur_inline_id};
                     }
+                    a.clabel(cur.tok_off(), cur.tok_len(), cur_inline_id);
                     cur.pos += 2u;
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     break;
@@ -4390,6 +4447,832 @@ struct FuncCompilerT {
         } break; }
     }
 
+    // ---- GNU Extended Inline Assembly (Zero-Recursion Continuation-VM) ----
+    GPUCC_NOINLINE uint32_t decode_asm_strs(thread uint32_t& pos, uint32_t end, device char* dst, uint32_t cap) const {
+        uint32_t out = 0u;
+        while (pos < end && cur.kinds[pos] == TK_STR) {
+            device const char* s = cur.src + cur.offs[pos];
+            uint32_t l = cur.lens[pos];
+            uint32_t i = (cur.ts->d_flags[pos] & TF_WIDE) ? 2u : 1u;
+            uint32_t e = (l > 0u) ? (l - 1u) : 0u;
+            while (i < e && out < cap) {
+                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (int)(uchar)s[i++];
+                dst[out++] = (char)ch;
+            }
+            pos++;
+        }
+        if (out < cap) dst[out] = '\0';
+        return out;
+    }
+
+    inline bool asm_streq_cstr(device const char* s, uint32_t l, constant const char* lit) const {
+        uint32_t i = 0u;
+        while (lit[i] != '\0') {
+            if (i >= l || s[i] != lit[i]) return false;
+            i++;
+        }
+        return i == l;
+    }
+
+    inline uint8_t parse_asm_cc_str(device const char* s, uint32_t l) const {
+        if (asm_streq_cstr(s, l, "e") || asm_streq_cstr(s, l, "z")) return CC_E;
+        if (asm_streq_cstr(s, l, "ne") || asm_streq_cstr(s, l, "nz")) return CC_NE;
+        if (asm_streq_cstr(s, l, "c") || asm_streq_cstr(s, l, "b") || asm_streq_cstr(s, l, "nae")) return CC_B;
+        if (asm_streq_cstr(s, l, "nc") || asm_streq_cstr(s, l, "nb") || asm_streq_cstr(s, l, "ae")) return CC_AE;
+        if (asm_streq_cstr(s, l, "a") || asm_streq_cstr(s, l, "nbe")) return CC_A;
+        if (asm_streq_cstr(s, l, "be") || asm_streq_cstr(s, l, "na")) return CC_BE;
+        if (asm_streq_cstr(s, l, "s")) return CC_S;
+        if (asm_streq_cstr(s, l, "ns")) return CC_NS;
+        if (asm_streq_cstr(s, l, "o")) return CC_O;
+        if (asm_streq_cstr(s, l, "no")) return CC_NO;
+        if (asm_streq_cstr(s, l, "p") || asm_streq_cstr(s, l, "pe")) return CC_P;
+        if (asm_streq_cstr(s, l, "np") || asm_streq_cstr(s, l, "po")) return CC_NP;
+        if (asm_streq_cstr(s, l, "l") || asm_streq_cstr(s, l, "nge")) return CC_L;
+        if (asm_streq_cstr(s, l, "ge") || asm_streq_cstr(s, l, "nl")) return CC_GE;
+        if (asm_streq_cstr(s, l, "le") || asm_streq_cstr(s, l, "ng")) return CC_LE;
+        if (asm_streq_cstr(s, l, "g") || asm_streq_cstr(s, l, "nle")) return CC_G;
+        return CC_E;
+    }
+
+    GPUCC_NOINLINE bool is_range_pure_const(uint32_t es, uint32_t ee, thread int64_t& out_val) const {
+        if (es >= ee) return false;
+        for (uint32_t p = es; p < ee; p++) {
+            uint8_t k = cur.kinds[p];
+            if (k == TK_IDENT) {
+                int32_t li = find_local(cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
+                if (li >= 0 && sc->locals[li].kind == 2u) continue;
+                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
+                if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) continue;
+                return false;
+            }
+            if (k == TK_STR || k == TK_FLOAT || k == TK_COMMA || k == TK_ASSIGN ||
+                k == TK_INC || k == TK_DEC || k == TK_LBRACE || k == TK_RBRACE || k == TK_SEMI) return false;
+        }
+        TokCursor ec = make_cursor(cur.ts, es, ee, cur.dscr);
+        LocalTypedefTable lt = get_ltabs();
+        int64_t v = eval_const_expr_lt(ec, *env, &lt);
+        if (ec.pos == ee) { out_val = v; return true; }
+        return false;
+    }
+
+    GPUCC_NOINLINE bool try_extract_global_sym_expr(
+        uint32_t es, uint32_t ee, bool allow_deref, thread uint32_t& out_sid, thread int64_t& out_add)
+    {
+        uint32_t p = es, e = ee;
+        out_add = 0;
+        if (p >= e) return false;
+        bool had_outer_amp = false;
+        while (p < e && cur.kinds[p] == TK_LPAREN && e > p + 1u && cur.kinds[e - 1u] == TK_RPAREN) {
+            int d = 0; bool encloses = true;
+            for (uint32_t k = p; k < e - 1u; k++) {
+                if (cur.kinds[k] == TK_LPAREN) d++;
+                else if (cur.kinds[k] == TK_RPAREN) { d--; if (d == 0) { encloses = false; break; } }
+            }
+            if (encloses) { p++; e--; } else break;
+        }
+        if (p < e && cur.kinds[p] == TK_AMP) { had_outer_amp = true; p++; }
+        int64_t trail_brack_idx = 0;
+        bool has_trail_brack = false;
+        if (had_outer_amp && e > p + 2u && cur.kinds[e - 1u] == TK_RBRACK) {
+            int bd = 1;
+            uint32_t lb = e - 2u;
+            while (lb > p && bd > 0) {
+                if (cur.kinds[lb] == TK_RBRACK) bd++;
+                else if (cur.kinds[lb] == TK_LBRACK) { bd--; if (bd == 0) break; }
+                lb--;
+            }
+            if (bd == 0 && cur.kinds[lb] == TK_LBRACK && is_range_pure_const(lb + 1u, e - 1u, trail_brack_idx)) {
+                has_trail_brack = true;
+                e = lb;
+            }
+        }
+        uint32_t cast_elem_sz = 0u;
+        bool stripped = true;
+        while (stripped && p < e) {
+            stripped = false;
+            while (p < e && cur.kinds[p] == TK_LPAREN && e > p + 1u && cur.kinds[e - 1u] == TK_RPAREN) {
+                int d = 0; bool encloses = true;
+                for (uint32_t k = p; k < e - 1u; k++) {
+                    if (cur.kinds[k] == TK_LPAREN) d++;
+                    else if (cur.kinds[k] == TK_RPAREN) { d--; if (d == 0) { encloses = false; break; } }
+                }
+                if (encloses) { p++; e--; stripped = true; } else break;
+            }
+            if ((allow_deref || had_outer_amp) && p < e && cur.kinds[p] == TK_STAR) { p++; stripped = true; continue; }
+            if (p < e && cur.kinds[p] == TK_AMP) { had_outer_amp = true; p++; stripped = true; continue; }
+            if (p < e && cur.kinds[p] == TK_LPAREN) {
+                TokCursor pr = make_cursor(cur.ts, p + 1u, e, cur.dscr);
+                LocalTypedefTable lt = get_ltabs();
+                if (fc_is_type_name_start(pr, *env, &lt)) {
+                    uint32_t ctid = fc_parse_type_name(pr, *env, &lt);
+                    if (pr.match(TK_RPAREN) && pr.pos < e) {
+                        if (cast_elem_sz == 0u && env->types[ctid].kind == TY_PTR) {
+                            cast_elem_sz = env->types[env->types[ctid].base].size;
+                            if (cast_elem_sz == 0u) cast_elem_sz = 1u;
+                        }
+                        p = pr.pos;
+                        stripped = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (p < e && cur.kinds[p] == TK_IDENT) {
+            uint64_t h = cur.vals[p];
+            device const char* nm = cur.src + cur.offs[p];
+            uint32_t nl = cur.lens[p];
+            int32_t li = find_local(h, nm, nl);
+            int32_t sid = -1;
+            bool from_known_ptr = false;
+            if (li >= 0) {
+                if (sc->locals[li].kind == 0u && sc->locals[li].known_kind == 2u) {
+                    sid = sc->locals[li].known_sym_id;
+                    out_add += sc->locals[li].enum_val;
+                    from_known_ptr = true;
+                } else if (sc->locals[li].kind == 1u) {
+                    sid = sc->locals[li].rbp_off;
+                } else {
+                    return false;
+                }
+            } else {
+                sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+            }
+            if (sid >= 0 && (env->syms[sid].kind == SYM_VAR || env->syms[sid].kind == SYM_FUNC)) {
+                uint32_t ctid = env->syms[sid].type_id;
+                p++;
+                while (p < e) {
+                    if (cur.kinds[p] == TK_DOT && p + 1u < e && cur.kinds[p + 1u] == TK_IDENT) {
+                        FieldRec f = {}; uint32_t ex = 0u;
+                        if (tu_find_field(*env, cur.src, ctid, cur.vals[p + 1u], cur.src + cur.offs[p + 1u], cur.lens[p + 1u], f, ex)) {
+                            out_add += (int64_t)(f.offset + ex);
+                            ctid = f.type_id;
+                        }
+                        p += 2u;
+                    } else if (cur.kinds[p] == TK_LBRACK) {
+                        uint32_t rb = p + 1u; int bd = 1;
+                        while (rb < e && bd > 0) { if (cur.kinds[rb] == TK_LBRACK) bd++; else if (cur.kinds[rb] == TK_RBRACK) bd--; rb++; }
+                        int64_t bidx = 0;
+                        if (bd == 0 && is_range_pure_const(p + 1u, rb - 1u, bidx)) {
+                            uint32_t esz = (env->types[ctid].kind == TY_ARRAY || env->types[ctid].kind == TY_PTR) ? env->types[env->types[ctid].base].size : 1u;
+                            if (env->types[ctid].kind == TY_ARRAY || env->types[ctid].kind == TY_PTR) ctid = env->types[ctid].base;
+                            out_add += bidx * (int64_t)(esz ? esz : 1u);
+                            p = rb;
+                        } else return false;
+                    } else break;
+                }
+                if (has_trail_brack) {
+                    uint32_t esz = cast_elem_sz ? cast_elem_sz :
+                                   ((env->types[ctid].kind == TY_ARRAY || env->types[ctid].kind == TY_PTR) ? env->types[env->types[ctid].base].size : 1u);
+                    out_add += trail_brack_idx * (int64_t)(esz ? esz : 1u);
+                }
+                bool ok_addr = allow_deref || had_outer_amp || from_known_ptr ||
+                               env->syms[sid].kind == SYM_FUNC ||
+                               (ctid < env->max_types && env->types[ctid].kind == TY_ARRAY);
+                if (!ok_addr) return false;
+                if (p == e) { out_sid = (uint32_t)sid; return true; }
+                if (p + 1u < e && (cur.kinds[p] == TK_PLUS || cur.kinds[p] == TK_MINUS)) {
+                    int64_t delta = 0;
+                    if (is_range_pure_const(p + 1u, e, delta)) {
+                        out_sid = (uint32_t)sid;
+                        out_add += (cur.kinds[p] == TK_MINUS) ? -delta : delta;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    static inline void asm_skip_ws_cmt(device const char* s, uint32_t len, thread uint32_t& p) {
+        while (p < len) {
+            if (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r' || s[p] == ';') { p++; continue; }
+            if (p + 1u < len && s[p] == '/' && s[p + 1u] == '*') {
+                p += 2u;
+                while (p + 1u < len && !(s[p] == '*' && s[p + 1u] == '/')) p++;
+                p = (p + 1u < len) ? (p + 2u) : len;
+                continue;
+            }
+            break;
+        }
+    }
+
+    GPUCC_NOINLINE bool asm_parse_reg(device const char* s, uint32_t len, thread uint32_t& p, thread uint8_t& reg, thread uint8_t& sz) const {
+        while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (p >= len || s[p] != '%') return false;
+        p++;
+        uint32_t rs = p;
+        while (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= '0' && s[p] <= '9'))) p++;
+        uint32_t rl = p - rs;
+        device const char* r = s + rs;
+        if (rl == 3u && r[0] == 'r') {
+            if (r[1]=='a'&&r[2]=='x') { reg=0; sz=8; return true; }
+            if (r[1]=='c'&&r[2]=='x') { reg=1; sz=8; return true; }
+            if (r[1]=='d'&&r[2]=='x') { reg=2; sz=8; return true; }
+            if (r[1]=='b'&&r[2]=='x') { reg=3; sz=8; return true; }
+            if (r[1]=='s'&&r[2]=='p') { reg=4; sz=8; return true; }
+            if (r[1]=='b'&&r[2]=='p') { reg=5; sz=8; return true; }
+            if (r[1]=='s'&&r[2]=='i') { reg=6; sz=8; return true; }
+            if (r[1]=='d'&&r[2]=='i') { reg=7; sz=8; return true; }
+            if (r[1]=='1'&&r[2]>='0'&&r[2]<='5') { reg=uint8_t(10+(r[2]-'0')); sz=8; return true; }
+        }
+        if (rl == 2u && r[0] == 'r' && r[1] >= '8' && r[1] <= '9') { reg=uint8_t(r[1]-'0'); sz=8; return true; }
+        if (rl == 3u && r[0] == 'e') {
+            if (r[1]=='a'&&r[2]=='x') { reg=0; sz=4; return true; }
+            if (r[1]=='c'&&r[2]=='x') { reg=1; sz=4; return true; }
+            if (r[1]=='d'&&r[2]=='x') { reg=2; sz=4; return true; }
+            if (r[1]=='b'&&r[2]=='x') { reg=3; sz=4; return true; }
+            if (r[1]=='s'&&r[2]=='p') { reg=4; sz=4; return true; }
+            if (r[1]=='b'&&r[2]=='p') { reg=5; sz=4; return true; }
+            if (r[1]=='s'&&r[2]=='i') { reg=6; sz=4; return true; }
+            if (r[1]=='d'&&r[2]=='i') { reg=7; sz=4; return true; }
+        }
+        if (rl == 3u && r[0] == 'r' && r[1] >= '8' && r[1] <= '9' && r[2] == 'd') { reg=uint8_t(r[1]-'0'); sz=4; return true; }
+        if (rl == 4u && r[0] == 'r' && r[1] == '1' && r[2] >= '0' && r[2] <= '5' && r[3] == 'd') { reg=uint8_t(10+(r[2]-'0')); sz=4; return true; }
+        if (rl == 2u && r[0]=='a' && r[1]=='l') { reg=0; sz=1; return true; }
+        if (rl == 2u && r[0]=='a' && r[1]=='x') { reg=0; sz=2; return true; }
+        if (rl == 2u && r[0]=='d' && r[1]=='x') { reg=2; sz=2; return true; }
+        return false;
+    }
+
+    GPUCC_NOINLINE bool asm_parse_mem_ind(device const char* s, uint32_t len, thread uint32_t& p, thread uint8_t& base) const {
+        while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (p >= len || s[p] != '(') return false;
+        p++;
+        uint8_t sz = 0u;
+        if (!asm_parse_reg(s, len, p, base, sz) || sz != 8u) return false;
+        while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (p >= len || s[p] != ')') return false;
+        p++;
+        return true;
+    }
+
+    GPUCC_NOINLINE bool try_encode_simple_asm(device const char* s, uint32_t len, thread uint8_t out[16], thread uint8_t& olen) const {
+        olen = 0u;
+        uint32_t p = 0u;
+        asm_skip_ws_cmt(s, len, p);
+        if (p == len) return true;
+        bool has_lock = false;
+        if (p + 4u < len && asm_streq_cstr(s + p, 4u, "lock") &&
+            (s[p + 4u] == ' ' || s[p + 4u] == '\t' || s[p + 4u] == ';' || s[p + 4u] == '\n')) {
+            has_lock = true; p += 4u; asm_skip_ws_cmt(s, len, p);
+        }
+        uint32_t ms = p;
+        while (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= '0' && s[p] <= '9'))) p++;
+        uint32_t ml = p - ms;
+        device const char* m = s + ms;
+        if (ml == 0u) return false;
+        if (!has_lock) {
+            if (ml == 3u && asm_streq_cstr(m, 3u, "ud2"))    { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x0Fu; out[1]=0x0Bu; olen=2u; return true; }
+            if (ml == 3u && asm_streq_cstr(m, 3u, "cli"))    { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0xFAu; olen=1u; return true; }
+            if (ml == 3u && asm_streq_cstr(m, 3u, "sti"))    { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0xFBu; olen=1u; return true; }
+            if (ml == 3u && asm_streq_cstr(m, 3u, "nop"))    { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x90u; olen=1u; return true; }
+            if (ml == 3u && asm_streq_cstr(m, 3u, "cld"))    { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0xFCu; olen=1u; return true; }
+            if (ml == 3u && asm_streq_cstr(m, 3u, "std"))    { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0xFDu; olen=1u; return true; }
+            if (ml == 5u && asm_streq_cstr(m, 5u, "pause"))  { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0xF3u; out[1]=0x90u; olen=2u; return true; }
+            if (ml == 5u && asm_streq_cstr(m, 5u, "cpuid"))  { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x0Fu; out[1]=0xA2u; olen=2u; return true; }
+            if (ml == 5u && asm_streq_cstr(m, 5u, "rdtsc"))  { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x0Fu; out[1]=0x31u; olen=2u; return true; }
+            if (ml == 6u && asm_streq_cstr(m, 6u, "lfence")) { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x0Fu; out[1]=0xAEu; out[2]=0xE8u; olen=3u; return true; }
+            if (ml == 6u && asm_streq_cstr(m, 6u, "mfence")) { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x0Fu; out[1]=0xAEu; out[2]=0xF0u; olen=3u; return true; }
+            if (ml == 6u && asm_streq_cstr(m, 6u, "sfence")) { asm_skip_ws_cmt(s,len,p); if (p!=len) return false; out[0]=0x0Fu; out[1]=0xAEu; out[2]=0xF8u; olen=3u; return true; }
+        }
+        uint8_t rs = 0u, sz = 0u, base = 0u;
+        if (!asm_parse_reg(s, len, p, rs, sz)) return false;
+        while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (p >= len || s[p] != ',') return false;
+        p++;
+        if (!asm_parse_mem_ind(s, len, p, base)) return false;
+        asm_skip_ws_cmt(s, len, p);
+        if (p != len) return false;
+        uint8_t want = (m[ml - 1u] == 'q') ? 8u : 4u;
+        if (sz != want) return false;
+        if (has_lock) out[olen++] = 0xF0u;
+        uint8_t rex = uint8_t(0x40u | (want == 8u ? 8u : 0u) | ((rs >> 3) ? 4u : 0u) | ((base >> 3) ? 1u : 0u));
+        if (rex != 0x40u) out[olen++] = rex;
+        if (ml == 8u && (asm_streq_cstr(m, 8u, "cmpxchgl") || asm_streq_cstr(m, 8u, "cmpxchgq"))) {
+            out[olen++] = 0x0Fu; out[olen++] = 0xB1u;
+        } else if (ml == 5u && (asm_streq_cstr(m, 5u, "xaddl") || asm_streq_cstr(m, 5u, "xaddq"))) {
+            out[olen++] = 0x0Fu; out[olen++] = 0xC1u;
+        } else if (ml == 5u && (asm_streq_cstr(m, 5u, "xchgl") || asm_streq_cstr(m, 5u, "xchgq"))) {
+            out[olen++] = 0x87u;
+        } else if (ml == 4u && (asm_streq_cstr(m, 4u, "addl") || asm_streq_cstr(m, 4u, "addq"))) {
+            out[olen++] = 0x01u;
+        } else if (ml == 4u && (asm_streq_cstr(m, 4u, "subl") || asm_streq_cstr(m, 4u, "subq"))) {
+            out[olen++] = 0x29u;
+        } else if (ml == 4u && (asm_streq_cstr(m, 4u, "andl") || asm_streq_cstr(m, 4u, "andq"))) {
+            out[olen++] = 0x21u;
+        } else if (ml == 3u && (asm_streq_cstr(m, 3u, "orl") || asm_streq_cstr(m, 3u, "orq"))) {
+            out[olen++] = 0x09u;
+        } else if (ml == 4u && (asm_streq_cstr(m, 4u, "xorl") || asm_streq_cstr(m, 4u, "xorq"))) {
+            out[olen++] = 0x31u;
+        } else {
+            return false;
+        }
+        uint8_t b3 = base & 7u;
+        if (b3 == 5u) { out[olen++] = uint8_t((1u << 6) | ((rs & 7u) << 3) | 5u); out[olen++] = 0u; }
+        else if (b3 == 4u) { out[olen++] = uint8_t(((rs & 7u) << 3) | 4u); out[olen++] = 0x24u; }
+        else { out[olen++] = uint8_t(((rs & 7u) << 3) | b3); }
+        return true;
+    }
+
+    GPUCC_NOINLINE void asm_parse_operand_list(bool is_out) {
+        device AsmScratch& as = sc->asm_st;
+        while (cur.pos < cur.end && cur.kind() != TK_COLON) {
+            if (as.n_ops >= (int32_t)FC_MAX_ASM_OPS) {
+                while (cur.pos < cur.end && cur.kind() != TK_COLON) cur.pos++;
+                break;
+            }
+            device AsmOp& op = as.ops[as.n_ops];
+            op = AsmOp{};
+            op.fixed_reg = -1;
+            op.tied_to = -1;
+            op.is_output = is_out ? 1u : 0u;
+            op.size_bytes = 8u;
+            if (cur.match(TK_LBRACK)) {
+                if (cur.kind() == TK_IDENT) {
+                    op.name_hash = cur.tok_val();
+                    op.name_off = cur.tok_off();
+                    op.name_len = cur.tok_len();
+                    cur.pos++;
+                }
+                cur.match(TK_RBRACK);
+            }
+            uint32_t clen = decode_asm_strs(cur.pos, cur.end, as.inst, 63u);
+            uint32_t ci = 0u;
+            while (ci < clen && as.inst[ci] != ',') {
+                char ch = as.inst[ci++];
+                if (ch == '=') { op.is_output = 1u; }
+                else if (ch == '+') { op.is_output = 1u; op.is_rw = 1u; }
+                else if (ch == '&') { op.is_early = 1u; }
+                else if (ch == '@' && ci + 2u <= clen && as.inst[ci] == 'c' && as.inst[ci + 1u] == 'c') {
+                    ci += 2u;
+                    op.kind = 5u;
+                    op.cc_code = parse_asm_cc_str(as.inst + ci, clen - ci);
+                    break;
+                }
+                else if (ch == 'a') { op.fixed_reg = RAX; op.allow_reg = 1u; }
+                else if (ch == 'b') { op.fixed_reg = RBX; op.allow_reg = 1u; }
+                else if (ch == 'c') { op.fixed_reg = RCX; op.allow_reg = 1u; }
+                else if (ch == 'd') { op.fixed_reg = RDX; op.allow_reg = 1u; }
+                else if (ch == 'S') { op.fixed_reg = RSI; op.allow_reg = 1u; }
+                else if (ch == 'D') { op.fixed_reg = RDI; op.allow_reg = 1u; }
+                else if (ch == 'A') { op.fixed_reg = RAX; op.allow_reg = 1u; as.clobber_mask |= (1u << RDX); }
+                else if (ch == 'q' || ch == 'Q') { op.allow_reg = 1u; op.want_qreg = 1u; }
+                else if (ch == 'r' || ch == 'R' || ch == 'l' || ch == 'U') { op.allow_reg = 1u; }
+                else if (ch == 'g') { op.allow_reg = 1u; op.allow_mem = 1u; op.allow_imm = 1u; }
+                else if (ch == 'm' || ch == 'o' || ch == 'V') { op.allow_mem = 1u; }
+                else if (ch == 'p') { op.allow_imm = 1u; op.allow_reg = 1u; }
+                else if (ch == 'i' || ch == 'n' || ch == 'N' || ch == 'I' || ch == 'J' ||
+                         ch == 'K' || ch == 'L' || ch == 'M' || ch == 'e' || ch == 'Z' || ch == 's') {
+                    op.allow_imm = 1u;
+                } else if (ch >= '0' && ch <= '9') {
+                    int tidx = ch - '0';
+                    while (ci < clen && as.inst[ci] >= '0' && as.inst[ci] <= '9') tidx = tidx * 10 + (as.inst[ci++] - '0');
+                    if (tidx < as.n_outputs) op.tied_to = (int8_t)tidx;
+                } else if (ch == '[') {
+                    uint32_t ns = ci;
+                    while (ci < clen && as.inst[ci] != ']') ci++;
+                    uint32_t nl = ci - ns;
+                    if (ci < clen) ci++;
+                    uint64_t nh = fnv1a_hash(as.inst + ns, nl);
+                    for (int k = 0; k < as.n_outputs; k++) {
+                        if (as.ops[k].name_len == nl && as.ops[k].name_hash == nh &&
+                            dev_streq(cur.src + as.ops[k].name_off, as.ops[k].name_len, as.inst + ns, nl)) {
+                            op.tied_to = (int8_t)k; break;
+                        }
+                    }
+                }
+            }
+            if (cur.kind() == TK_LPAREN) {
+                op.expr_s = cur.pos + 1u;
+                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                op.expr_e = (cur.pos > op.expr_s) ? (cur.pos - 1u) : op.expr_s;
+            }
+            as.n_ops++;
+            if (is_out) as.n_outputs++;
+            if (!cur.match(TK_COMMA)) break;
+        }
+    }
+
+    GPUCC_NOINLINE void asm_parse_clobbers() {
+        device AsmScratch& as = sc->asm_st;
+        while (cur.pos < cur.end && cur.kind() != TK_COLON) {
+            uint32_t cll = decode_asm_strs(cur.pos, cur.end, as.inst, 31u);
+            device const char* r = (cll > 0u && as.inst[0] == '%') ? (as.inst + 1u) : as.inst;
+            uint32_t rl = (cll > 0u && as.inst[0] == '%') ? (cll - 1u) : cll;
+            if (asm_streq_cstr(r, rl, "rax") || asm_streq_cstr(r, rl, "eax") || asm_streq_cstr(r, rl, "ax") || asm_streq_cstr(r, rl, "al")) as.clobber_mask |= (1u << RAX);
+            else if (asm_streq_cstr(r, rl, "rcx") || asm_streq_cstr(r, rl, "ecx") || asm_streq_cstr(r, rl, "cx") || asm_streq_cstr(r, rl, "cl")) as.clobber_mask |= (1u << RCX);
+            else if (asm_streq_cstr(r, rl, "rdx") || asm_streq_cstr(r, rl, "edx") || asm_streq_cstr(r, rl, "dx") || asm_streq_cstr(r, rl, "dl")) as.clobber_mask |= (1u << RDX);
+            else if (asm_streq_cstr(r, rl, "rbx") || asm_streq_cstr(r, rl, "ebx") || asm_streq_cstr(r, rl, "bx") || asm_streq_cstr(r, rl, "bl")) as.clobber_mask |= (1u << RBX);
+            else if (asm_streq_cstr(r, rl, "rsi") || asm_streq_cstr(r, rl, "esi") || asm_streq_cstr(r, rl, "si")) as.clobber_mask |= (1u << RSI);
+            else if (asm_streq_cstr(r, rl, "rdi") || asm_streq_cstr(r, rl, "edi") || asm_streq_cstr(r, rl, "di")) as.clobber_mask |= (1u << RDI);
+            else if (asm_streq_cstr(r, rl, "r8") || asm_streq_cstr(r, rl, "r8d")) as.clobber_mask |= (1u << R8);
+            else if (asm_streq_cstr(r, rl, "r9") || asm_streq_cstr(r, rl, "r9d")) as.clobber_mask |= (1u << R9);
+            else if (asm_streq_cstr(r, rl, "r10") || asm_streq_cstr(r, rl, "r10d")) as.clobber_mask |= (1u << R10);
+            else if (asm_streq_cstr(r, rl, "r11") || asm_streq_cstr(r, rl, "r11d")) as.clobber_mask |= (1u << R11);
+            else if (asm_streq_cstr(r, rl, "r12") || asm_streq_cstr(r, rl, "r12d")) as.clobber_mask |= (1u << R12);
+            else if (asm_streq_cstr(r, rl, "r13") || asm_streq_cstr(r, rl, "r13d")) as.clobber_mask |= (1u << R13);
+            else if (asm_streq_cstr(r, rl, "r14") || asm_streq_cstr(r, rl, "r14d")) as.clobber_mask |= (1u << R14);
+            else if (asm_streq_cstr(r, rl, "r15") || asm_streq_cstr(r, rl, "r15d")) as.clobber_mask |= (1u << R15);
+            if (!cur.match(TK_COMMA)) break;
+        }
+    }
+
+    GPUCC_NOINLINE void asm_classify_and_alloc() {
+        device AsmScratch& as = sc->asm_st;
+        for (int i = 0; i < as.n_ops; i++) {
+            device AsmOp& op = as.ops[i];
+            if (op.kind == 5u || op.kind == 6u) continue;
+            if (op.fixed_reg >= 0 && op.tied_to < 0) {
+                op.kind = 0u; op.reg = (uint8_t)op.fixed_reg; as.used_regs |= (1u << op.reg);
+            }
+        }
+        for (int i = 0; i < as.n_ops; i++) {
+            device AsmOp& op = as.ops[i];
+            if (op.kind == 5u || op.kind == 6u || op.fixed_reg >= 0 || op.tied_to >= 0) continue;
+            if (!op.is_output && op.allow_imm) {
+                int64_t iv = 0;
+                if (is_range_pure_const(op.expr_s, op.expr_e, iv)) { op.kind = 3u; op.imm_val = iv; continue; }
+                uint32_t gsid = 0u; int64_t gadd = 0;
+                if (try_extract_global_sym_expr(op.expr_s, op.expr_e, false, gsid, gadd)) {
+                    op.kind = 4u; op.sym_id = gsid; op.imm_val = gadd; continue;
+                }
+                uint32_t ss = op.expr_s, se = op.expr_e;
+                while (ss + 1u < se && cur.kinds[ss] == TK_LPAREN && cur.kinds[se - 1u] == TK_RPAREN) { ss++; se--; }
+                if (ss < se && cur.kinds[ss] == TK_STR) {
+                    bool all_str = true;
+                    for (uint32_t sp = ss; sp < se; sp++) if (cur.kinds[sp] != TK_STR) { all_str = false; break; }
+                    if (all_str) {
+                        TokCursor sc_str = make_cursor(cur.ts, ss, se, cur.dscr);
+                        uint32_t slen = 0u;
+                        op.kind = 7u; op.imm_val = (int64_t)emit_string_to_rodata(sc_str, *env, slen);
+                        continue;
+                    }
+                }
+            }
+            if (op.allow_mem && !op.allow_reg) {
+                uint32_t gsid = 0u; int64_t gadd = 0;
+                if (try_extract_global_sym_expr(op.expr_s, op.expr_e, true, gsid, gadd)) {
+                    op.kind = 2u; op.sym_id = gsid; op.imm_val = gadd;
+                    op.expr_tid = env->syms[gsid].type_id;
+                    op.addr_space = ty_get_as(env->types[op.expr_tid]);
+                    uint32_t sz = env->types[op.expr_tid].size;
+                    op.size_bytes = (sz == 1u || sz == 2u || sz == 4u || sz == 8u) ? (uint8_t)sz : 8u;
+                    continue;
+                }
+                op.kind = 1u;
+            } else {
+                op.kind = 0u;
+            }
+        }
+        const uint8_t Q_POOL[14] = {RAX, RCX, RDX, RBX, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15};
+        const uint8_t R_POOL[14] = {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11, RBX, R12, R13, R14, R15};
+        for (int i = 0; i < as.n_ops; i++) {
+            device AsmOp& op = as.ops[i];
+            if (op.tied_to >= 0 || op.fixed_reg >= 0) continue;
+            if (op.kind != 0u && op.kind != 1u) continue;
+            uint32_t avoid = as.used_regs | as.clobber_mask;
+            int chosen = -1;
+            for (int k = 0; k < 14; k++) {
+                uint8_t r = op.want_qreg ? Q_POOL[k] : R_POOL[k];
+                if (!(avoid & (1u << r))) { chosen = (int)r; break; }
+            }
+            if (chosen < 0) {
+                for (int k = 0; k < 14; k++) {
+                    uint8_t r = op.want_qreg ? Q_POOL[k] : R_POOL[k];
+                    if (!(as.used_regs & (1u << r))) { chosen = (int)r; break; }
+                }
+            }
+            op.reg = (chosen < 0) ? RAX : (uint8_t)chosen;
+            as.used_regs |= (1u << op.reg);
+        }
+        for (int i = 0; i < as.n_ops; i++) {
+            if (as.ops[i].tied_to >= 0) {
+                int t = as.ops[i].tied_to;
+                as.ops[i].kind = as.ops[t].kind;
+                as.ops[i].reg = as.ops[t].reg;
+                as.ops[i].sym_id = as.ops[t].sym_id;
+                as.ops[i].imm_val = as.ops[t].imm_val;
+            }
+        }
+    }
+
+    static inline void asm_put_cstr(device char* dst, thread uint32_t& ipos, uint32_t icap, constant const char* s) {
+        while (*s && ipos < icap) dst[ipos++] = *s++;
+    }
+    static inline void asm_put_dev(device char* dst, thread uint32_t& ipos, uint32_t icap, device const char* s, uint32_t l) {
+        for (uint32_t k = 0u; k < l && ipos < icap; k++) dst[ipos++] = s[k];
+    }
+    static inline void asm_put_i64(device char* dst, thread uint32_t& ipos, uint32_t icap, int64_t v) {
+        uint64_t u = 0ull;
+        if (v < 0) { if (ipos < icap) dst[ipos++] = '-'; u = uint64_t(-(v + 1)) + 1ull; } else u = uint64_t(v);
+        char tmp[24]; int k = 0;
+        do { tmp[k++] = char('0' + char(u % 10ull)); u /= 10ull; } while (u);
+        while (k-- > 0 && ipos < icap) dst[ipos++] = tmp[k];
+    }
+    GPUCC_NOINLINE void asm_put_reg(device char* dst, thread uint32_t& ipos, uint32_t icap, uint8_t r, char mod, uint8_t sz, bool no_pct) const {
+        constant const char* R64[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
+        constant const char* R32[16] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi","r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
+        constant const char* R16[16] = {"ax","cx","dx","bx","sp","bp","si","di","r8w","r9w","r10w","r11w","r12w","r13w","r14w","r15w"};
+        constant const char* R8L[16] = {"al","cl","dl","bl","spl","bpl","sil","dil","r8b","r9b","r10b","r11b","r12b","r13b","r14b","r15b"};
+        constant const char* R8H[4]  = {"ah","ch","dh","bh"};
+        if (!no_pct && ipos < icap) dst[ipos++] = '%';
+        if (mod == 'h' && r < 4u) asm_put_cstr(dst, ipos, icap, R8H[r]);
+        else if (mod == 'b' || (mod == 0 && sz == 1u)) asm_put_cstr(dst, ipos, icap, R8L[r & 15u]);
+        else if (mod == 'w' || (mod == 0 && sz == 2u)) asm_put_cstr(dst, ipos, icap, R16[r & 15u]);
+        else if (mod == 'k' || (mod == 0 && sz == 4u)) asm_put_cstr(dst, ipos, icap, R32[r & 15u]);
+        else asm_put_cstr(dst, ipos, icap, R64[r & 15u]);
+    }
+
+    GPUCC_NOINLINE uint32_t asm_instantiate_template(uint32_t tpl_len) {
+        device AsmScratch& as = sc->asm_st;
+        uint32_t ipos = 0u;
+        const uint32_t icap = 8190u;
+        uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
+        uint32_t ti = 0u;
+        bool in_dialect = false;
+        while (ti < tpl_len) {
+            char c = as.tpl[ti++];
+            if (c == '{') {
+                bool has_bar = false;
+                for (uint32_t k = ti; k < tpl_len && as.tpl[k] != '}' && as.tpl[k] != '\n'; k++) {
+                    if (as.tpl[k] == '|') { has_bar = true; break; }
+                }
+                if (has_bar) { in_dialect = true; continue; }
+                if (ipos < icap) as.inst[ipos++] = c;
+                continue;
+            }
+            if (c == '|' && in_dialect) {
+                while (ti < tpl_len && as.tpl[ti] != '}') ti++;
+                if (ti < tpl_len) ti++;
+                in_dialect = false; continue;
+            }
+            if (c == '}' && in_dialect) { in_dialect = false; continue; }
+            if (c != '%') { if (ipos < icap) as.inst[ipos++] = c; continue; }
+            if (ti >= tpl_len) { if (ipos < icap) as.inst[ipos++] = '%'; break; }
+            char nc = as.tpl[ti];
+            if (nc == '%') { if (ipos < icap) as.inst[ipos++] = '%'; ti++; continue; }
+            if (nc == '=') { asm_put_i64(as.inst, ipos, icap, (int64_t)uniq_id); ti++; continue; }
+            if (nc == '{' || nc == '}' || nc == '|') { if (ipos < icap) as.inst[ipos++] = nc; ti++; continue; }
+            char mod = 0;
+            if (nc=='b'||nc=='h'||nc=='w'||nc=='k'||nc=='q'||nc=='c'||nc=='n'||nc=='P'||nc=='a'||nc=='l'||nc=='z'||nc=='V'||nc=='p') {
+                mod = nc; ti++;
+            }
+            int op_idx = -1;
+            if (ti < tpl_len && as.tpl[ti] == '[') {
+                ti++; uint32_t ns = ti;
+                while (ti < tpl_len && as.tpl[ti] != ']') ti++;
+                uint32_t nl = ti - ns;
+                if (ti < tpl_len) ti++;
+                uint64_t nh = fnv1a_hash(as.tpl + ns, nl);
+                for (int k = 0; k < as.n_ops; k++) {
+                    if (as.ops[k].name_len == nl && as.ops[k].name_hash == nh &&
+                        dev_streq(cur.src + as.ops[k].name_off, as.ops[k].name_len, as.tpl + ns, nl)) {
+                        op_idx = k; break;
+                    }
+                }
+            } else if (ti < tpl_len && as.tpl[ti] >= '0' && as.tpl[ti] <= '9') {
+                int idx = as.tpl[ti++] - '0';
+                if (ti < tpl_len && as.tpl[ti] >= '0' && as.tpl[ti] <= '9' && (idx * 10 + (as.tpl[ti] - '0')) < as.n_ops) {
+                    idx = idx * 10 + (as.tpl[ti++] - '0');
+                }
+                if (idx < as.n_ops) op_idx = idx;
+            }
+            if (op_idx < 0) {
+                if (ipos < icap) as.inst[ipos++] = '%';
+                if (mod && ipos < icap) as.inst[ipos++] = mod;
+                continue;
+            }
+            device const AsmOp& op = as.ops[op_idx];
+            if (mod == 'z') {
+                if (ipos < icap) as.inst[ipos++] = (op.size_bytes==1u)?'b':((op.size_bytes==2u)?'w':((op.size_bytes==4u)?'l':'q'));
+                continue;
+            }
+            if (op.kind == 6u || mod == 'l') {
+                asm_put_cstr(as.inst, ipos, icap, ".Lclbl_");
+                asm_put_i64(as.inst, ipos, icap, (int64_t)func_sym_id);
+                if (cur_inline_id > 0u) { asm_put_cstr(as.inst, ipos, icap, "_i"); asm_put_i64(as.inst, ipos, icap, (int64_t)cur_inline_id); }
+                if (ipos < icap) as.inst[ipos++] = '_';
+                asm_put_dev(as.inst, ipos, icap, cur.src + op.lbl_off, op.lbl_len);
+            } else if (op.kind == 0u) {
+                asm_put_reg(as.inst, ipos, icap, op.reg, (mod == 'V') ? 'q' : mod, op.size_bytes, mod == 'V');
+            } else if (op.kind == 1u) {
+                if (mod == 'a' || mod == 'P' || mod == 'c') asm_put_reg(as.inst, ipos, icap, op.reg, 'q', 8u, false);
+                else {
+                    if (op.addr_space == 1u) asm_put_cstr(as.inst, ipos, icap, "%gs:");
+                    else if (op.addr_space == 2u) asm_put_cstr(as.inst, ipos, icap, "%fs:");
+                    if (ipos < icap) as.inst[ipos++] = '(';
+                    asm_put_reg(as.inst, ipos, icap, op.reg, 'q', 8u, false);
+                    if (ipos < icap) as.inst[ipos++] = ')';
+                }
+            } else if (op.kind == 2u || op.kind == 4u) {
+                if (op.kind == 2u && mod != 'c' && mod != 'P' && mod != 'a') {
+                    if (op.addr_space == 1u) asm_put_cstr(as.inst, ipos, icap, "%gs:");
+                    else if (op.addr_space == 2u) asm_put_cstr(as.inst, ipos, icap, "%fs:");
+                } else if (op.kind == 4u && mod != 'c' && mod != 'P' && mod != 'a') {
+                    if (ipos < icap) as.inst[ipos++] = '$';
+                }
+                SymRec sr = env->syms[op.sym_id];
+                if (sr.asm_name_len > 0u) asm_put_dev(as.inst, ipos, icap, tu_str_ptr(*env, cur.src, sr.asm_name_off), sr.asm_name_len);
+                else asm_put_dev(as.inst, ipos, icap, tu_str_ptr(*env, cur.src, sr.name_off), sr.name_len);
+                if (op.imm_val > 0) { if (ipos < icap) as.inst[ipos++] = '+'; asm_put_i64(as.inst, ipos, icap, op.imm_val); }
+                else if (op.imm_val < 0) { asm_put_i64(as.inst, ipos, icap, op.imm_val); }
+                if (op.kind == 2u && mod != 'c' && mod != 'P' && mod != 'a') asm_put_cstr(as.inst, ipos, icap, "(%rip)");
+            } else if (op.kind == 3u) {
+                int64_t v = (mod == 'n') ? -op.imm_val : op.imm_val;
+                if (mod != 'c' && mod != 'n' && mod != 'P' && mod != 'a' && ipos < icap) as.inst[ipos++] = '$';
+                asm_put_i64(as.inst, ipos, icap, v);
+            } else if (op.kind == 7u) {
+                if (mod != 'c' && mod != 'P' && mod != 'a' && ipos < icap) as.inst[ipos++] = '$';
+                asm_put_cstr(as.inst, ipos, icap, "__gpucc_rodata");
+                if (op.imm_val > 0) { if (ipos < icap) as.inst[ipos++] = '+'; asm_put_i64(as.inst, ipos, icap, op.imm_val); }
+            }
+        }
+        if (ipos < icap) as.inst[ipos++] = '\n';
+        return ipos;
+    }
+
+    GPUCC_NOINLINE void asm_emit_phase3() {
+        device AsmScratch& as = sc->asm_st;
+        atomicOr(&env->has_real_asm, 1u);
+        const uint8_t CALLEE_R[5] = {RBX, R12, R13, R14, R15};
+        uint32_t touch_mask = as.used_regs | as.clobber_mask;
+        for (int r = 0; r < 5; r++) {
+            if (touch_mask & (1u << CALLEE_R[r])) {
+                as.csave_slot[r] = alloc_stack(8u, 8u);
+                a.mov_mr64(RBP, as.csave_slot[r], CALLEE_R[r]);
+            }
+        }
+        for (int i = 0; i < as.n_ops; i++) {
+            device const AsmOp& op = as.ops[i];
+            if (op.is_reg_var) continue;
+            if (op.kind == 0u && (!op.is_output || op.is_rw)) a.mov_rm64(op.reg, RBP, op.val_slot);
+            else if (op.kind == 1u) a.mov_rm64(op.reg, RBP, op.val_slot);
+        }
+        uint32_t tp_s = as.tpl_tok_s;
+        uint32_t tpl_len = decode_asm_strs(tp_s, as.tpl_tok_e, as.tpl, 4095u);
+        for (int i = 0; i < as.n_ops; i++) {
+            if ((as.ops[i].kind == 2u || as.ops[i].kind == 4u) && as.ops[i].sym_id < env->num_syms) {
+                env->syms[as.ops[i].sym_id].is_referenced |= 2u;
+            }
+        }
+        uint32_t ipos = asm_instantiate_template(tpl_len);
+        uint8_t raw_b[16]; uint8_t raw_len = 0u;
+        if (!as.is_goto && try_encode_simple_asm(as.inst, ipos, raw_b, raw_len)) {
+            if (raw_len > 0u) a.raw_bytes(raw_b, raw_len);
+        } else {
+            has_inline_asm = true;
+            uint32_t aoff = tu_alloc_asm_text(*env, ipos + 1u);
+            if (aoff != UINT32_MAX) {
+                for (uint32_t k = 0u; k < ipos; k++) env->asm_text[aoff + k] = as.inst[k];
+                env->asm_text[aoff + ipos] = '\0';
+                a.inline_asm(aoff, ipos);
+            }
+        }
+        for (int i = 0; i < as.n_ops; i++) {
+            device const AsmOp& op = as.ops[i];
+            if (op.is_output && op.kind == 5u) { a.setcc(op.cc_code, R11); a.mov_mr64(RBP, op.val_slot, R11); }
+        }
+        for (int i = 0; i < as.n_ops; i++) {
+            device const AsmOp& op = as.ops[i];
+            if (op.is_output && op.kind == 0u && !op.is_reg_var) a.mov_mr64(RBP, op.val_slot, op.reg);
+        }
+        for (int r = 0; r < 5; r++) {
+            if (touch_mask & (1u << CALLEE_R[r])) a.mov_rm64(CALLEE_R[r], RBP, as.csave_slot[r]);
+        }
+        for (int i = 0; i < as.n_ops; i++) {
+            device const AsmOp& op = as.ops[i];
+            if (op.is_output && (op.kind == 0u || op.kind == 5u) && !op.is_reg_var) {
+                a.mov_rm64(RCX, RBP, op.addr_slot);
+                a.mov_rm64(RAX, RBP, op.val_slot);
+                emit_store(op.expr_tid, RCX, 0, op.addr_space);
+            }
+        }
+        a.asm_barrier();
+        cur.end = as.saved_end;
+        cur.pos = as.after_semi;
+    }
+
+    GPUCC_NOINLINE void vm_step_asm(FuncVmFrame fr) {
+        if (IsArm64Darwin) return;
+        device AsmScratch& as = sc->asm_st;
+        if (fr.phase == 0u) {
+            cur.pos++;
+            bool is_goto = false;
+            while (cur.pos < cur.end) {
+                uint8_t qk = cur.kind();
+                if (qk == TK_VOLATILE || qk == TK_CONST || qk == TK_INLINE) { cur.pos++; continue; }
+                if (qk == TK_GOTO) { is_goto = true; cur.pos++; continue; }
+                break;
+            }
+            if (cur.kind() != TK_LPAREN) { cur.match(TK_SEMI); return; }
+            uint32_t save_lp = cur.pos;
+            uint32_t rp = save_lp + 1u;
+            int pd = 1;
+            while (rp < cur.end && pd > 0) {
+                uint8_t pk = cur.kinds[rp];
+                if (pk == TK_LPAREN) pd++;
+                else if (pk == TK_RPAREN) { pd--; if (pd == 0) break; }
+                rp++;
+            }
+            uint32_t after_semi = (rp < cur.end) ? (rp + 1u) : cur.end;
+            if (after_semi < cur.end && cur.kinds[after_semi] == TK_SEMI) after_semi++;
+            as.saved_end = cur.end; as.after_semi = after_semi; as.is_goto = is_goto ? 1u : 0u;
+            as.clobber_mask = 0u; as.used_regs = 0u; as.n_ops = 0; as.n_outputs = 0; as.cur_op = 0;
+            for (int r = 0; r < 5; r++) as.csave_slot[r] = 0;
+            cur.pos = save_lp + 1u; cur.end = rp;
+            as.tpl_tok_s = cur.pos;
+            uint32_t tlen = decode_asm_strs(cur.pos, cur.end, as.tpl, 4095u);
+            as.tpl_tok_e = cur.pos;
+            if (cur.kind() != TK_COLON) {
+                if (tlen > 0u) {
+                    atomicOr(&env->has_real_asm, 1u);
+                    uint8_t raw_b[16]; uint8_t raw_len = 0u;
+                    if (!is_goto && try_encode_simple_asm(as.tpl, tlen, raw_b, raw_len)) {
+                        if (raw_len > 0u) a.raw_bytes(raw_b, raw_len);
+                    } else {
+                        has_inline_asm = true;
+                        uint32_t aoff = tu_alloc_asm_text(*env, tlen + 2u);
+                        if (aoff != UINT32_MAX) {
+                            for (uint32_t k = 0u; k < tlen; k++) env->asm_text[aoff + k] = as.tpl[k];
+                            env->asm_text[aoff + tlen] = '\n'; env->asm_text[aoff + tlen + 1u] = '\0';
+                            a.inline_asm(aoff, tlen + 1u);
+                        }
+                    }
+                }
+                cur.end = as.saved_end; cur.pos = as.after_semi; return;
+            }
+            if (cur.match(TK_COLON)) {
+                asm_parse_operand_list(true);
+                if (cur.match(TK_COLON)) {
+                    asm_parse_operand_list(false);
+                    if (cur.match(TK_COLON)) {
+                        asm_parse_clobbers();
+                        if (cur.match(TK_COLON)) {
+                            while (cur.pos < cur.end && as.n_ops < (int32_t)FC_MAX_ASM_OPS) {
+                                if (cur.kind() == TK_IDENT) {
+                                    device AsmOp& op = as.ops[as.n_ops++];
+                                    op = AsmOp{}; op.kind = 6u;
+                                    op.name_hash = cur.tok_val(); op.name_off = cur.tok_off(); op.name_len = cur.tok_len();
+                                    op.lbl_off = cur.tok_off(); op.lbl_len = cur.tok_len();
+                                    op.fixed_reg = -1; op.tied_to = -1; cur.pos++;
+                                }
+                                if (!cur.match(TK_COMMA)) break;
+                            }
+                        }
+                    }
+                }
+            }
+            asm_classify_and_alloc();
+            vm_push(FuncVmFrame{VM_ASM, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+            return;
+        }
+        if (fr.phase == 1u) {
+            while (as.cur_op < as.n_ops) {
+                device AsmOp& op = as.ops[as.cur_op];
+                if (op.kind != 6u && op.kind != 2u && op.kind != 3u && op.kind != 4u && op.kind != 7u &&
+                    !op.is_reg_var && op.expr_s < op.expr_e) {
+                    cur.pos = op.expr_s; cur.end = op.expr_e;
+                    vm_push(FuncVmFrame{VM_ASM, 2u, 0u, 0u, (uint32_t)as.cur_op, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{(op.is_output || op.kind == 1u) ? VM_ADDR : VM_ASSIGN, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    return;
+                }
+                as.cur_op++;
+            }
+            vm_push(FuncVmFrame{VM_ASM, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+            return;
+        }
+        if (fr.phase == 2u) {
+            ExprVal v = val_pop();
+            int32_t idx = (int32_t)fr.u0;
+            device AsmOp& op = as.ops[idx];
+            if (op.is_output) {
+                op.expr_tid = v.type_id; op.addr_space = v.addr_space;
+                uint32_t sz = env->types[v.type_id].size;
+                op.size_bytes = (sz==1u||sz==2u||sz==4u||sz==8u) ? (uint8_t)sz : 8u;
+                op.addr_slot = alloc_stack(8u, 8u); a.mov_mr64(RBP, op.addr_slot, RAX);
+                op.val_slot = alloc_stack(8u, 8u);
+                if (op.kind == 1u) a.mov_mr64(RBP, op.val_slot, RAX);
+                else if (op.is_rw && op.kind == 0u) { emit_load(v.type_id, RAX, 0, v.addr_space); a.mov_mr64(RBP, op.val_slot, RAX); }
+            } else if (op.kind == 0u) {
+                uint32_t dt = ty_decay(*env, v.type_id);
+                op.expr_tid = dt;
+                uint32_t sz = env->types[dt].size;
+                op.size_bytes = (sz==1u||sz==2u||sz==4u||sz==8u) ? (uint8_t)sz : 8u;
+                if (op.tied_to >= 0) { a.mov_mr64(RBP, as.ops[op.tied_to].val_slot, RAX); op.val_slot = as.ops[op.tied_to].val_slot; }
+                else { op.val_slot = alloc_stack(8u, 8u); a.mov_mr64(RBP, op.val_slot, RAX); }
+            } else if (op.kind == 1u) {
+                op.expr_tid = v.type_id; op.addr_space = v.addr_space;
+                uint32_t sz = env->types[v.type_id].size;
+                op.size_bytes = (sz==1u||sz==2u||sz==4u||sz==8u) ? (uint8_t)sz : 8u;
+                op.val_slot = alloc_stack(8u, 8u); a.mov_mr64(RBP, op.val_slot, RAX);
+            }
+            as.cur_op = idx + 1;
+            vm_push(FuncVmFrame{VM_ASM, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+            return;
+        }
+        asm_emit_phase3();
+    }
+
     GPUCC_NOINLINE void run_vm() {
         uint32_t guard = 0u;
         uint32_t max_steps = ((cur.end > cur.pos) ? (cur.end - cur.pos) : 0u) * 64u + 65536u;
@@ -4422,6 +5305,7 @@ struct FuncCompilerT {
             case VM_ADDR:
             case VM_STMT_EXPR:  vm_step_primary_addr(fr); break;
             case VM_BUILTIN:    vm_step_builtin(fr); break;
+            case VM_ASM:        vm_step_asm(fr); break;
             default: break;
             }
             if (cur.pos == prev_pos && vm_sp == prev_sp) {
@@ -4450,6 +5334,8 @@ struct FuncCompilerT {
         cur_inline_id = 0u;
         sizeof_depth = 0u;
         err_code = 0;
+        asm_seq = 0u;
+        has_inline_asm = false;
         vm_sp = val_sp = call_sp = 0u;
         par_root_scope_depth = 0u;
         par_outer_loop_depth = -1;
@@ -4806,7 +5692,7 @@ struct FuncCompilerT {
         uint32_t nc = (pd.mode == PAR_SWITCH) ? num_cases : 0u;
         for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
 
-        if (par_chunk_abort || a.overflow || err_code != 0 ||
+        if (par_chunk_abort || has_inline_asm || a.overflow || err_code != 0 ||
             nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {
             res.abort_flag = 1u;
             res.ir_len     = 0u;

@@ -2817,7 +2817,51 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
         if (cur.kind() == TK_ASM) {
             cur.pos++;
             while (cur.kind() == TK_VOLATILE || cur.kind() == TK_CONST || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO) cur.pos++;
-            if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            if (cur.kind() == TK_LPAREN) {
+                uint32_t save_p = cur.pos;
+                cur.pos++;
+                if (cur.kind() == TK_STR && env.asm_text) {
+                    uint32_t a_s = cur.pos;
+                    uint32_t dec_len = 0u;
+                    while (cur.pos < cur.end && cur.kind() == TK_STR) {
+                        device const char* s = cur.tok_str();
+                        uint32_t l = cur.tok_len();
+                        uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2u : 1u;
+                        uint32_t e = (l > 0u) ? (l - 1u) : 0u;
+                        while (i < e) {
+                            if (s[i] == '\\') { i++; decode_escape_char(s, i, e); } else i++;
+                            dec_len++;
+                        }
+                        cur.pos++;
+                    }
+                    if (dec_len > 0u && env.num_top_asms < 64u) {
+                        uint32_t aoff = tu_alloc_asm_text(env, dec_len + 2u);
+                        if (aoff != UINT32_MAX) {
+                            cur.pos = a_s;
+                            uint32_t w = 0u;
+                            while (cur.pos < cur.end && cur.kind() == TK_STR) {
+                                device const char* s = cur.tok_str();
+                                uint32_t l = cur.tok_len();
+                                uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2u : 1u;
+                                uint32_t e = (l > 0u) ? (l - 1u) : 0u;
+                                while (i < e) {
+                                    int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (int)(uchar)s[i++];
+                                    env.asm_text[aoff + w++] = (char)ch;
+                                }
+                                cur.pos++;
+                            }
+                            env.asm_text[aoff + w++] = '\n';
+                            env.asm_text[aoff + w] = '\0';
+                            uint32_t ti = env.num_top_asms++;
+                            env.top_asm_offs[ti] = aoff;
+                            env.top_asm_lens[ti] = w;
+                            env.has_real_asm = 1u;
+                        }
+                    }
+                }
+                cur.pos = save_p;
+                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            }
             cur.match(TK_SEMI);
             continue;
         }

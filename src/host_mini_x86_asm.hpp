@@ -1,8 +1,12 @@
 #pragma once
 #include "common.cuh"
+#ifdef GPUCC_METAL
+#include "metal_ir_host_defs.hpp"
+#else
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_ir.cuh"
+#endif
 #include "host_elf_merge.hpp"
 #include <cstdint>
 #include <cstring>

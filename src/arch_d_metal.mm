@@ -1,11 +1,14 @@
 #include "compiler_api.hpp"
 #include "metal_runtime.h"
 #include "metal_primitives.h"
+#include "host_asm_emit.hpp"
+#include "host_elf_merge.hpp"
 #include <chrono>
 #include <vector>
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <unordered_set>
 
 // ============================================================
 // Exact Host Mirrors of src/metal/arch_d.metal & gpu_ir.metal.h POD Structs
@@ -301,6 +304,52 @@ struct FuncVmFrame {
     ExprVal  ev;
 };
 
+struct AsmOp {
+    uint64_t name_hash;
+    uint32_t name_off, name_len;
+    uint32_t expr_s, expr_e;
+    uint32_t expr_tid;
+    uint32_t sym_id;
+    int64_t  imm_val;
+    int32_t  addr_slot;
+    int32_t  val_slot;
+    uint32_t lbl_off, lbl_len;
+    uint8_t  kind;
+    uint8_t  reg;
+    uint8_t  size_bytes;
+    uint8_t  is_output;
+    uint8_t  addr_space;
+    uint8_t  is_rw;
+    uint8_t  is_early;
+    uint8_t  cc_code;
+    uint8_t  allow_reg;
+    uint8_t  allow_mem;
+    uint8_t  allow_imm;
+    uint8_t  want_qreg;
+    uint8_t  is_reg_var;
+    int8_t   fixed_reg;
+    int8_t   tied_to;
+    uint8_t  pad0;
+};
+
+struct AsmScratch {
+    AsmOp    ops[24];
+    char     tpl[4096];
+    char     inst[8192];
+    uint32_t tpl_tok_s;
+    uint32_t tpl_tok_e;
+    uint32_t saved_end;
+    uint32_t after_semi;
+    uint32_t clobber_mask;
+    uint32_t used_regs;
+    int32_t  n_ops;
+    int32_t  n_outputs;
+    int32_t  cur_op;
+    int32_t  csave_slot[5];
+    uint8_t  is_goto;
+    uint8_t  pad[3];
+};
+
 struct FuncScratch {
     int16_t           local_hash[256];
     uint32_t          scope_base[64];
@@ -321,6 +370,7 @@ struct FuncScratch {
     ExprVal           val_stack[256];
     CallState         call_stack[16];
     DeclScratch       dscr;
+    AsmScratch        asm_st;
 };
 
 struct IrOp {
@@ -335,8 +385,8 @@ struct IrOp {
 struct IrFuncMeta {
     uint32_t ir_off;
     uint32_t ir_len;
-    uint8_t  used_callee_mask;
-    uint8_t  pad[3];
+    uint16_t used_callee_mask;
+    uint16_t pad;
     int32_t  callee_save_base;
 };
 
@@ -877,9 +927,10 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_DATA_TU   = single_giant ? (8u * 1024u * 1024u) : (2u * 1024u * 1024u);
     const uint32_t MAX_DRELOC_TU = heavy_tu ? 65536u : 32768u;
     const uint32_t MAX_SYNTH_TU  = single_giant ? (1024u * 1024u) : (256u * 1024u);
-    const uint32_t MAX_CSECS_TU  = 64u;
-    const uint32_t MAX_CDATA_TU  = 4096u;
-    const uint32_t MAX_JOBS_TU   = heavy_tu ? 16384u : 8192u;
+    const uint32_t MAX_CSECS_TU   = 64u;
+    const uint32_t MAX_CDATA_TU   = 4096u;
+    const uint32_t MAX_ASM_TXT_TU = heavy_tu ? (256u * 1024u) : (128u * 1024u);
+    const uint32_t MAX_JOBS_TU    = heavy_tu ? 16384u : 8192u;
 
     void* d_all_types   = nullptr;
     void* d_all_fields  = nullptr;
@@ -893,6 +944,7 @@ void gpu_run_backend_arch_d(
     void* d_all_synth   = nullptr;
     void* d_all_csecs      = nullptr;
     void* d_all_cdata      = nullptr;
+    void* d_all_asm_txt    = nullptr;
     void* d_all_hot_caches = nullptr;
     void* d_envs           = nullptr;
     void* d_ts             = nullptr;
@@ -909,6 +961,7 @@ void gpu_run_backend_arch_d(
     METAL_CHECK(metal_malloc(&d_all_synth,      (size_t)num_tus * MAX_SYNTH_TU));
     METAL_CHECK(metal_malloc(&d_all_csecs,      (size_t)num_tus * MAX_CSECS_TU  * sizeof(mtl_d::CustomSecRec)));
     METAL_CHECK(metal_malloc(&d_all_cdata,      (size_t)num_tus * MAX_CDATA_TU  * sizeof(mtl_d::CustomDataItem)));
+    METAL_CHECK(metal_malloc(&d_all_asm_txt,    (size_t)num_tus * MAX_ASM_TXT_TU));
     METAL_CHECK(metal_malloc(&d_all_hot_caches, (size_t)num_tus * sizeof(mtl_d::DeclHotCache)));
     METAL_CHECK(metal_malloc(&d_envs,           (size_t)num_tus * sizeof(mtl_d::TuEnv)));
     METAL_CHECK(metal_malloc(&d_ts,             sizeof(TokenStreamSoA)));
@@ -947,6 +1000,8 @@ void gpu_run_backend_arch_d(
         e.max_custom_secs = MAX_CSECS_TU;
         e.cdata_items     = (uint64_t)d_all_cdata   + (uint64_t)t * MAX_CDATA_TU * sizeof(mtl_d::CustomDataItem);
         e.max_cdata_items = MAX_CDATA_TU;
+        e.asm_text        = (uint64_t)d_all_asm_txt + (uint64_t)t * MAX_ASM_TXT_TU;
+        e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.hot_cache       = (uint64_t)d_all_hot_caches + (uint64_t)t * sizeof(mtl_d::DeclHotCache);
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
@@ -1491,8 +1546,6 @@ void gpu_run_backend_arch_d(
         }
     }
 
-    metal_free(d_ir_arena);
-    metal_free(d_ir_meta);
     metal_free(d_ir_to_byte);
     metal_free(d_vals_out);
 
@@ -1678,14 +1731,313 @@ void gpu_run_backend_arch_d(
     }
     prof.total_code_bytes = code_sum;
 
+    // Hybrid Host Mini-GAS + ELF64 Merge (ONLY when at least one TU has real inline or file-scope asm!)
+    if (!is_arm64) {
+        std::vector<mtl_d::TuEnv> h_envs_post(num_tus);
+        METAL_CHECK(metal_memcpy(h_envs_post.data(), d_envs, sizeof(mtl_d::TuEnv) * num_tus, metalMemcpyDeviceToHost));
+        bool any_asm = false;
+        for (uint32_t t = 0; t < num_tus; t++) {
+            if (h_envs_post[t].has_real_asm != 0u || h_envs_post[t].num_top_asms > 0u) { any_asm = true; break; }
+        }
+        if (any_asm) {
+            std::vector<TuDesc> h_tus(num_tus);
+            METAL_CHECK(metal_memcpy(h_tus.data(), d_tus, sizeof(TuDesc) * num_tus, metalMemcpyDeviceToHost));
+            std::vector<FuncJob> h_jobs_post(total_funcs);
+            std::vector<mtl_d::IrFuncMeta> h_meta_post(total_funcs);
+            if (total_funcs > 0u) {
+                METAL_CHECK(metal_memcpy(h_jobs_post.data(), d_jobs, sizeof(FuncJob) * total_funcs, metalMemcpyDeviceToHost));
+                METAL_CHECK(metal_memcpy(h_meta_post.data(), d_ir_meta, sizeof(mtl_d::IrFuncMeta) * total_funcs, metalMemcpyDeviceToHost));
+            }
+            std::vector<char> h_src(ts.src_size);
+            if (ts.src_size > 0u) {
+                METAL_CHECK(metal_memcpy(h_src.data(), ts.d_src, ts.src_size, metalMemcpyDeviceToHost));
+            }
+
+            host_asm::MiniGasWavePack pack;
+            auto push_str = [&](const char* p, uint32_t l) -> uint32_t {
+                uint32_t o = (uint32_t)pack.strs.size();
+                pack.strs.insert(pack.strs.end(), p, p + l);
+                return o;
+            };
+            auto get_sym_str = [&](const std::vector<mtl_d::SymRec>& syms, const std::vector<char>& synth, uint32_t sid, const char*& out_p, uint32_t& out_l) {
+                if (sid >= syms.size()) { out_p = "__gpucc_unk"; out_l = 11u; return; }
+                const mtl_d::SymRec& s = syms[sid];
+                uint32_t off = (s.asm_name_len > 0u) ? s.asm_name_off : s.name_off;
+                uint32_t len = (s.asm_name_len > 0u) ? s.asm_name_len : s.name_len;
+                if (off & 0x80000000u) {
+                    uint32_t so = off & 0x7FFFFFFFu;
+                    if (so + len <= synth.size()) { out_p = synth.data() + so; out_l = len; return; }
+                } else {
+                    if (off + len <= h_src.size()) { out_p = h_src.data() + off; out_l = len; return; }
+                }
+                out_p = "__gpucc_unk"; out_l = 11u;
+            };
+            auto get_tu_ptr = [&](const std::vector<char>& synth, uint32_t off, uint32_t len, const char*& out_p) -> bool {
+                if (off & 0x80000000u) {
+                    uint32_t so = off & 0x7FFFFFFFu;
+                    if (so + len <= synth.size()) { out_p = synth.data() + so; return true; }
+                } else {
+                    if (off + len <= h_src.size()) { out_p = h_src.data() + off; return true; }
+                }
+                return false;
+            };
+
+            std::vector<uint8_t> tu_replaced(num_tus, 0u);
+            std::vector<std::vector<uint8_t>> merged_objs(num_tus);
+
+            for (uint32_t t = 0; t < num_tus; t++) {
+                const mtl_d::TuEnv& e = h_envs_post[t];
+                if (e.has_real_asm == 0u && e.num_top_asms == 0u) continue;
+                uint32_t nsyms = std::min(e.num_syms, e.max_syms);
+                uint32_t ncs = std::min(e.num_custom_secs, e.max_custom_secs);
+                uint32_t synth_sz = std::min(e.synth_used, e.synth_cap);
+                uint32_t asm_sz = std::min(e.asm_text_used, e.asm_text_cap);
+
+                std::vector<mtl_d::SymRec> syms(nsyms);
+                std::vector<mtl_d::CustomSecRec> csecs(ncs);
+                std::vector<char> synth(synth_sz);
+                std::vector<char> asm_txt(asm_sz);
+                if (nsyms > 0u) METAL_CHECK(metal_memcpy(syms.data(), (void*)e.syms, sizeof(mtl_d::SymRec) * nsyms, metalMemcpyDeviceToHost));
+                if (ncs > 0u) METAL_CHECK(metal_memcpy(csecs.data(), (void*)e.custom_secs, sizeof(mtl_d::CustomSecRec) * ncs, metalMemcpyDeviceToHost));
+                if (synth_sz > 0u) METAL_CHECK(metal_memcpy(synth.data(), (void*)e.synth_names, synth_sz, metalMemcpyDeviceToHost));
+                if (asm_sz > 0u) METAL_CHECK(metal_memcpy(asm_txt.data(), (void*)e.asm_text, asm_sz, metalMemcpyDeviceToHost));
+
+                host_asm::MiniTuSlice sl{};
+                sl.tu_id = t;
+                sl.compile_flags = e.compile_flags;
+                sl.func_off = (uint32_t)pack.funcs.size();
+                sl.alias_off = (uint32_t)pack.aliases.size();
+                sl.top_asm_off = (uint32_t)pack.asms.size();
+                for (uint32_t k = 0; k < e.num_top_asms && k < 64u; k++) {
+                    uint32_t ao = e.top_asm_offs[k], al = e.top_asm_lens[k];
+                    if (ao + al <= asm_txt.size()) {
+                        pack.asms.insert(pack.asms.end(), asm_txt.data() + ao, asm_txt.data() + ao + al);
+                    }
+                }
+                sl.top_asm_len = (uint32_t)pack.asms.size() - sl.top_asm_off;
+
+                const TuDesc& td = h_tus[t];
+                for (uint32_t j = 0; j < td.func_count; j++) {
+                    uint32_t gidx = td.func_start + j;
+                    if (gidx >= total_funcs) break;
+                    const FuncJob& fj = h_jobs_post[gidx];
+                    if ((fj.func_flags & 16u) || !(fj.func_flags & 64u)) continue;
+                    const mtl_d::IrFuncMeta& fm = h_meta_post[gidx];
+                    std::vector<IrOp> fn_ops(fm.ir_len);
+                    if (fm.ir_len > 0u) {
+                        METAL_CHECK(metal_memcpy(fn_ops.data(), (mtl_d::IrOp*)d_ir_arena + fm.ir_off, sizeof(IrOp) * fm.ir_len, metalMemcpyDeviceToHost));
+                    }
+                    const char* fn_p = nullptr; uint32_t fn_l = 0u;
+                    get_sym_str(syms, synth, fj.sym_id, fn_p, fn_l);
+                    uint32_t nm_off = push_str(fn_p, fn_l);
+                    uint32_t sc_off = 0u, sc_len = 0u;
+                    uint8_t link = LINK_STATIC, weak = 0u;
+                    if (fj.sym_id < syms.size()) {
+                        link = syms[fj.sym_id].linkage;
+                        weak = syms[fj.sym_id].is_weak;
+                        uint8_t sec = syms[fj.sym_id].section;
+                        if (sec >= 5u && (uint32_t)(sec - 5u) < csecs.size()) {
+                            const mtl_d::CustomSecRec& cs = csecs[sec - 5u];
+                            const char* scp = nullptr;
+                            if (get_tu_ptr(synth, cs.name_off, cs.name_len, scp)) {
+                                sc_off = push_str(scp, cs.name_len);
+                                sc_len = cs.name_len;
+                            }
+                        }
+                    }
+                    uint32_t op_start = (uint32_t)pack.ops.size();
+                    for (uint32_t k = 0; k < fm.ir_len; k++) {
+                        IrOp o = fn_ops[k];
+                        if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+                            (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+                            const char* sp = nullptr; uint32_t sln = 0u;
+                            get_sym_str(syms, synth, (uint32_t)o.imm, sp, sln);
+                            uint32_t so = push_str(sp, sln);
+                            o.imm = ((uint64_t)sln << 32) | (uint64_t)so;
+                        } else if (o.op == IR_CLABEL) {
+                            uint32_t lo = (uint32_t)(o.imm & 0xFFFFFFFFull);
+                            uint32_t ll = (uint32_t)(o.imm >> 32);
+                            const char* lp = nullptr;
+                            uint32_t so = get_tu_ptr(synth, lo, ll, lp) ? push_str(lp, ll) : 0u;
+                            o.imm = ((uint64_t)ll << 32) | (uint64_t)so;
+                        } else if (o.op == IR_INLINE_ASM) {
+                            uint32_t ao = (uint32_t)(o.imm & 0xFFFFFFFFull);
+                            uint32_t al = (uint32_t)(o.imm >> 32);
+                            uint32_t mo = (uint32_t)pack.asms.size();
+                            if (ao + al <= asm_txt.size()) {
+                                pack.asms.insert(pack.asms.end(), asm_txt.data() + ao, asm_txt.data() + ao + al);
+                            }
+                            o.imm = ((uint64_t)al << 32) | (uint64_t)mo;
+                        }
+                        pack.ops.push_back(o);
+                    }
+                    host_asm::MiniFuncDesc fd{};
+                    fd.sym_id = fj.sym_id;
+                    fd.name_off = nm_off;
+                    fd.name_len = fn_l;
+                    fd.sec_off = sc_off;
+                    fd.sec_len = sc_len;
+                    fd.op_off = op_start;
+                    fd.op_len = fm.ir_len;
+                    fd.linkage = link;
+                    fd.is_weak = weak;
+                    fd.used_callee_mask = (uint8_t)fm.used_callee_mask;
+                    fd.callee_save_base = fm.callee_save_base;
+                    pack.funcs.push_back(fd);
+                }
+                sl.func_cnt = (uint32_t)pack.funcs.size() - sl.func_off;
+
+                for (uint32_t s = 0; s < nsyms; s++) {
+                    if (!syms[s].is_alias || syms[s].alias_len == 0u) continue;
+                    const char* anm = nullptr;
+                    if (!get_tu_ptr(synth, syms[s].alias_off, syms[s].alias_len, anm)) continue;
+                    bool tgt_is_asm = false;
+                    for (uint32_t k = 0; k < nsyms; k++) {
+                        if (!(syms[k].is_referenced & 8u)) continue;
+                        const char* kp = nullptr; uint32_t kl = 0u;
+                        get_sym_str(syms, synth, k, kp, kl);
+                        if (kl == syms[s].alias_len && std::memcmp(kp, anm, kl) == 0) { tgt_is_asm = true; break; }
+                    }
+                    if (!tgt_is_asm) continue;
+                    const char* np = nullptr; uint32_t nl = 0u;
+                    get_sym_str(syms, synth, s, np, nl);
+                    host_asm::MiniAliasDesc ad{};
+                    ad.name_off = push_str(np, nl);
+                    ad.name_len = nl;
+                    ad.tgt_off = push_str(anm, syms[s].alias_len);
+                    ad.tgt_len = syms[s].alias_len;
+                    ad.linkage = syms[s].linkage;
+                    ad.is_weak = syms[s].is_weak;
+                    pack.aliases.push_back(ad);
+                }
+                sl.alias_cnt = (uint32_t)pack.aliases.size() - sl.alias_off;
+
+                if (sl.func_cnt > 0u || sl.top_asm_len > 0u) {
+                    pack.tus.push_back(sl);
+                }
+            }
+
+            if (!pack.tus.empty()) {
+                bool allow_inproc = (getenv("GPUCC_NO_INPROC_ASM") == nullptr);
+                std::vector<uint8_t> inproc_obj, gas_obj, tmp_obj;
+                std::vector<uint32_t> all_fns, inproc_fns, gas_fns, inproc_aliases, gas_aliases;
+                const char* sp = pack.strs.data();
+                const size_t ssz = pack.strs.size();
+                for (const auto& sl : pack.tus) {
+                    bool need_inproc = false;
+                    bool need_gas = (sl.top_asm_len > 0u);
+                    inproc_fns.clear(); gas_fns.clear();
+                    inproc_aliases.clear(); gas_aliases.clear();
+                    if (allow_inproc && sl.func_cnt > 0u) {
+                        all_fns.resize(sl.func_cnt);
+                        for (uint32_t fi = 0u; fi < sl.func_cnt; fi++) all_fns[fi] = fi;
+                        for (uint32_t ai = 0u; ai < sl.alias_cnt; ai++) inproc_aliases.push_back(ai);
+                        inproc_obj.clear();
+                        if (host_asm::assemble_mini_funcs_inproc(pack, sl, all_fns, inproc_aliases, inproc_obj)) {
+                            need_inproc = true;
+                        } else {
+                            inproc_aliases.clear();
+                            for (uint32_t fi = 0u; fi < sl.func_cnt; fi++) {
+                                const auto& fd = pack.funcs[sl.func_off + fi];
+                                if (host_asm::can_assemble_mini_func_inproc(pack, fd)) inproc_fns.push_back(fi);
+                                else gas_fns.push_back(fi);
+                            }
+                            need_inproc = !inproc_fns.empty();
+                            need_gas = (!gas_fns.empty() || sl.top_asm_len > 0u);
+                            if (sl.alias_cnt > 0u) {
+                                if (!need_inproc) {
+                                    for (uint32_t ai = 0u; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
+                                } else {
+                                    std::unordered_set<std::string_view> inp_names;
+                                    for (uint32_t fi : inproc_fns) {
+                                        const auto& fd = pack.funcs[sl.func_off + fi];
+                                        if ((size_t)fd.name_off + fd.name_len <= ssz)
+                                            inp_names.emplace(sp + fd.name_off, fd.name_len);
+                                    }
+                                    for (uint32_t ai = 0u; ai < sl.alias_cnt; ai++) {
+                                        const auto& ad = pack.aliases[sl.alias_off + ai];
+                                        std::string_view tgt = ((size_t)ad.tgt_off + ad.tgt_len <= ssz)
+                                                               ? std::string_view(sp + ad.tgt_off, ad.tgt_len)
+                                                               : std::string_view();
+                                        if (inp_names.count(tgt)) inproc_aliases.push_back(ai);
+                                        else gas_aliases.push_back(ai);
+                                    }
+                                }
+                            }
+                            if (need_inproc) {
+                                inproc_obj.clear();
+                                if (!host_asm::assemble_mini_funcs_inproc(pack, sl, inproc_fns, inproc_aliases, inproc_obj)) {
+                                    need_inproc = false;
+                                    need_gas = true;
+                                    gas_fns.clear();
+                                    for (uint32_t fi = 0u; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
+                                    gas_aliases.clear();
+                                    for (uint32_t ai = 0u; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint32_t fi = 0u; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
+                        for (uint32_t ai = 0u; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
+                        need_gas = (!gas_fns.empty() || sl.top_asm_len > 0u);
+                    }
+                    if (need_gas) {
+                        std::string gas = host_asm::serialize_mini_subset_to_gas(pack, sl, gas_fns, gas_aliases, sl.top_asm_len > 0u);
+                        gas_obj.clear();
+                        if (!host_asm::assemble_gas_to_obj(gas, sl.tu_id, gas_obj)) {
+                            fprintf(stderr, "gpucc: x86-64 asm assembly failed on tu=%u\n", sl.tu_id);
+                            std::exit(1);
+                        }
+                    }
+                    const uint8_t* cur_a = out.elf_buf.data() + out.tu_off[sl.tu_id];
+                    size_t cur_a_sz = out.tu_size[sl.tu_id];
+                    bool ok_merge = false;
+                    if (need_inproc && need_gas) {
+                        tmp_obj.clear();
+                        ok_merge = host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), tmp_obj) &&
+                                   host_elf::merge_elf64_objs(tmp_obj.data(), tmp_obj.size(), gas_obj.data(), gas_obj.size(), merged_objs[sl.tu_id]);
+                    } else if (need_inproc) {
+                        ok_merge = host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), merged_objs[sl.tu_id]);
+                    } else if (need_gas) {
+                        ok_merge = host_elf::merge_elf64_objs(cur_a, cur_a_sz, gas_obj.data(), gas_obj.size(), merged_objs[sl.tu_id]);
+                    }
+                    if (!ok_merge) {
+                        fprintf(stderr, "gpucc: ELF64 inline-asm merge failed on tu=%u\n", sl.tu_id);
+                        std::exit(1);
+                    }
+                    tu_replaced[sl.tu_id] = 1u;
+                }
+
+                // Rebuild out.elf_buf with merged objects
+                std::vector<uint8_t> new_buf;
+                std::vector<uint32_t> new_off(num_tus), new_sz(num_tus);
+                for (uint32_t t = 0; t < num_tus; t++) {
+                    new_off[t] = (uint32_t)new_buf.size();
+                    if (tu_replaced[t]) {
+                        new_buf.insert(new_buf.end(), merged_objs[t].begin(), merged_objs[t].end());
+                        new_sz[t] = (uint32_t)merged_objs[t].size();
+                    } else {
+                        const uint8_t* p = out.elf_buf.data() + out.tu_off[t];
+                        new_buf.insert(new_buf.end(), p, p + out.tu_size[t]);
+                        new_sz[t] = out.tu_size[t];
+                    }
+                }
+                out.elf_buf.swap(new_buf);
+                out.tu_off.swap(new_off);
+                out.tu_size.swap(new_sz);
+            }
+        }
+    }
+
     metal_free(d_elf_out); metal_free(d_elf_szs); metal_free(d_elf_offs);
     metal_free(d_sym_map); metal_free(d_elf_buf);
     }
 
+    metal_free(d_ir_arena); metal_free(d_ir_meta);
     metal_free(d_all_types); metal_free(d_all_fields); metal_free(d_all_params);
     metal_free(d_all_syms); metal_free(d_all_shash); metal_free(d_all_thash);
     metal_free(d_all_rodata); metal_free(d_all_data); metal_free(d_all_drelocs); metal_free(d_all_synth);
-    metal_free(d_all_csecs); metal_free(d_all_cdata);
+    metal_free(d_all_csecs); metal_free(d_all_cdata); metal_free(d_all_asm_txt);
     metal_free(d_envs); metal_free(d_ts); metal_free(d_jobs);
     metal_free(d_code_arena); metal_free(d_reloc_arena); metal_free(d_bumps);
 }

@@ -300,6 +300,52 @@ struct FuncVmFrame {
     ExprVal  ev;
 };
 
+struct AsmOp {
+    uint64_t name_hash;
+    uint32_t name_off, name_len;
+    uint32_t expr_s, expr_e;
+    uint32_t expr_tid;
+    uint32_t sym_id;
+    int64_t  imm_val;
+    int32_t  addr_slot;
+    int32_t  val_slot;
+    uint32_t lbl_off, lbl_len;
+    uint8_t  kind;
+    uint8_t  reg;
+    uint8_t  size_bytes;
+    uint8_t  is_output;
+    uint8_t  addr_space;
+    uint8_t  is_rw;
+    uint8_t  is_early;
+    uint8_t  cc_code;
+    uint8_t  allow_reg;
+    uint8_t  allow_mem;
+    uint8_t  allow_imm;
+    uint8_t  want_qreg;
+    uint8_t  is_reg_var;
+    int8_t   fixed_reg;
+    int8_t   tied_to;
+    uint8_t  pad0;
+};
+
+struct AsmScratch {
+    AsmOp    ops[24];
+    char     tpl[4096];
+    char     inst[8192];
+    uint32_t tpl_tok_s;
+    uint32_t tpl_tok_e;
+    uint32_t saved_end;
+    uint32_t after_semi;
+    uint32_t clobber_mask;
+    uint32_t used_regs;
+    int32_t  n_ops;
+    int32_t  n_outputs;
+    int32_t  cur_op;
+    int32_t  csave_slot[5];
+    uint8_t  is_goto;
+    uint8_t  pad[3];
+};
+
 struct FuncScratch {
     int16_t           local_hash[256];
     uint32_t          scope_base[64];
@@ -320,6 +366,7 @@ struct FuncScratch {
     ExprVal           val_stack[256];
     CallState         call_stack[16];
     DeclScratch       dscr;
+    AsmScratch        asm_st;
 };
 
 // Kernel argument structs (MUST match src/metal/arch_abc.metal & gpu_elf.metal.h)

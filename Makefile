@@ -92,7 +92,7 @@ build/frontend_metal.o: src/frontend_metal.mm src/common.cuh src/compiler_api.hp
 build/arch_abc_metal.o: src/arch_abc_metal.mm src/common.cuh src/compiler_api.hpp src/metal_runtime.h src/metal_primitives.h | build
 	$(CXX) $(OBJCXX_FLAGS) -c $< -o $@
 
-build/arch_d_metal.o: src/arch_d_metal.mm src/common.cuh src/compiler_api.hpp src/metal_runtime.h src/metal_primitives.h | build
+build/arch_d_metal.o: src/arch_d_metal.mm src/common.cuh src/compiler_api.hpp src/metal_runtime.h src/metal_primitives.h src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp src/metal_ir_host_defs.hpp | build
 	$(CXX) $(OBJCXX_FLAGS) -c $< -o $@
 
 build/main_metal.o: src/main_metal.mm src/common.cuh src/compiler_api.hpp src/host_vfs.hpp src/metal_runtime.h | build
@@ -118,6 +118,10 @@ test: all
 	GPUCC_SYSROOT="$(CURDIR)/build/linux-sysroot" GPUCC_LINKER="$(CURDIR)/scripts/docker_x86_64_cc.sh" \
 		./build/gpucc --arch=C --profile -D__GNUC__=13 -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features_c && \
 		./scripts/docker_x86_64_run.sh timeout 30 ./build/test_kernel_features_c
+	@echo "==> Running inline-asm torture suite (Metal Arch D)..."
+	GPUCC_SYSROOT="$(CURDIR)/build/linux-sysroot" GPUCC_LINKER="$(CURDIR)/scripts/docker_x86_64_cc.sh" \
+		./build/gpucc --arch=D --profile tests/asm_torture.c -lm -o build/test_asm_torture_d && \
+		./scripts/docker_x86_64_run.sh timeout 30 ./build/test_asm_torture_d
 	@echo "==> Metal test suites passed!"
 
 test-sqlite: all

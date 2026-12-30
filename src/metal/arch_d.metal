@@ -60,6 +60,10 @@ kernel void k_arch_d_parse_to_ir(
         fc.par_chunk_res = nullptr;
 
         fc.compile_function();
+        if (fc.has_inline_asm) {
+            fj.func_flags |= 64u;
+            if (fj.sym_id < fc.env->max_syms) fc.env->syms[fj.sym_id].is_referenced |= 8u;
+        }
 
         IrFuncMeta fm;
         fm.ir_off = ir_off;
@@ -225,6 +229,10 @@ kernel void k_arch_d_parse_chunks_and_rest(
         fc.par_chunk_res = nullptr;
 
         fc.compile_function();
+        if (fc.has_inline_asm) {
+            fj.func_flags |= 64u;
+            if (fj.sym_id < fc.env->max_syms) fc.env->syms[fj.sym_id].is_referenced |= 8u;
+        }
 
         IrFuncMeta fm;
         fm.ir_off = ir_off;
@@ -281,6 +289,10 @@ kernel void k_arch_d_parse_fallback(
     fc.par_chunk_res = nullptr;
 
     fc.compile_function();
+    if (fc.has_inline_asm) {
+        fj.func_flags |= 64u;
+        if (fj.sym_id < fc.env->max_syms) fc.env->syms[fj.sym_id].is_referenced |= 8u;
+    }
 
     IrFuncMeta fm;
     fm.ir_off = ir_off;
