@@ -9,6 +9,7 @@
 struct DeclPassArgs {
     device const TokenStreamSoA* d_ts;
     device TuDesc*               d_tus;
+    device const uint32_t*       d_tu_order;
     device TuEnv*                d_envs;
     device FuncJob*              d_raw_jobs;
     device uint32_t*             d_tu_func_counts;
@@ -33,7 +34,7 @@ kernel void k_decl_pass(
     uint tid [[thread_position_in_threadgroup]])
 {
     if (tid != 0u || bid >= a.num_tus) return;
-    uint32_t tu = bid;
+    uint32_t tu = a.d_tu_order ? a.d_tu_order[bid] : bid;
     device FuncJob* my_jobs = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
     uint32_t n_jobs = a.d_tu_func_counts[tu];
     run_tu_decl_pass_dev(
@@ -708,6 +709,7 @@ kernel void k_decl_deferred_inits(
 {
     threadgroup uint32_t s_es[32];
     threadgroup uint32_t s_er[32];
+    threadgroup uint32_t s_eidx[32];
     threadgroup uint32_t s_batch_n;
 
     uint32_t n = *a.d_def_init_cnt;
@@ -784,6 +786,93 @@ kernel void k_decl_deferred_inits(
                 }
             }
 
+            // Fast Path A2: 2D integer arrays `T[M][N] = { { ints... }, ... }` (all 32 lanes per row!)
+            if (et.kind == TY_ARRAY && et.is_complete && et.base < env.max_types &&
+                rb > lb + 64u && kinds[lb + 1u] == TK_LBRACE)
+            {
+                TypeRec et2 = env.types[et.base];
+                uint32_t esz2 = et2.size;
+                if (ty_is_int(et2) && et2.kind != TY_BOOL &&
+                    (esz2 == 1u || esz2 == 2u || esz2 == 4u || esz2 == 8u))
+                {
+                    uint32_t row_p = lb + 1u;
+                    uint32_t row_idx = 0u;
+                    bool all_rows_ok = true;
+                    while (row_p < rb && row_idx < vt.array_len) {
+                        uint32_t row_rb = 0u;
+                        uint32_t ok_r = 0u;
+                        if (lane == 0u) {
+                            if (kinds[row_p] == TK_LBRACE && ts.d_match &&
+                                ts.d_match[row_p] != UINT32_MAX && ts.d_match[row_p] < rb) {
+                                row_rb = ts.d_match[row_p];
+                                ok_r = 1u;
+                            }
+                        }
+                        ok_r = simd_broadcast_first(ok_r);
+                        row_rb = simd_broadcast_first(row_rb);
+                        if (!ok_r) { all_rows_ok = false; break; }
+
+                        bool row_pure = true;
+                        uint32_t row_elems = 0u;
+                        for (uint32_t bp = row_p + 1u; bp < row_rb; bp += 32u) {
+                            uint32_t pos = bp + lane;
+                            bool bad = false;
+                            bool is_el = false;
+                            if (pos < row_rb) {
+                                uint8_t k = kinds[pos];
+                                uint8_t kp = (pos > row_p + 1u) ? kinds[pos - 1u] : TK_LBRACE;
+                                uint8_t kn = (pos + 1u < row_rb) ? kinds[pos + 1u] : TK_RBRACE;
+                                if (k == TK_INT) {
+                                    if ((kp == TK_LBRACE || kp == TK_COMMA || kp == TK_MINUS || kp == TK_PLUS) &&
+                                        (kn == TK_COMMA || kn == TK_RBRACE)) {
+                                        is_el = true;
+                                    } else bad = true;
+                                } else if (k == TK_MINUS || k == TK_PLUS) {
+                                    if (!((kp == TK_LBRACE || kp == TK_COMMA) && kn == TK_INT)) bad = true;
+                                } else if (k == TK_COMMA) {
+                                    if (kp != TK_INT) bad = true;
+                                } else {
+                                    bad = true;
+                                }
+                            }
+                            if (simd_any(bad)) { row_pure = false; break; }
+                            row_elems += simd_sum(is_el ? 1u : 0u);
+                        }
+                        uint32_t row_base_off = di.doff + row_idx * esz;
+                        if (row_pure && row_elems > 0u && row_elems <= et.array_len) {
+                            uint32_t out_idx = 0u;
+                            for (uint32_t bp = row_p + 1u; bp < row_rb; bp += 32u) {
+                                uint32_t pos = bp + lane;
+                                bool is_el = (pos < row_rb && kinds[pos] == TK_INT);
+                                uint32_t off = simd_prefix_exclusive_sum(is_el ? 1u : 0u);
+                                uint32_t cnt = simd_sum(is_el ? 1u : 0u);
+                                if (is_el) {
+                                    uint64_t val = ts.d_val[pos];
+                                    if (pos > row_p + 1u && kinds[pos - 1u] == TK_MINUS) {
+                                        val = (uint64_t)(-(int64_t)val);
+                                    }
+                                    uint32_t doff = row_base_off + (out_idx + off) * esz2;
+                                    if (doff + esz2 <= env.data_cap) {
+                                        for (uint32_t bi = 0u; bi < esz2; bi++) {
+                                            env.data[doff + bi] = (uint8_t)((val >> (bi * 8u)) & 0xFFu);
+                                        }
+                                    }
+                                }
+                                out_idx += cnt;
+                            }
+                        } else {
+                            // 32-lane parallel fallback inside this row? Run per-row if not pure
+                            all_rows_ok = false;
+                            break;
+                        }
+                        row_idx++;
+                        row_p = row_rb + 1u;
+                        if (row_p < rb && kinds[row_p] == TK_COMMA) row_p++;
+                    }
+                    if (all_rows_ok && row_p >= rb) return;
+                }
+            }
+
             // Fast Path B: 1D positional braced arrays (`{ ... }, { ... }, ...`)
             if (esz > 0u && rb > lb + 64u && kinds[lb + 1u] == TK_LBRACE) {
                 uint32_t ok_b = 0u;
@@ -826,6 +915,60 @@ kernel void k_decl_deferred_inits(
                             emit_global_init(ec, env, di.doff + (base_idx + lane) * esz, vt.base, di.vsec);
                         }
                         base_idx += bn;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    return;
+                }
+            }
+
+            // Fast Path C: 1D designated-index braced arrays (`[idx] = { ... }, ...`)
+            if (esz > 0u && rb > lb + 64u && kinds[lb + 1u] == TK_LBRACK) {
+                uint32_t ok_c = 0u;
+                if (lane == 0u) {
+                    uint32_t p = lb + 1u;
+                    uint32_t ne = 0u;
+                    bool good = true;
+                    while (p < rb) {
+                        if (p + 4u >= rb || kinds[p] != TK_LBRACK || kinds[p + 1u] != TK_INT ||
+                            kinds[p + 2u] != TK_RBRACK || kinds[p + 3u] != TK_ASSIGN || kinds[p + 4u] != TK_LBRACE) {
+                            good = false; break;
+                        }
+                        uint64_t idx_v = ts.d_val[p + 1u];
+                        if (idx_v >= vt.array_len) { good = false; break; }
+                        uint32_t eb = p + 4u;
+                        uint32_t er = (ts.d_match && ts.d_match[eb] != UINT32_MAX && ts.d_match[eb] < rb) ? ts.d_match[eb] : UINT32_MAX;
+                        if (er == UINT32_MAX) { good = false; break; }
+                        ne++;
+                        p = er + 1u;
+                        if (p < rb && kinds[p] == TK_COMMA) p++;
+                    }
+                    if (good && ne >= 4u) ok_c = 1u;
+                }
+                ok_c = simd_broadcast_first(ok_c);
+                if (ok_c != 0u) {
+                    uint32_t p_cur = lb + 1u;
+                    while (true) {
+                        if (lane == 0u) {
+                            uint32_t bn = 0u;
+                            while (p_cur < rb && bn < 32u) {
+                                uint32_t eb = p_cur + 4u;
+                                uint32_t er = ts.d_match[eb];
+                                s_eidx[bn] = (uint32_t)ts.d_val[p_cur + 1u];
+                                s_es[bn]   = eb;
+                                s_er[bn]   = er;
+                                bn++;
+                                p_cur = er + 1u;
+                                if (p_cur < rb && kinds[p_cur] == TK_COMMA) p_cur++;
+                            }
+                            s_batch_n = bn;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        uint32_t bn = s_batch_n;
+                        if (bn == 0u) break;
+                        if (lane < bn) {
+                            TokCursor ec = make_cursor(&ts, s_es[lane], s_er[lane] + 1u, nullptr);
+                            emit_global_init(ec, env, di.doff + s_eidx[lane] * esz, vt.base, di.vsec);
+                        }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
                     return;

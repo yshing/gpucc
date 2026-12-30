@@ -747,6 +747,7 @@ static_assert(sizeof(DeferredGlobalInit) == 36, "DeferredGlobalInit size mismatc
 struct DeclPassArgs {
     uint64_t d_ts;
     uint64_t d_tus;
+    uint64_t d_tu_order;
     uint64_t d_envs;
     uint64_t d_raw_jobs;
     uint64_t d_tu_func_counts;
@@ -1052,7 +1053,7 @@ struct MetalPoolBuf {
 };
 
 struct ArchDPool {
-    MetalPoolBuf decl_scratches, def_funcs, def_structs, def_inits, slow_idx, struct_fbufs, decl_ctrl;
+    MetalPoolBuf decl_scratches, def_funcs, def_structs, def_inits, slow_idx, struct_fbufs, decl_ctrl, tu_order;
     MetalPoolBuf all_types, all_fields, all_params, all_syms, all_shash, all_thash;
     MetalPoolBuf all_rodata, all_data, all_drelocs, all_synth, all_csecs, all_cdata, all_asm_txt, all_hot_caches;
     MetalPoolBuf envs, ts, pch_ts, raw_jobs, fcnt, foff;
@@ -1065,7 +1066,7 @@ struct ArchDPool {
 
     void release_all() {
         decl_scratches.release(); def_funcs.release(); def_structs.release(); def_inits.release();
-        slow_idx.release(); struct_fbufs.release(); decl_ctrl.release();
+        slow_idx.release(); struct_fbufs.release(); decl_ctrl.release(); tu_order.release();
         all_types.release(); all_fields.release(); all_params.release(); all_syms.release();
         all_shash.release(); all_thash.release();
         all_rodata.release(); all_data.release(); all_drelocs.release(); all_synth.release();
@@ -1123,11 +1124,30 @@ static void run_decl_pipeline_metal(
     void* d_decl_ctrl      = g_arch_d_pool.decl_ctrl.ensure(16u * sizeof(uint32_t));
     METAL_CHECK(metal_memset(d_decl_ctrl, 0,    16u * sizeof(uint32_t)));
 
+    // LPT TU scheduling by tok_count descending so heaviest TUs launch first on t=0!
+    void* d_tu_order = nullptr;
+    std::vector<TuDesc> h_tus_ord;
+    std::vector<uint32_t> h_tu_order;
+    if (num_tus > 1u || decl_prof) {
+        h_tus_ord.resize(num_tus);
+        METAL_CHECK(metal_memcpy(h_tus_ord.data(), d_tus, (size_t)num_tus * sizeof(TuDesc), metalMemcpyDeviceToHost));
+        h_tu_order.resize(num_tus);
+        for (uint32_t i = 0; i < num_tus; i++) h_tu_order[i] = i;
+        std::sort(h_tu_order.begin(), h_tu_order.end(), [&](uint32_t x, uint32_t y) {
+            return h_tus_ord[x].tok_count > h_tus_ord[y].tok_count;
+        });
+        if (num_tus > 1u) {
+            d_tu_order = g_arch_d_pool.tu_order.ensure((size_t)num_tus * sizeof(uint32_t));
+            METAL_CHECK(metal_memcpy(d_tu_order, h_tu_order.data(), (size_t)num_tus * sizeof(uint32_t), metalMemcpyHostToDevice));
+        }
+    }
+
     double t3a_0 = now_ms();
     {
         mtl_d::DeclPassArgs da{};
         da.d_ts = (uint64_t)d_ts;
         da.d_tus = (uint64_t)d_tus;
+        da.d_tu_order = (uint64_t)d_tu_order;
         da.d_envs = (uint64_t)d_envs;
         da.d_raw_jobs = (uint64_t)d_raw_jobs;
         da.d_tu_func_counts = (uint64_t)d_fcnt;
@@ -1298,8 +1318,11 @@ static void run_decl_pipeline_metal(
     out_ndf = n_def_funcs; out_nds = n_def_structs; out_ndi = n_def_inits;
 
     if (decl_prof) {
-        fprintf(stderr, "[DECL-PROF] 3A=%.2fms 3B-S=%.2fms(%u) 3B-F=%.2fms(%u) 3B-I=%.2fms(%u)\n",
-                out_3a_ms, out_3bs_ms, n_def_structs, out_3bf_ms, n_def_funcs, out_3bi_ms, n_def_inits);
+        uint32_t t0 = (h_tu_order.size() > 0) ? h_tus_ord[h_tu_order[0]].tok_count : 0u;
+        uint32_t t1 = (h_tu_order.size() > 1) ? h_tus_ord[h_tu_order[1]].tok_count : 0u;
+        uint32_t t2 = (h_tu_order.size() > 2) ? h_tus_ord[h_tu_order[2]].tok_count : 0u;
+        fprintf(stderr, "[DECL-PROF] 3A=%.2fms 3B-S=%.2fms(%u) 3B-F=%.2fms(%u) 3B-I=%.2fms(%u) top3_toks=[%u,%u,%u]\n",
+                out_3a_ms, out_3bs_ms, n_def_structs, out_3bf_ms, n_def_funcs, out_3bi_ms, n_def_inits, t0, t1, t2);
     }
 
     (void)d_all_hot_caches;

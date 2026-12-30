@@ -56,6 +56,8 @@ constant constexpr uint32_t CHK_VERBATIM    = 1u << 0;
 constant constexpr uint32_t CHK_IN_VFS      = 1u << 1;
 constant constexpr uint32_t CHK_CLEAN       = 1u << 2;
 constant constexpr uint32_t CHK_PASSTHROUGH = 1u << 3;
+constant constexpr uint32_t CHK_HCACHE      = 1u << 4;
+constant constexpr uint32_t PP_MAX_CACHE_DEPS = 256u;
 
 enum VmdFlags : uint8_t {
     VMD_NONE         = 0,
@@ -225,6 +227,85 @@ struct PpPendingCall {
     uint8_t  arg_need_exp[PP_MAX_PARAMS];
 };
 
+struct HdrCacheMeta {
+    uint32_t out_off;
+    uint32_t out_len;
+    uint32_t gap_off;
+    uint32_t gap_len;
+    uint32_t base_line;
+    uint32_t dep_off;
+    uint16_t dep_cnt;
+    uint16_t _pad;
+    uint32_t _pad2;
+};
+
+struct HdrCacheDep {
+    uint64_t hash;
+    uint32_t def_id;
+    uint32_t _pad;
+};
+
+struct PpHdrCacheDev {
+    device uint32_t*       state;        // [num_buckets * 2]: 0=empty, 1=filling, 2=ready, 3=uncacheable
+    device HdrCacheMeta*   meta;         // [num_buckets * 2]
+    device HdrCacheDep*    deps;         // [deps_cap]
+    device uint32_t*       deps_bump;
+    uint32_t               deps_cap;
+    uint32_t               _pad0;
+    device char*           buf;          // [buf_cap_16 << 4]
+    device uint32_t*       buf_bump_16;
+    uint32_t               buf_cap_16;
+    uint32_t               bucket_mask;  // num_buckets - 1 (power of 2)
+    device const uint32_t* global_bloom; // VFS-wide macro Bloom filter
+};
+
+inline uint32_t hc_bucket_of(uint32_t gap_off, uint32_t gap_len, uint32_t mask) {
+    uint64_t k = ((uint64_t)gap_off << 24) ^ ((uint64_t)gap_len * 0x9e3779b97f4a7c15ull);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    return (uint32_t)k & mask;
+}
+
+struct PpDepLog {
+    uint64_t hash[PP_MAX_CACHE_DEPS];
+    uint32_t def_id[PP_MAX_CACHE_DEPS];
+    uint16_t htab[512];
+    uint32_t cnt;
+    uint32_t overflow;
+
+    inline void reset() device {
+        cnt = 0u;
+        overflow = 0u;
+        device uint32_t* p32 = (device uint32_t*)htab;
+        for (uint32_t i = 0u; i < 256u; i++) p32[i] = 0xFFFFFFFFu;
+    }
+
+    inline void record(uint64_t h, uint32_t did) device {
+        if (overflow) return;
+        uint32_t slot = (uint32_t)(h ^ (h >> 17)) & 511u;
+        for (uint32_t p = 0u; p < 512u; p++) {
+            uint16_t idx = htab[(slot + p) & 511u];
+            if (idx == 0xFFFFu) {
+                if (cnt < PP_MAX_CACHE_DEPS) {
+                    htab[(slot + p) & 511u] = (uint16_t)cnt;
+                    hash[cnt] = h;
+                    def_id[cnt] = did;
+                    cnt++;
+                } else {
+                    overflow = 1u;
+                }
+                return;
+            }
+            if (hash[idx] == h) {
+                if (def_id[idx] != did) overflow = 1u;
+                return;
+            }
+        }
+        overflow = 1u;
+    }
+};
+
 struct PpWorkerScratch {
     device char*          work_buf;      // input/intermediate text buffers for macro expansion
     uint32_t              work_cap;
@@ -234,6 +315,7 @@ struct PpWorkerScratch {
     uint32_t              clean_cap;
     device PpExpFrame*    frames;        // [PP_MAX_EXP_FRAMES]
     device PpPendingCall* calls;         // [16] pending macro calls awaiting arg pre-expansion
+    device PpDepLog*      dlog;          // per-worker dependency log for header cache fill
     uint32_t              counter;
     uint32_t              _pad_ws;
 };
@@ -489,7 +571,14 @@ inline uint32_t pp_u32_to_str(uint32_t v, thread char* buf) {
 
 inline bool pp_is_hws(uchar c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'; }
 
-inline bool pp_arg_might_expand(device const PpTuMem& tm, device const char* s, uint32_t len) {
+inline bool pp_arg_might_expand(
+    device const PpTuMem& tm,
+    device const char* s,
+    uint32_t len,
+    device PpDepLog* dlog = nullptr,
+    device const uint32_t* gbloom = nullptr)
+{
+    bool hit = false;
     for (uint32_t i = 0u; i < len; ) {
         uchar c = (uchar)s[i];
         if (c == '"' || c == '\'') {
@@ -510,13 +599,17 @@ inline bool pp_arg_might_expand(device const PpTuMem& tm, device const char* s, 
             if (h == 0ull) h = 1ull;
             uint32_t il = i - is;
             if (pp_bloom_test(tm.bloom, h) || (il >= 8u && s[is] == '_' && s[is + 1u] == '_')) {
-                return true;
+                hit = true;
+                if (!dlog) return true;
+                break;
+            } else if (dlog && gbloom && pp_gbloom_test(gbloom, h)) {
+                dlog->record(h, UINT32_MAX);
             }
             continue;
         }
         i++;
     }
-    return false;
+    return hit;
 }
 
 GPUCC_NOINLINE uint32_t pp_substitute_func_call(
@@ -743,7 +836,9 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
     bool protect_defined,
     device PpWorkerScratch& ws,
     device char* out,
-    uint32_t out_cap)
+    uint32_t out_cap,
+    device PpDepLog* dlog = nullptr,
+    device const uint32_t* gbloom = nullptr)
 {
     uint32_t wb_pos = 0u;
     uint32_t out_pos = 0u;
@@ -925,6 +1020,7 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                     continue;
                 }
                 if (id_l == 11u && dev_streq_cstr(cur_s + id_s, 11u, "__COUNTER__")) {
+                    if (dlog) dlog->overflow = 1u;
                     char nb[16]; uint32_t nl = pp_u32_to_str(ws.counter++, nb);
                     for (uint32_t k = 0u; k < nl && cur_opos < cur_cap; k++) cur_out[cur_opos++] = nb[k];
                     fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
@@ -964,6 +1060,10 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             }
 
             int32_t mid = pp_find_macro(tm, pool, cur_s + id_s, id_l, h, epoch);
+            if (dlog) {
+                if (mid >= 0) dlog->record(h, tm.vers[mid].def_id);
+                else if (gbloom && pp_gbloom_test(gbloom, h)) dlog->record(h, UINT32_MAX);
+            }
             if (mid < 0 || pp_hides_contains(ws.frames, sp, (uint32_t)mid)) {
                 for (uint32_t k = 0u; k < id_l && cur_opos < cur_cap; k++) cur_out[cur_opos++] = cur_s[id_s + k];
                 fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
@@ -1164,7 +1264,7 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             if (call_sp < 15) {
                 for (uint32_t k = 0u; k < max_arg; k++) {
                     uint32_t al = pc.arg_offs[k * 2u + 1u];
-                    if (al > 0u && pp_arg_might_expand(tm, ws.work_buf + pc.arg_offs[k * 2u], al)) {
+                    if (al > 0u && pp_arg_might_expand(tm, ws.work_buf + pc.arg_offs[k * 2u], al, dlog, gbloom)) {
                         pc.arg_need_exp[k] = 1u;
                         if (first_exp == max_arg) first_exp = k;
                     }
@@ -4046,19 +4146,123 @@ kernel void k_pp_split_emit(
 }
 
 // ============================================================
-// Kernel 2A: Cooperative Fast-Scan (128 thr/TG, 8KB s_bloom, zero-copy passthrough)
+// Header Cache Validation Helpers (Dependency-Tracked, 100% Sound)
 // ============================================================
-struct PpFastScanArgs {
-    device const char*     d_vfs_data;
-    device const PpTuMem*  d_tumems;
-    device const uint32_t* d_tu_coff;
-    device PpChunk*        d_flat_chunks;
-    uint32_t               num_tus;
-    uint32_t               _pad;
+inline bool hc_bloom_test_dev(device const uint32_t* bloom, uint64_t h) {
+    return pp_bloom_test(bloom, h);
+}
+inline bool hc_bloom_test_tg(threadgroup const uint32_t* bloom, uint64_t h) {
+    return pp_bloom_test_tg(bloom, h);
+}
+
+inline bool pp_validate_hdr_cache_tg(
+    device const PpTuMem& tm,
+    thread const PpSharedPool& pool,
+    threadgroup const uint32_t* s_bloom,
+    thread const PpChunk& ch,
+    thread const HdrCacheMeta& m,
+    device const HdrCacheDep* all_deps)
+{
+    if (m.gap_off != ch.gap_off || m.gap_len != ch.gap_len || m.base_line != ch.base_line) return false;
+    uint32_t d0 = m.dep_off;
+    uint32_t dc = m.dep_cnt;
+    uint32_t ep = ch.epoch;
+    for (uint32_t k = 0u; k < dc; k++) {
+        HdrCacheDep dep = all_deps[d0 + k];
+        if (dep.def_id == UINT32_MAX) {
+            if (hc_bloom_test_tg(s_bloom, dep.hash)) {
+                uint16_t cur = tm.hash_head[(uint32_t)(dep.hash & PP_HASH_MASK)];
+                while (cur != PP_HASH_EMPTY) {
+                    PpMacroVer v = tm.vers[cur];
+                    if (v.def_epoch <= ep && ep < v.undef_epoch) {
+                        if (pool.defs[v.def_id].name_hash == dep.hash) return false;
+                    }
+                    cur = v.next;
+                }
+            }
+        } else {
+            if (!hc_bloom_test_tg(s_bloom, dep.hash)) return false;
+            uint16_t cur = tm.hash_head[(uint32_t)(dep.hash & PP_HASH_MASK)];
+            bool found = false;
+            while (cur != PP_HASH_EMPTY) {
+                PpMacroVer v = tm.vers[cur];
+                if (v.def_epoch <= ep && ep < v.undef_epoch && v.def_id == dep.def_id) {
+                    found = true;
+                    break;
+                }
+                cur = v.next;
+            }
+            if (!found) return false;
+        }
+    }
+    return true;
+}
+
+inline bool pp_validate_hdr_cache_dev(
+    device const PpTuMem& tm,
+    thread const PpSharedPool& pool,
+    device const uint32_t* bloom,
+    thread const PpChunk& ch,
+    thread const HdrCacheMeta& m,
+    device const HdrCacheDep* all_deps)
+{
+    if (m.gap_off != ch.gap_off || m.gap_len != ch.gap_len || m.base_line != ch.base_line) return false;
+    uint32_t d0 = m.dep_off;
+    uint32_t dc = m.dep_cnt;
+    uint32_t ep = ch.epoch;
+    for (uint32_t k = 0u; k < dc; k++) {
+        HdrCacheDep dep = all_deps[d0 + k];
+        if (dep.def_id == UINT32_MAX) {
+            if (hc_bloom_test_dev(bloom, dep.hash)) {
+                uint16_t cur = tm.hash_head[(uint32_t)(dep.hash & PP_HASH_MASK)];
+                while (cur != PP_HASH_EMPTY) {
+                    PpMacroVer v = tm.vers[cur];
+                    if (v.def_epoch <= ep && ep < v.undef_epoch) {
+                        if (pool.defs[v.def_id].name_hash == dep.hash) return false;
+                    }
+                    cur = v.next;
+                }
+            }
+        } else {
+            if (!hc_bloom_test_dev(bloom, dep.hash)) return false;
+            uint16_t cur = tm.hash_head[(uint32_t)(dep.hash & PP_HASH_MASK)];
+            bool found = false;
+            while (cur != PP_HASH_EMPTY) {
+                PpMacroVer v = tm.vers[cur];
+                if (v.def_epoch <= ep && ep < v.undef_epoch && v.def_id == dep.def_id) {
+                    found = true;
+                    break;
+                }
+                cur = v.next;
+            }
+            if (!found) return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================
+// Kernel 2A: Cooperative Fast-Resolve (128 thr/TG, 8KB s_bloom, HCACHE + PASSTHROUGH!)
+// ============================================================
+struct PpFastResolveArgs {
+    device const char*        d_vfs_data;
+    device const PpTuMem*     d_tumems;
+    device const uint32_t*    d_tu_coff;
+    device PpChunk*           d_flat_chunks;
+    device const VfsMacroDef* d_defs;
+    device const PpParamSpan* d_params;
+    device const char*        d_vmd_text;
+    device const uint32_t*    d_num_defs;
+    PpHdrCacheDev             hc;
+    device uint32_t*          d_miss_cids;
+    device uint32_t*          d_num_misses;
+    device uint32_t*          d_stats; // [0]=hc_hits [1]=raw_hits [2]=hc_fills [3]=dlog_ovf [4]=hc_full
+    uint32_t                  num_tus;
+    uint32_t                  max_defs;
 };
 
-kernel void k_pp_fast_scan_chunks(
-    constant PpFastScanArgs& a [[buffer(0)]],
+kernel void k_pp_fast_resolve(
+    constant PpFastResolveArgs& a [[buffer(0)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tu_id [[threadgroup_position_in_grid]])
 {
@@ -4070,6 +4274,10 @@ kernel void k_pp_fast_scan_chunks(
         s_bloom[i] = tm.bloom[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t nd = *a.d_num_defs;
+    if (nd > a.max_defs) nd = a.max_defs;
+    PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
 
     uint32_t base = a.d_tu_coff[tu_id];
     uint32_t end  = a.d_tu_coff[tu_id + 1u];
@@ -4086,13 +4294,44 @@ kernel void k_pp_fast_scan_chunks(
         bool is_clean = (ch.flags & CHK_CLEAN) != 0u;
         bool is_verb  = (ch.flags & CHK_VERBATIM) != 0u;
 
-        if (is_vfs && is_clean) {
-            if (is_verb) {
-                a.d_flat_chunks[cid].out_off = ch.gap_off;
-                a.d_flat_chunks[cid].out_len = slen;
-                a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
-                continue;
+        if (is_vfs && is_clean && is_verb) {
+            a.d_flat_chunks[cid].out_off = ch.gap_off;
+            a.d_flat_chunks[cid].out_len = slen;
+            a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
+            if (a.d_stats) atomicAdd(a.d_stats + 1, 1u);
+            continue;
+        }
+
+        // Cross-TU dependency-validated header chunk cache probe (4 x 2-way)
+        if (a.hc.state && is_vfs && !is_verb) {
+            uint32_t b0 = hc_bucket_of(ch.gap_off, ch.gap_len, a.hc.bucket_mask);
+            bool hit = false;
+            for (uint32_t p = 0u; p < 4u && !hit; p++) {
+                uint32_t bbase = ((b0 + p) & a.hc.bucket_mask) * 2u;
+                for (uint32_t w = 0u; w < 2u; w++) {
+                    uint32_t slot = bbase + w;
+                    uint32_t stv = atomic_load_explicit((device atomic_uint*)(a.hc.state + slot), memory_order_relaxed);
+                    if (stv == 2u) {
+                        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                        HdrCacheMeta m = a.hc.meta[slot];
+                        if (m.gap_off == ch.gap_off && m.gap_len == ch.gap_len && m.base_line == ch.base_line &&
+                            pp_validate_hdr_cache_tg(tm, pool, s_bloom, ch, m, a.hc.deps)) {
+                            a.d_flat_chunks[cid].out_off = m.out_off;
+                            a.d_flat_chunks[cid].out_len = m.out_len;
+                            a.d_flat_chunks[cid].flags = ch.flags | CHK_HCACHE;
+                            if (a.d_stats) atomicAdd(a.d_stats + 0, 1u);
+                            hit = true;
+                            break;
+                        }
+                    } else if (stv == 0u) {
+                        p = 4u; break;
+                    }
+                }
             }
+            if (hit) continue;
+        }
+
+        if (is_vfs && is_clean && !is_verb) {
             device const char* src = a.d_vfs_data + ch.gap_off;
             bool might_expand = false;
             for (uint32_t i = 0u; i < slen; ) {
@@ -4128,14 +4367,144 @@ kernel void k_pp_fast_scan_chunks(
                 a.d_flat_chunks[cid].out_off = ch.gap_off;
                 a.d_flat_chunks[cid].out_len = slen;
                 a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
+                if (a.d_stats) atomicAdd(a.d_stats + 1, 1u);
                 continue;
             }
         }
+
+        uint32_t mpos = atomicAdd(a.d_num_misses, 1u);
+        a.d_miss_cids[mpos] = cid;
     }
 }
 
 // ============================================================
-// Kernel 2B: High-Occupancy Chunk Macro Expander (uniform wid, staticTG=0, sequential TU locality!)
+// Kernel 2A-dedup: Partition misses into unique (fill first) & duplicate chunks
+// ============================================================
+struct PpDedupArgs {
+    device const PpChunk*  d_flat_chunks;
+    device const uint32_t* d_miss_cids;
+    device uint32_t*       d_dedup_ht; // [65536] zeroed
+    device uint32_t*       d_uniq_cids;
+    device uint32_t*       d_uniq_cnt;
+    device uint32_t*       d_dup_cids;
+    device uint32_t*       d_dup_cnt;
+    uint32_t               num_misses;
+    uint32_t               _pad;
+};
+
+kernel void k_pp_dedup_misses(
+    constant PpDedupArgs& a [[buffer(0)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= a.num_misses) return;
+    uint32_t cid = a.d_miss_cids[idx];
+    PpChunk ch = a.d_flat_chunks[cid];
+    if ((ch.flags & CHK_IN_VFS) && !(ch.flags & CHK_VERBATIM)) {
+        uint32_t slot = hc_bucket_of(ch.gap_off, ch.gap_len, 65535u);
+        uint32_t key = (ch.gap_off ^ (ch.gap_len * 2654435761u) ^ (ch.base_line * 40503u)) | 1u;
+        uint32_t prev = atomicCAS(a.d_dedup_ht + slot, 0u, key);
+        if (prev == key) {
+            a.d_dup_cids[atomicAdd(a.d_dup_cnt, 1u)] = cid;
+            return;
+        }
+    }
+    a.d_uniq_cids[atomicAdd(a.d_uniq_cnt, 1u)] = cid;
+}
+
+// ============================================================
+// Kernel 2A-recheck: Re-check duplicate chunks against freshly populated header cache
+// ============================================================
+struct PpRecheckDupsArgs {
+    device const PpTuMem*     d_tumems;
+    device PpChunk*           d_flat_chunks;
+    device const VfsMacroDef* d_defs;
+    device const PpParamSpan* d_params;
+    device const char*        d_vmd_text;
+    device const uint32_t*    d_num_defs;
+    PpHdrCacheDev             hc;
+    device const uint32_t*    d_dup_cids;
+    device uint32_t*          d_rem_cids;
+    device uint32_t*          d_rem_cnt;
+    device uint32_t*          d_stats;
+    uint32_t                  num_dups;
+    uint32_t                  max_defs;
+};
+
+kernel void k_pp_recheck_dups(
+    constant PpRecheckDupsArgs& a [[buffer(0)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= a.num_dups) return;
+    uint32_t cid = a.d_dup_cids[idx];
+    PpChunk ch = a.d_flat_chunks[cid];
+    device const PpTuMem& tm = a.d_tumems[ch.tu_id];
+    uint32_t nd = *a.d_num_defs;
+    if (nd > a.max_defs) nd = a.max_defs;
+    PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
+
+    if (a.hc.state) {
+        uint32_t b0 = hc_bucket_of(ch.gap_off, ch.gap_len, a.hc.bucket_mask);
+        for (uint32_t p = 0u; p < 4u; p++) {
+            uint32_t bbase = ((b0 + p) & a.hc.bucket_mask) * 2u;
+            for (uint32_t w = 0u; w < 2u; w++) {
+                uint32_t slot = bbase + w;
+                uint32_t stv = atomic_load_explicit((device atomic_uint*)(a.hc.state + slot), memory_order_relaxed);
+                if (stv == 2u) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    HdrCacheMeta m = a.hc.meta[slot];
+                    if (m.gap_off == ch.gap_off && m.gap_len == ch.gap_len && m.base_line == ch.base_line &&
+                        pp_validate_hdr_cache_dev(tm, pool, tm.bloom, ch, m, a.hc.deps)) {
+                        a.d_flat_chunks[cid].out_off = m.out_off;
+                        a.d_flat_chunks[cid].out_len = m.out_len;
+                        a.d_flat_chunks[cid].flags = ch.flags | CHK_HCACHE;
+                        if (a.d_stats) atomicAdd(a.d_stats + 0, 1u);
+                        return;
+                    }
+                } else if (stv == 0u) {
+                    p = 4u; break;
+                }
+            }
+        }
+    }
+    a.d_rem_cids[atomicAdd(a.d_rem_cnt, 1u)] = cid;
+}
+
+// ============================================================
+// Kernel 2A-sort: 2-pass GPU TU-grouper for L2/SLC locality in k_pp_expand_chunks
+// ============================================================
+struct PpTuSortArgs {
+    device const PpChunk*  d_flat_chunks;
+    device const uint32_t* d_cids;
+    device uint32_t*       d_tu_cnt;
+    device const uint32_t* d_tu_off;
+    device uint32_t*       d_tu_pos;
+    device uint32_t*       d_sorted_cids;
+    uint32_t               num_cids;
+    uint32_t               _pad;
+};
+
+kernel void k_pp_count_tu_misses(
+    constant PpTuSortArgs& a [[buffer(0)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= a.num_cids) return;
+    uint32_t tu = a.d_flat_chunks[a.d_cids[idx]].tu_id;
+    atomicAdd(a.d_tu_cnt + tu, 1u);
+}
+
+kernel void k_pp_scatter_tu_misses(
+    constant PpTuSortArgs& a [[buffer(0)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= a.num_cids) return;
+    uint32_t cid = a.d_cids[idx];
+    uint32_t tu = a.d_flat_chunks[cid].tu_id;
+    uint32_t dst = a.d_tu_off[tu] + atomicAdd(a.d_tu_pos + tu, 1u);
+    a.d_sorted_cids[dst] = cid;
+}
+
+// ============================================================
+// Kernel 2B: High-Occupancy Chunk Macro Expander (uniform wid, staticTG=0, TU-sorted, hc fill!)
 // ============================================================
 struct PpPass2Args {
     GpuVfs                    vfs;
@@ -4149,7 +4518,10 @@ struct PpPass2Args {
     device const PpParamSpan* d_params;
     device const char*        d_vmd_text;
     device const uint32_t*    d_num_defs;
-    uint32_t                  total_chunks;
+    device const uint32_t*    d_work_cids;     // TU-sorted miss cids
+    PpHdrCacheDev             hc;
+    device uint32_t*          d_stats;
+    uint32_t                  num_work;
     uint32_t                  stage_cap_16;
     uint32_t                  max_defs;
     uint32_t                  _pad;
@@ -4165,14 +4537,14 @@ kernel void k_pp_expand_chunks(
     PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
 
     while (true) {
-        uint32_t cid = atomicAdd(a.d_next_chunk, 1u);
-        if (cid >= a.total_chunks) break;
+        uint32_t mi = atomicAdd(a.d_next_chunk, 1u);
+        if (mi >= a.num_work) break;
 
+        uint32_t cid = a.d_work_cids ? a.d_work_cids[mi] : mi;
         PpChunk ch = a.d_flat_chunks[cid];
-        if (ch.flags & CHK_PASSTHROUGH) continue;
+        if (ch.flags & (CHK_PASSTHROUGH | CHK_HCACHE)) continue;
         device const PpTuMem& tm = a.d_tumems[ch.tu_id];
 
-        device const char* src = nullptr;
         uint32_t slen = ch.gap_len;
         if (slen == 0u) {
             a.d_flat_chunks[cid].out_off = 0u;
@@ -4181,6 +4553,57 @@ kernel void k_pp_expand_chunks(
         }
         bool is_vfs   = (ch.flags & CHK_IN_VFS) != 0u;
         bool is_clean = (ch.flags & CHK_CLEAN) != 0u;
+        bool is_verb  = (ch.flags & CHK_VERBATIM) != 0u;
+
+        // Re-check header cache & optionally claim an empty slot to populate
+        bool claim_fill = false;
+        uint32_t fill_slot = UINT32_MAX;
+        if (a.hc.state && is_vfs && !is_verb) {
+            uint32_t b0 = hc_bucket_of(ch.gap_off, ch.gap_len, a.hc.bucket_mask);
+            bool hit = false;
+            bool saw_busy = false;
+            int same_key_ready = 0;
+            uint32_t first_empty = UINT32_MAX;
+            for (uint32_t p = 0u; p < 4u && !hit; p++) {
+                uint32_t bbase = ((b0 + p) & a.hc.bucket_mask) * 2u;
+                for (uint32_t w = 0u; w < 2u; w++) {
+                    uint32_t slot = bbase + w;
+                    uint32_t stv = atomic_load_explicit((device atomic_uint*)(a.hc.state + slot), memory_order_relaxed);
+                    if (stv == 2u) {
+                        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                        HdrCacheMeta m = a.hc.meta[slot];
+                        if (m.gap_off == ch.gap_off && m.gap_len == ch.gap_len && m.base_line == ch.base_line) {
+                            if (pp_validate_hdr_cache_dev(tm, pool, tm.bloom, ch, m, a.hc.deps)) {
+                                a.d_flat_chunks[cid].out_off = m.out_off;
+                                a.d_flat_chunks[cid].out_len = m.out_len;
+                                a.d_flat_chunks[cid].flags = ch.flags | CHK_HCACHE;
+                                if (a.d_stats) atomicAdd(a.d_stats + 0, 1u);
+                                hit = true;
+                                break;
+                            }
+                            same_key_ready++;
+                        }
+                    } else if (stv == 1u) {
+                        saw_busy = true;
+                    } else if (stv == 0u) {
+                        if (first_empty == UINT32_MAX) first_empty = slot;
+                        p = 4u; break;
+                    }
+                }
+            }
+            if (hit) continue;
+            if (!saw_busy && same_key_ready < 4 && first_empty != UINT32_MAX && ws.dlog) {
+                if (atomicCAS(a.hc.state + first_empty, 0u, 1u) == 0u) {
+                    claim_fill = true;
+                    fill_slot = first_empty;
+                }
+            }
+        }
+
+        device PpDepLog* dlog = claim_fill ? ws.dlog : nullptr;
+        if (dlog) dlog->reset();
+
+        device const char* src = nullptr;
         if (is_vfs) {
             if (is_clean) {
                 src = a.vfs.d_data + ch.gap_off;
@@ -4192,6 +4615,10 @@ kernel void k_pp_expand_chunks(
             src = tm.gap_buf + ch.gap_off;
         }
         if (slen == 0u) {
+            if (claim_fill) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                atomicExch(a.hc.state + fill_slot, 3u);
+            }
             a.d_flat_chunks[cid].out_off = 0u;
             a.d_flat_chunks[cid].out_len = 0u;
             continue;
@@ -4199,7 +4626,7 @@ kernel void k_pp_expand_chunks(
 
         uint32_t elen = 0u;
         device const char* final_ptr = src;
-        if (ch.flags & CHK_VERBATIM) {
+        if (is_verb) {
             elen = slen;
             final_ptr = src;
         } else {
@@ -4229,6 +4656,8 @@ kernel void k_pp_expand_chunks(
                             (id_l >= 8u && src[id_s] == '_' && src[id_s + 1u] == '_')) {
                             might_expand = true;
                             break;
+                        } else if (dlog && a.hc.global_bloom && pp_gbloom_test(a.hc.global_bloom, h)) {
+                            dlog->record(h, UINT32_MAX);
                         }
                         continue;
                     }
@@ -4242,9 +4671,52 @@ kernel void k_pp_expand_chunks(
                 GpuVfs local_vfs = a.vfs;
                 elen = pp_expand_iterative(
                     tm, pool, local_vfs, src, slen, ch.epoch, ch.base_line, ch.file_id,
-                    false, ws, ws.out_buf, ws.out_cap);
+                    false, ws, ws.out_buf, ws.out_cap, dlog, a.hc.global_bloom);
                 final_ptr = ws.out_buf;
             }
+        }
+
+        // Populate header cache directly (skipping d_stage_buf copy when cached!)
+        if (claim_fill) {
+            bool ok = (!dlog->overflow && elen > 0u && elen <= 1048576u);
+            if (ok) {
+                uint32_t h_units = (elen + 15u) >> 4;
+                if (h_units == 0u) h_units = 1u;
+                uint32_t h_off16 = atomicAdd(a.hc.buf_bump_16, h_units);
+                uint32_t d_off   = (dlog->cnt > 0u) ? atomicAdd(a.hc.deps_bump, dlog->cnt) : 0u;
+                if (h_off16 + h_units <= a.hc.buf_cap_16 && d_off + dlog->cnt <= a.hc.deps_cap) {
+                    uint32_t h_byte_off = h_off16 << 4;
+                    device char* dst = a.hc.buf + h_byte_off;
+                    if ((((uintptr_t)final_ptr) & 3u) == 0u) {
+                        device const uint32_t* s32 = (device const uint32_t*)final_ptr;
+                        device uint32_t* d32 = (device uint32_t*)dst;
+                        uint32_t nw = elen >> 2;
+                        for (uint32_t i = 0u; i < nw; i++) d32[i] = s32[i];
+                        for (uint32_t i = nw << 2; i < elen; i++) dst[i] = final_ptr[i];
+                    } else {
+                        for (uint32_t i = 0u; i < elen; i++) dst[i] = final_ptr[i];
+                    }
+                    for (uint32_t k = 0u; k < dlog->cnt; k++) {
+                        a.hc.deps[d_off + k] = HdrCacheDep{dlog->hash[k], dlog->def_id[k], 0u};
+                    }
+                    a.hc.meta[fill_slot] = HdrCacheMeta{
+                        h_byte_off, elen, ch.gap_off, ch.gap_len, ch.base_line,
+                        d_off, (uint16_t)dlog->cnt, 0u, 0u
+                    };
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomicExch(a.hc.state + fill_slot, 2u);
+                    if (a.d_stats) atomicAdd(a.d_stats + 2, 1u);
+                    a.d_flat_chunks[cid].out_off = h_byte_off;
+                    a.d_flat_chunks[cid].out_len = elen;
+                    a.d_flat_chunks[cid].flags = ch.flags | CHK_HCACHE;
+                    continue;
+                }
+                if (a.d_stats) atomicAdd(a.d_stats + 4, 1u);
+            } else if (a.d_stats && dlog->overflow) {
+                atomicAdd(a.d_stats + 3, 1u);
+            }
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            atomicExch(a.hc.state + fill_slot, 3u);
         }
 
         uint32_t units = (elen + 15u) >> 4;
@@ -4301,6 +4773,7 @@ struct PpGatherArgs {
     device const uint32_t* d_chunk_dst_off; // prefix sum of (out_len + trailing '\0' for last chunk of TU)
     device const char*     d_stage_buf;
     device const char*     d_vfs_data;
+    device const char*     d_hcache_buf;
     device char*           d_out_src;
     device const uint32_t* d_tu_coff;
     device TuDesc*         d_tus;
@@ -4317,9 +4790,11 @@ kernel void k_pp_gather_chunks(
     PpChunk ch = a.d_flat_chunks[bid];
     uint32_t dst_off = a.d_chunk_dst_off[bid];
     uint32_t len = ch.out_len;
-    device const char* src = (ch.flags & CHK_PASSTHROUGH)
-        ? (a.d_vfs_data + ch.out_off)
-        : (a.d_stage_buf + ch.out_off);
+    device const char* src = (ch.flags & CHK_HCACHE)
+        ? (a.d_hcache_buf + ch.out_off)
+        : ((ch.flags & CHK_PASSTHROUGH)
+            ? (a.d_vfs_data + ch.out_off)
+            : (a.d_stage_buf + ch.out_off));
     device char* dst = a.d_out_src + dst_off;
     for (uint32_t i = tid; i < len; i += 128u) {
         dst[i] = src[i];

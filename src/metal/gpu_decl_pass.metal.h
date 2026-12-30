@@ -3313,6 +3313,19 @@ inline uint32_t alloc_def_func_slot(
     return (slot < max_def_funcs) ? slot : UINT32_MAX;
 }
 
+inline uint32_t alloc_def_struct_slot(
+    device uint32_t* d_def_struct_cnt, uint32_t max_def_structs,
+    thread uint32_t& dstr_chunk_base, thread uint32_t& dstr_chunk_rem)
+{
+    if (dstr_chunk_rem == 0u) {
+        dstr_chunk_base = atomicAdd(d_def_struct_cnt, 32u);
+        dstr_chunk_rem = 32u;
+    }
+    uint32_t slot = dstr_chunk_base++;
+    dstr_chunk_rem--;
+    return (slot < max_def_structs) ? slot : UINT32_MAX;
+}
+
 inline bool struct_body_can_defer(device const TokenStreamSoA& ts, uint32_t lb, uint32_t rb) {
     device const uint8_t* kinds = ts.d_kind;
     for (uint32_t p = lb + 1u; p < rb; p++) {
@@ -3333,7 +3346,9 @@ GPUCC_NOINLINE bool try_defer_struct_decl(
     device TuEnv& env,
     device DeferredStructDef* d_def_structs,
     device uint32_t* d_def_struct_cnt,
-    uint32_t max_def_structs)
+    uint32_t max_def_structs,
+    thread uint32_t& dstr_chunk_base,
+    thread uint32_t& dstr_chunk_rem)
 {
     if (!d_def_structs || !d_def_struct_cnt || max_def_structs == 0u) return false;
     uint32_t p0 = cur.pos;
@@ -3403,8 +3418,8 @@ GPUCC_NOINLINE bool try_defer_struct_decl(
         stid = tu_alloc_type(env, tr);
     }
 
-    uint32_t di = atomicAdd(d_def_struct_cnt, 1u);
-    if (di >= max_def_structs) {
+    uint32_t di = alloc_def_struct_slot(d_def_struct_cnt, max_def_structs, dstr_chunk_base, dstr_chunk_rem);
+    if (di == UINT32_MAX) {
         cur.pos = p0;
         return false;
     }
@@ -3470,7 +3485,7 @@ GPUCC_NOINLINE bool try_defer_func_decl(
         uint8_t k = tp.kind();
         if (k == TK_ATTRIBUTE || k == TK_EXTENSION || k == TK_NORETURN || k == TK_THREAD || k == TK_ALIGNAS) {
             skip_gnu_attrs(tp, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
-            if (dattr.asm_len > 0u || dattr.sec_len > 0u || dattr.alias_len > 0u || dattr.mode_bytes != 0u) return false;
+            if (dattr.alias_len > 0u || dattr.mode_bytes != 0u) return false;
             continue;
         }
         if (k == TK_STATIC)   { dflags |= SF_STATIC; tp.pos++; continue; }
@@ -3545,7 +3560,7 @@ GPUCC_NOINLINE bool try_defer_func_decl(
     tp.pos = rp + 1u;
     if (is_gnu_attr_start(tp.kind())) {
         skip_gnu_attrs(tp, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
-        if (dattr.asm_len > 0u || dattr.sec_len > 0u || dattr.alias_len > 0u || dattr.mode_bytes != 0u) return false;
+        if (dattr.alias_len > 0u || dattr.mode_bytes != 0u) return false;
     }
 
     uint8_t after_k = tp.kind();
@@ -3581,6 +3596,7 @@ GPUCC_NOINLINE bool try_defer_func_decl(
             sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_EXTERN;
             sr.section = SEC_UNDEF; sr.is_defined = 0u;
             sr.is_weak = (dflags & SF_WEAK) ? 1u : 0u;
+            sr.asm_name_off = dattr.asm_off; sr.asm_name_len = dattr.asm_len;
             sr.val = (int64_t)(didx + 1u);
             sid = tu_add_sym(env, env.sym_hash, sr);
             if (sid < 0) {
@@ -3600,6 +3616,7 @@ GPUCC_NOINLINE bool try_defer_func_decl(
             d_def_funcs[didx] = df;
         } else {
             if (dflags & SF_WEAK) env.syms[sid].is_weak = 1u;
+            if (dattr.asm_len > 0u) { env.syms[sid].asm_name_off = dattr.asm_off; env.syms[sid].asm_name_len = dattr.asm_len; }
         }
         cur.pos = next_pos;
         return true;
@@ -3610,11 +3627,15 @@ GPUCC_NOINLINE bool try_defer_func_decl(
     uint32_t didx = alloc_def_func_slot(d_def_func_cnt, max_def_funcs, def_chunk_base, def_chunk_rem);
     if (didx == UINT32_MAX) return false;
 
+    uint8_t fsec = (dattr.sec_len > 0u)
+        ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16u)
+        : SEC_TEXT;
     if (sid < 0) {
         SymRec sr = {}; sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
         sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC;
-        sr.linkage = link; sr.section = SEC_TEXT; sr.is_defined = 1u;
+        sr.linkage = link; sr.section = fsec; sr.is_defined = 1u;
         sr.is_weak = (dflags & SF_WEAK) ? 1u : 0u;
+        sr.asm_name_off = dattr.asm_off; sr.asm_name_len = dattr.asm_len;
         sr.val = (int64_t)(didx + 1u);
         sid = tu_add_sym(env, env.sym_hash, sr);
         if (sid < 0) return false;
@@ -3625,10 +3646,11 @@ GPUCC_NOINLINE bool try_defer_func_decl(
         }
         env.syms[sid].type_id    = UINT32_MAX;
         env.syms[sid].linkage    = link;
-        env.syms[sid].section    = SEC_TEXT;
+        env.syms[sid].section    = fsec;
         env.syms[sid].is_defined = 1u;
         env.syms[sid].val        = (int64_t)(didx + 1u);
         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1u;
+        if (dattr.asm_len > 0u) { env.syms[sid].asm_name_off = dattr.asm_off; env.syms[sid].asm_name_len = dattr.asm_len; }
     }
 
     uint32_t jslot = n_jobs++;
@@ -3901,6 +3923,8 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
     int retry_cnt = 0;
     uint32_t def_chunk_base = 0u;
     uint32_t def_chunk_rem  = 0u;
+    uint32_t dstr_chunk_base = 0u;
+    uint32_t dstr_chunk_rem  = 0u;
 
     while (cur.pos < cur.end && cur.kind() != TK_EOF) {
         if (cur.match(TK_SEMI)) continue;
@@ -3974,7 +3998,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
         // Fast Phase 3A deferrals (skip bodies in O(1) via d_match!)
         uint8_t k0 = cur.kind();
         if (d_def_structs && (k0 == TK_TYPEDEF || k0 == TK_STRUCT || k0 == TK_UNION) &&
-            try_defer_struct_decl(cur, ts, td.tu_id, env, d_def_structs, d_def_struct_cnt, max_def_structs)) {
+            try_defer_struct_decl(cur, ts, td.tu_id, env, d_def_structs, d_def_struct_cnt, max_def_structs, dstr_chunk_base, dstr_chunk_rem)) {
             continue;
         }
         if (d_def_funcs && k0 != TK_TYPEDEF && k0 != TK_ENUM && k0 != TK_HASH && k0 != TK_ASM && k0 != TK_STATIC_ASSERT &&
@@ -4268,6 +4292,15 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
         for (uint32_t i = 0u; i < def_chunk_rem; i++) {
             uint32_t slot = def_chunk_base + i;
             if (slot < max_def_funcs) d_def_funcs[slot].skip = 1u;
+        }
+    }
+    if (d_def_structs && dstr_chunk_rem > 0u) {
+        for (uint32_t i = 0u; i < dstr_chunk_rem; i++) {
+            uint32_t slot = dstr_chunk_base + i;
+            if (slot < max_def_structs) {
+                d_def_structs[slot].done = 1u;
+                d_def_structs[slot].parsed = 1u;
+            }
         }
     }
     env.single_threaded = 0u;
