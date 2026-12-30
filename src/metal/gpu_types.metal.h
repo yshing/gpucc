@@ -170,8 +170,8 @@ struct SymRec {
 };
 
 constant constexpr uint32_t TU_SYM_HASH_CAP = 16384u;
-constant constexpr uint32_t DHC_SYM_CAP     = 256u;
-constant constexpr uint32_t DHC_TAG_CAP     = 128u;
+constant constexpr uint32_t DHC_SYM_CAP     = 512u;
+constant constexpr uint32_t DHC_TAG_CAP     = 256u;
 
 struct DeclHotCache {
     uint64_t sym_h[DHC_SYM_CAP];

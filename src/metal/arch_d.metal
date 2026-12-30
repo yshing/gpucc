@@ -1,74 +1,16 @@
 #include "gpu_ir.metal.h"
+#include "gpu_decl_kernels.metal.h"
 #include "gpu_par_split.metal.h"
 #include "gpu_elf.metal.h"
 
 // ============================================================
 // Arch D Metal Compute Kernels (Clean Core IR Pipeline)
-//   D0: k_decl_pass + k_compact_func_jobs_d
+//   D0: k_decl_pass + Phase 3B parallel decl kernels + k_compact_func_jobs_d
 //   D1: k_arch_d_parse_to_ir (FuncCompilerT<X64IrRec>)
 //   D2: k_arch_d_opt_regalloc (peephole + branch fusion + callee-saved regalloc)
 //   D3: k_arch_d_lower_x86 (32-lane SIMDgroup-cooperative parallel lowering)
 //   D4: ELF64 emission kernels (from gpu_elf.metal.h)
 // ============================================================
-
-struct DeclPassArgs {
-    device const TokenStreamSoA* d_ts;
-    device TuDesc*        d_tus;
-    device TuEnv*         d_envs;
-    device FuncJob*       d_raw_jobs;
-    device uint32_t*      d_tu_func_counts;
-    device DeclScratch*   d_decl_scratches;
-    uint32_t              num_tus;
-    uint32_t              max_jobs_per_tu;
-};
-
-kernel void k_decl_pass(
-    constant DeclPassArgs& a [[buffer(0)]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]])
-{
-    if (tid != 0u || bid >= a.num_tus) return;
-    uint32_t tu = bid;
-    device FuncJob* my_jobs = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
-    uint32_t n_jobs = 0u;
-    run_tu_decl_pass_dev(*a.d_ts, a.d_tus[tu], a.d_envs[tu], my_jobs, a.max_jobs_per_tu, n_jobs, &a.d_decl_scratches[tu]);
-    a.d_tus[tu].func_start = tu * a.max_jobs_per_tu;
-    a.d_tus[tu].func_count = n_jobs;
-    a.d_tu_func_counts[tu] = n_jobs;
-}
-
-struct CompactFuncJobsArgs {
-    device const FuncJob*  d_raw_jobs;
-    device const uint32_t* d_tu_counts;
-    device const uint32_t* d_tu_offsets;
-    device TuDesc*         d_tus;
-    device FuncJob*        d_flat_jobs;
-    device uint32_t*       d_sort_keys;
-    device uint32_t*       d_sort_vals;
-    uint32_t               num_tus;
-    uint32_t               max_jobs_per_tu;
-};
-
-kernel void k_compact_func_jobs_d(
-    constant CompactFuncJobsArgs& a [[buffer(0)]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint bsz [[threads_per_threadgroup]])
-{
-    uint32_t tu = bid;
-    if (tu >= a.num_tus) return;
-    uint32_t cnt = a.d_tu_counts[tu];
-    uint32_t dst_base = a.d_tu_offsets[tu];
-    if (tid == 0u) a.d_tus[tu].func_start = dst_base;
-    device const FuncJob* src = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
-    for (uint32_t i = tid; i < cnt; i += bsz) {
-        uint32_t gidx = dst_base + i;
-        FuncJob fj = src[i];
-        a.d_flat_jobs[gidx] = fj;
-        a.d_sort_keys[gidx] = fj.tok_len;
-        a.d_sort_vals[gidx] = gidx;
-    }
-}
 
 struct ArchDParseToIrArgs {
     device const TokenStreamSoA* d_ts;

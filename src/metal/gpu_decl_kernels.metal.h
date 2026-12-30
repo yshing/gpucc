@@ -1,0 +1,862 @@
+#pragma once
+#include "gpu_decl_pass.metal.h"
+
+// ============================================================
+// Shared Arch D Decl Kernels (Phase 3A + Parallel Phase 3B!)
+// Included by both arch_d.metal (x86-64) and arch_d_arm64.metal.
+// ============================================================
+
+struct DeclPassArgs {
+    device const TokenStreamSoA* d_ts;
+    device TuDesc*               d_tus;
+    device TuEnv*                d_envs;
+    device FuncJob*              d_raw_jobs;
+    device uint32_t*             d_tu_func_counts;
+    device DeclScratch*          d_decl_scratches;
+    device DeferredFuncDecl*     d_def_funcs;
+    device uint32_t*             d_def_func_cnt;
+    device DeferredStructDef*    d_def_structs;
+    device uint32_t*             d_def_struct_cnt;
+    device DeferredGlobalInit*   d_def_inits;
+    device uint32_t*             d_def_init_cnt;
+    uint32_t                     num_tus;
+    uint32_t                     max_jobs_per_tu;
+    uint32_t                     max_def_funcs;
+    uint32_t                     max_def_structs;
+    uint32_t                     max_def_inits;
+    uint32_t                     _pad;
+};
+
+kernel void k_decl_pass(
+    constant DeclPassArgs& a [[buffer(0)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (tid != 0u || bid >= a.num_tus) return;
+    uint32_t tu = bid;
+    device FuncJob* my_jobs = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
+    uint32_t n_jobs = 0u;
+    run_tu_decl_pass_dev(
+        *a.d_ts, a.d_tus[tu], a.d_envs[tu], my_jobs, a.max_jobs_per_tu, n_jobs,
+        &a.d_decl_scratches[tu],
+        a.d_def_funcs, a.d_def_func_cnt, a.max_def_funcs,
+        a.d_def_structs, a.d_def_struct_cnt, a.max_def_structs,
+        a.d_def_inits, a.d_def_init_cnt, a.max_def_inits);
+    a.d_tus[tu].func_start = tu * a.max_jobs_per_tu;
+    a.d_tus[tu].func_count = n_jobs;
+    a.d_tu_func_counts[tu] = n_jobs;
+}
+
+// ------------------------------------------------------------
+// Phase 3B-Struct Tier 1: Zero-Divergence 32-thr TG Fast Parser
+//   Handles <= 12 simple fields (primitives, typedefs, tags,
+//   pointers, literal/enum 1D arrays, literal bitfields).
+//   staticTG = 32 * 12 * 32 = 12,288 bytes.
+// ------------------------------------------------------------
+struct DeclDeferredStructsFastArgs {
+    device const TokenStreamSoA* d_ts;
+    device DeferredStructDef*    d_def_structs;
+    device const uint32_t*       d_def_struct_cnt;
+    device TuEnv*                d_envs;
+    device uint32_t*             d_slow_structs;
+    device uint32_t*             d_slow_cnt;
+    uint32_t                     max_def_structs;
+    uint32_t                     _pad;
+};
+
+inline bool run_deferred_struct_fast_tg(
+    device const TokenStreamSoA& ts,
+    device DeferredStructDef& def,
+    device TuEnv& env,
+    threadgroup FieldRec* fbuf,
+    uint32_t fcap)
+{
+    if (def.done || def.parsed) return true;
+    device const uint8_t*  kinds = ts.d_kind;
+    device const uint64_t* tvals = ts.d_val;
+    device const char*     src   = ts.d_src;
+    uint32_t p     = def.lbrace + 1u;
+    uint32_t end_p = def.rbrace;
+    uint32_t nf    = 0u;
+    bool can_layout = true;
+
+    while (p < end_p) {
+        uint8_t fk = kinds[p];
+        if (fk == TK_SEMI) { p++; continue; }
+        if (fk == TK_RBRACE) break;
+        if (nf >= fcap) return false;
+
+        bool hv = false, hb = false, hc = false, hs = false, hi = false, hf = false, hd = false, hsg = false, hu = false;
+        int lc = 0;
+        uint32_t ctid = UINT32_MAX;
+        while (p < end_p) {
+            uint8_t pk = kinds[p];
+            if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_EXTENSION) { p++; continue; }
+            if (pk == TK_VOID) { hv = true; p++; continue; }
+            if (pk == TK_BOOL) { hb = true; p++; continue; }
+            if (pk == TK_CHAR_KW) { hc = true; p++; continue; }
+            if (pk == TK_SHORT) { hs = true; p++; continue; }
+            if (pk == TK_INT_KW) { hi = true; p++; continue; }
+            if (pk == TK_LONG) { lc++; p++; continue; }
+            if (pk == TK_FLOAT_KW) { hf = true; p++; continue; }
+            if (pk == TK_DOUBLE) { hd = true; p++; continue; }
+            if (pk == TK_SIGNED) { hsg = true; p++; continue; }
+            if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
+            if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1u < end_p && kinds[p + 1u] == TK_IDENT) {
+                uint8_t k2 = (p + 2u < end_p) ? kinds[p + 2u] : TK_EOF;
+                if (k2 == TK_LBRACE || k2 == TK_ATTRIBUTE || ctid != UINT32_MAX) return false;
+                uint64_t th = tvals[p + 1u];
+                uint32_t to = ts.d_off[p + 1u];
+                uint32_t tl = ts.d_len[p + 1u];
+                uint32_t ttid = 0u;
+                if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) return false;
+                ctid = ttid;
+                p += 2u;
+                continue;
+            }
+            if (pk == TK_IDENT) {
+                if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) {
+                    uint32_t td_tid = 0u;
+                    if (tu_lookup_typedef_tid(env, src, tvals[p], src + ts.d_off[p], ts.d_len[p], td_tid)) {
+                        ctid = td_tid;
+                        p++;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (pk == TK_STAR || pk == TK_COLON) break;
+            return false;
+        }
+        if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
+        uint32_t btid = (ctid != UINT32_MAX) ? ctid :
+                        hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
+                        hd ? (lc > 0 ? TID_F80 : TID_F64) :
+                        hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
+                        hs ? (hu ? TID_U16 : TID_I16) :
+                        (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+                        hu ? TID_U32 : TID_I32;
+
+        while (true) {
+            if (nf >= fcap) return false;
+            uint32_t qtid = btid;
+            bool is_ptr = false;
+            while (p < end_p && kinds[p] == TK_STAR) {
+                qtid = tu_make_ptr(env, qtid);
+                is_ptr = true;
+                p++;
+                while (p < end_p) {
+                    uint8_t qk = kinds[p];
+                    if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
+                    else break;
+                }
+            }
+            uint32_t nt = UINT32_MAX;
+            if (p < end_p && kinds[p] == TK_IDENT) nt = p++;
+            uint8_t nk = (p < end_p) ? kinds[p] : TK_EOF;
+            uint32_t ftid = qtid;
+            uint8_t bw_enc = 0u;
+            if (nk == TK_COLON) {
+                if (p + 2u >= end_p || kinds[p + 1u] != TK_INT) return false;
+                uint64_t bw = tvals[p + 1u];
+                if (bw > 64ull) return false;
+                bw_enc = (bw == 0ull) ? 255u : (uint8_t)bw;
+                can_layout = false;
+                p += 2u;
+                nk = (p < end_p) ? kinds[p] : TK_EOF;
+            } else if (nt == UINT32_MAX) {
+                return false;
+            } else if (nk == TK_LBRACK) {
+                if (p + 1u < end_p && kinds[p + 1u] == TK_RBRACK) {
+                    ftid = tu_make_array(env, qtid, 0u, false);
+                    p += 2u;
+                } else if (p + 2u < end_p && kinds[p + 1u] == TK_INT && kinds[p + 2u] == TK_RBRACK) {
+                    ftid = tu_make_array(env, qtid, (uint32_t)tvals[p + 1u], true);
+                    p += 3u;
+                } else if (p + 2u < end_p && kinds[p + 1u] == TK_IDENT && kinds[p + 2u] == TK_RBRACK) {
+                    int32_t esid = tu_find_sym_ro(env, src, env.sym_hash, tvals[p + 1u], src + ts.d_off[p + 1u], ts.d_len[p + 1u]);
+                    if (esid < 0 || env.syms[esid].kind != SYM_ENUMVAL || env.syms[esid].val < 0 || env.syms[esid].val > 10000000) {
+                        return false;
+                    }
+                    ftid = tu_make_array(env, qtid, (uint32_t)env.syms[esid].val, true);
+                    p += 3u;
+                } else {
+                    return false;
+                }
+                nk = (p < end_p) ? kinds[p] : TK_EOF;
+            }
+            if (nk != TK_SEMI && nk != TK_COMMA) return false;
+
+            if (can_layout && !is_ptr && ftid >= TID_FIRST_CUSTOM) {
+                uint32_t bt = ftid;
+                for (int cn = 0; cn < 8 && bt < env.max_types && env.types[bt].kind == TY_ARRAY; cn++) {
+                    bt = env.types[bt].base;
+                }
+                if (bt < env.max_types) {
+                    TypeRec btr = env.types[bt];
+                    if ((btr.kind == TY_STRUCT || btr.kind == TY_UNION) && !btr.is_complete) {
+                        can_layout = false;
+                    }
+                }
+            }
+            FieldRec f = {};
+            f.type_id   = ftid;
+            f.bit_width = bw_enc;
+            if (nt != UINT32_MAX) {
+                f.name_hash = tvals[nt];
+                f.name_off  = ts.d_off[nt];
+                f.name_len  = ts.d_len[nt];
+            }
+            fbuf[nf++] = f;
+            p++;
+            if (nk == TK_SEMI) break;
+        }
+    }
+
+    if (can_layout) {
+        bool is_union = (def.is_union != 0u);
+        bool packed   = ((def.sflags & SF_PACKED) != 0u);
+        uint32_t cur_off   = 0u;
+        uint32_t max_align = (def.salign > 0u) ? def.salign : 1u;
+        uint32_t max_size  = 0u;
+        for (uint32_t i = 0u; i < nf; i++) {
+            TypeRec ft = env.types[fbuf[i].type_id];
+            uint32_t fal = packed ? 1u : (ft.align ? ft.align : 1u);
+            if (def.pack_align > 0u && fal > def.pack_align) fal = def.pack_align;
+            uint32_t fsz = ft.size;
+            if (fal > max_align) max_align = fal;
+            if (is_union) {
+                fbuf[i].offset = 0u;
+                if (fsz > max_size) max_size = fsz;
+            } else {
+                cur_off = (cur_off + fal - 1u) & ~(fal - 1u);
+                fbuf[i].offset = cur_off;
+                cur_off += fsz;
+            }
+        }
+        max_size = is_union ? ((max_size + max_align - 1u) & ~(max_align - 1u))
+                            : ((cur_off + max_align - 1u) & ~(max_align - 1u));
+        uint32_t fstart = (nf > 0u) ? atomicAdd(&env.num_fields, nf) : 0u;
+        for (uint32_t i = 0u; i < nf; i++) {
+            if (fstart + i < env.max_fields) env.fields[fstart + i] = fbuf[i];
+        }
+        uint32_t stored_nf = (nf > 0u && fstart < env.max_fields) ? min(nf, env.max_fields - fstart) : 0u;
+        device TypeRec& st = env.types[def.tid];
+        st.members_start = stored_nf ? fstart : 0u;
+        st.members_count = stored_nf;
+        st.kind          = is_union ? TY_UNION : TY_STRUCT;
+        st.is_packed     = packed ? 1u : 0u;
+        st.align         = (uint16_t)max_align;
+        st.size          = max_size;
+        st.base          = 0u;
+        st.is_complete   = 1u;
+        def.parsed = 1u;
+        def.done   = 1u;
+        return true;
+    }
+
+    uint32_t fstart = (nf > 0u) ? atomicAdd(&env.num_fields, nf) : 0u;
+    for (uint32_t i = 0u; i < nf; i++) {
+        if (fstart + i < env.max_fields) env.fields[fstart + i] = fbuf[i];
+    }
+    uint32_t stored_nf = (nf > 0u && fstart < env.max_fields) ? min(nf, env.max_fields - fstart) : 0u;
+    device TypeRec& st = env.types[def.tid];
+    st.members_start = stored_nf ? fstart : 0u;
+    st.members_count = stored_nf;
+    def.parsed = 1u;
+    return true;
+}
+
+kernel void k_decl_deferred_structs_fast(
+    constant DeclDeferredStructsFastArgs& a [[buffer(0)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint ntg [[threadgroups_per_grid]])
+{
+    threadgroup FieldRec s_fbuf[32 * 12]; // 12,288 B
+    uint32_t n = *a.d_def_struct_cnt;
+    if (n > a.max_def_structs) n = a.max_def_structs;
+    if (n == 0u) return;
+    uint32_t n_chunks = (n + 31u) >> 5;
+    threadgroup FieldRec* my_fbuf = s_fbuf + tid * 12u;
+    for (uint32_t c = bid; c < n_chunks; c += ntg) {
+        uint32_t idx = (c << 5) + tid;
+        bool need_slow = false;
+        if (idx < n) {
+            device DeferredStructDef& def = a.d_def_structs[idx];
+            if (!def.done && !def.parsed) {
+                if (!run_deferred_struct_fast_tg(*a.d_ts, def, a.d_envs[def.tu_id], my_fbuf, 12u)) {
+                    need_slow = true;
+                }
+            }
+        }
+        uint32_t off = simd_prefix_exclusive_sum(need_slow ? 1u : 0u);
+        uint32_t tot = simd_sum(need_slow ? 1u : 0u);
+        uint32_t base = 0u;
+        if (tid == 0u && tot > 0u) base = atomicAdd(a.d_slow_cnt, tot);
+        base = simd_broadcast_first(base);
+        if (need_slow && base + off < a.max_def_structs) {
+            a.d_slow_structs[base + off] = idx;
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// Phase 3B-Struct Tier 2: Persistent Full Field Parser
+// ------------------------------------------------------------
+struct DeclDeferredStructsSlowArgs {
+    device const TokenStreamSoA* d_ts;
+    device DeferredStructDef*    d_def_structs;
+    device const uint32_t*       d_slow_structs;
+    device uint32_t*             d_def_struct_cnt;
+    device uint32_t*             d_next_struct;
+    device uint32_t*             d_unparsed_cnt;
+    device TuEnv*                d_envs;
+    device DeclScratch*          d_decl_scratches;
+    device FieldRec*             d_fbufs;
+    uint32_t                     n_work;
+    uint32_t                     max_def_structs;
+    uint32_t                     scan_all;
+    uint32_t                     fbuf_cap;
+};
+
+kernel void k_decl_deferred_structs_slow(
+    constant DeclDeferredStructsSlowArgs& a [[buffer(0)]],
+    uint wid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (tid != 0u) return;
+    uint32_t n = a.scan_all ? min(*a.d_def_struct_cnt, a.max_def_structs) : a.n_work;
+    if (n == 0u) return;
+    device DeclScratch* my_dscr = &a.d_decl_scratches[wid];
+    device FieldRec*    my_fbuf = a.d_fbufs + (size_t)wid * a.fbuf_cap;
+    while (true) {
+        uint32_t slot = atomicAdd(a.d_next_struct, 1u);
+        if (slot >= n) break;
+        uint32_t idx = a.scan_all ? slot : a.d_slow_structs[slot];
+        if (idx >= a.max_def_structs) continue;
+        device DeferredStructDef& def = a.d_def_structs[idx];
+        if (def.done || def.parsed) continue;
+        my_dscr->param_sp = 0u;
+        uint32_t inc_tid = UINT32_MAX;
+        bool laid_out = false;
+        bool ok = parse_struct_body_fields_dev(
+            *a.d_ts, a.d_envs[def.tu_id], def.tid, def.lbrace, def.rbrace,
+            def.is_union != 0u, def.sflags, def.salign, def.pack_align,
+            nullptr, my_dscr, my_fbuf, a.fbuf_cap, false,
+            a.d_def_structs, a.d_def_struct_cnt, a.max_def_structs, def.tu_id,
+            inc_tid, laid_out);
+        if (!ok && inc_tid != UINT32_MAX) {
+            atomicAdd(a.d_unparsed_cnt, 1u);
+            continue;
+        }
+        def.parsed = 1u;
+        if (laid_out) def.done = 1u;
+    }
+}
+
+// ------------------------------------------------------------
+// Phase 3B-Struct Part 2: Parallel Convergence Layout
+// ------------------------------------------------------------
+struct DeclDeferredStructsLayoutArgs {
+    device DeferredStructDef* d_def_structs;
+    device const uint32_t*    d_def_struct_cnt;
+    device uint32_t*          d_pending_cnt;
+    device TuEnv*             d_envs;
+    uint32_t                  max_def_structs;
+    uint32_t                  force_complete;
+};
+
+kernel void k_decl_deferred_structs_layout(
+    constant DeclDeferredStructsLayoutArgs& a [[buffer(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint gsz [[threads_per_grid]])
+{
+    uint32_t n = *a.d_def_struct_cnt;
+    if (n > a.max_def_structs) n = a.max_def_structs;
+    for (uint32_t i = gid; i < n; i += gsz) {
+        device DeferredStructDef& def = a.d_def_structs[i];
+        if (def.done || !def.parsed) continue;
+        if (layout_struct_fields_dev(a.d_envs[def.tu_id], def.tid, def.is_union != 0u,
+                                     (def.sflags & SF_PACKED) != 0u, def.salign, def.pack_align,
+                                     a.force_complete == 0u)) {
+            def.done = 1u;
+        } else {
+            atomicAdd(a.d_pending_cnt, 1u);
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// Phase 3B-Func Tier 1: Zero-Divergence 32-thr TG Fast Parser
+//   Handles simple function signatures with <= 8 simple params.
+//   staticTG = 32 * 8 * 24 = 6,144 bytes.
+// ------------------------------------------------------------
+struct DeclDeferredFuncsFastArgs {
+    device const TokenStreamSoA* d_ts;
+    device DeferredFuncDecl*     d_def_funcs;
+    device const uint32_t*       d_def_func_cnt;
+    device TuEnv*                d_envs;
+    device FuncJob*              d_raw_jobs;
+    device uint32_t*             d_slow_funcs;
+    device uint32_t*             d_slow_cnt;
+    uint32_t                     max_def_funcs;
+    uint32_t                     max_jobs_per_tu;
+};
+
+inline bool parse_simple_type_ro(
+    device const TokenStreamSoA& ts, device TuEnv& env,
+    thread uint32_t& pos, uint32_t end, thread uint32_t& out_tid)
+{
+    device const uint8_t* kinds = ts.d_kind;
+    bool hv = false, hb = false, hc = false, hs = false, hi = false, hf = false, hd = false, hsg = false, hu = false;
+    int lc = 0;
+    uint32_t ctid = UINT32_MAX;
+    while (pos < end) {
+        uint8_t pk = kinds[pos];
+        if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_REGISTER ||
+            pk == TK_STATIC || pk == TK_EXTERN || pk == TK_INLINE || pk == TK_EXTENSION ||
+            pk == TK_NORETURN || pk == TK_THREAD || pk == TK_AUTO) {
+            pos++; continue;
+        }
+        if (pk == TK_ATTRIBUTE || pk == TK_ALIGNAS) {
+            pos++;
+            if (pos < end && kinds[pos] == TK_LPAREN) {
+                int pd = 1; pos++;
+                while (pos < end && pd > 0) {
+                    uint8_t ck = kinds[pos++];
+                    if (ck == TK_LPAREN) pd++; else if (ck == TK_RPAREN) pd--;
+                }
+            }
+            continue;
+        }
+        if (pk == TK_VOID) { hv = true; pos++; continue; }
+        if (pk == TK_BOOL) { hb = true; pos++; continue; }
+        if (pk == TK_CHAR_KW) { hc = true; pos++; continue; }
+        if (pk == TK_SHORT) { hs = true; pos++; continue; }
+        if (pk == TK_INT_KW) { hi = true; pos++; continue; }
+        if (pk == TK_LONG) { lc++; pos++; continue; }
+        if (pk == TK_FLOAT_KW) { hf = true; pos++; continue; }
+        if (pk == TK_DOUBLE) { hd = true; pos++; continue; }
+        if (pk == TK_SIGNED) { hsg = true; pos++; continue; }
+        if (pk == TK_UNSIGNED) { hu = true; pos++; continue; }
+        if (pk == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; pos++; continue; }
+        if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && pos + 1u < end && kinds[pos + 1u] == TK_IDENT) {
+            if (ctid != UINT32_MAX) return false;
+            uint8_t k2 = (pos + 2u < end) ? kinds[pos + 2u] : TK_EOF;
+            if (k2 == TK_LBRACE) return false;
+            uint32_t ttid = 0u;
+            if (!tu_lookup_tag_tid(env, ts.d_src, ts.d_val[pos + 1u], ts.d_src + ts.d_off[pos + 1u], ts.d_len[pos + 1u], ttid)) {
+                return false;
+            }
+            ctid = ttid;
+            pos += 2u;
+            continue;
+        }
+        if (pk == TK_IDENT && ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) {
+            uint32_t td = 0u;
+            if (tu_lookup_typedef_tid(env, ts.d_src, ts.d_val[pos], ts.d_src + ts.d_off[pos], ts.d_len[pos], td)) {
+                ctid = td;
+                pos++;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
+    out_tid = (ctid != UINT32_MAX) ? ctid :
+              hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
+              hd ? (lc > 0 ? TID_F80 : TID_F64) :
+              hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
+              hs ? (hu ? TID_U16 : TID_I16) :
+              (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
+              hu ? TID_U32 : TID_I32;
+    return true;
+}
+
+inline bool run_deferred_func_fast_tg(
+    device const TokenStreamSoA& ts,
+    device const DeferredFuncDecl& df,
+    device TuEnv& env,
+    device FuncJob* tu_jobs,
+    threadgroup FuncParamRec* pbuf,
+    uint32_t pcap)
+{
+    if (df.skip) return true;
+    if (env.syms[df.sym_id].type_id != UINT32_MAX) {
+        if (df.job_slot != UINT32_MAX && tu_jobs) tu_jobs[df.job_slot].type_id = env.syms[df.sym_id].type_id;
+        env.syms[df.sym_id].val = 0;
+        return true;
+    }
+    device const uint8_t* kinds = ts.d_kind;
+    uint32_t p = df.start_pos;
+    uint32_t end = df.end_pos;
+
+    uint32_t ret_tid = TID_I32;
+    if (!parse_simple_type_ro(ts, env, p, end, ret_tid)) return false;
+    while (p < end && kinds[p] == TK_STAR) {
+        ret_tid = tu_make_ptr(env, ret_tid);
+        p++;
+        while (p < end && (kinds[p] == TK_CONST || kinds[p] == TK_VOLATILE || kinds[p] == TK_RESTRICT)) p++;
+    }
+    if (p >= end || kinds[p] != TK_IDENT) return false;
+    p++; // function name
+    if (p >= end || kinds[p] != TK_LPAREN) return false;
+    p++;
+
+    uint32_t np = 0u;
+    bool is_var = false;
+    if (p < end && kinds[p] == TK_VOID && p + 1u < end && kinds[p + 1u] == TK_RPAREN) {
+        p += 2u;
+    } else if (p < end && kinds[p] == TK_RPAREN) {
+        p++;
+    } else {
+        while (p < end && kinds[p] != TK_RPAREN) {
+            if (kinds[p] == TK_ELLIPSIS) {
+                is_var = true;
+                p++;
+                if (p < end && kinds[p] == TK_RPAREN) break;
+                return false;
+            }
+            if (np >= pcap) return false;
+            uint32_t ptid = TID_I32;
+            if (!parse_simple_type_ro(ts, env, p, end, ptid)) return false;
+            while (p < end && kinds[p] == TK_STAR) {
+                ptid = tu_make_ptr(env, ptid);
+                p++;
+                while (p < end && (kinds[p] == TK_CONST || kinds[p] == TK_VOLATILE || kinds[p] == TK_RESTRICT)) p++;
+            }
+            uint32_t pntok = UINT32_MAX;
+            if (p < end && kinds[p] == TK_IDENT) pntok = p++;
+            if (p < end && kinds[p] != TK_COMMA && kinds[p] != TK_RPAREN) return false;
+
+            uint8_t pk = env.types[ptid].kind;
+            if (pk == TY_ARRAY) ptid = tu_make_ptr(env, env.types[ptid].base);
+            else if (pk == TY_FUNC) ptid = tu_make_ptr(env, ptid);
+            else if (pk == TY_VA_LIST && !(env.compile_flags & CF_TARGET_ARM64_DARWIN)) ptid = TID_VOIDPTR;
+
+            FuncParamRec pr = {};
+            pr.type_id = ptid;
+            if (pntok != UINT32_MAX) {
+                pr.name_hash = ts.d_val[pntok];
+                pr.name_off  = ts.d_off[pntok];
+                pr.name_len  = ts.d_len[pntok];
+            }
+            pbuf[np++] = pr;
+            if (p < end && kinds[p] == TK_COMMA) p++;
+        }
+        if (p >= end || kinds[p] != TK_RPAREN) return false;
+        p++;
+    }
+    if (p != end) return false;
+
+    uint32_t pstart = (np > 0u) ? atomicAdd(&env.num_params, np) : 0u;
+    for (uint32_t k = 0u; k < np; k++) {
+        if (pstart + k < env.max_params) env.params[pstart + k] = pbuf[k];
+    }
+    uint32_t stored_np = (np > 0u && pstart < env.max_params) ? min(np, env.max_params - pstart) : 0u;
+
+    TypeRec ftr = {};
+    ftr.kind          = TY_FUNC;
+    ftr.is_complete   = 1u;
+    ftr.size          = 8u;
+    ftr.align         = 8u;
+    ftr.base          = ret_tid;
+    ftr.members_start = stored_np ? pstart : 0u;
+    ftr.members_count = stored_np;
+    ftr.is_variadic   = is_var ? 1u : 0u;
+    uint32_t fntid = tu_alloc_type(env, ftr);
+
+    env.syms[df.sym_id].type_id = fntid;
+    env.syms[df.sym_id].val     = 0;
+    if (df.job_slot != UINT32_MAX && tu_jobs) {
+        tu_jobs[df.job_slot].type_id = fntid;
+    }
+    return true;
+}
+
+kernel void k_decl_deferred_funcs_fast(
+    constant DeclDeferredFuncsFastArgs& a [[buffer(0)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint ntg [[threadgroups_per_grid]])
+{
+    threadgroup FuncParamRec s_pbuf[32 * 8]; // 6,144 B
+    uint32_t n = *a.d_def_func_cnt;
+    if (n > a.max_def_funcs) n = a.max_def_funcs;
+    if (n == 0u) return;
+    uint32_t n_chunks = (n + 31u) >> 5;
+    threadgroup FuncParamRec* my_pbuf = s_pbuf + tid * 8u;
+    for (uint32_t c = bid; c < n_chunks; c += ntg) {
+        uint32_t idx = (c << 5) + tid;
+        bool need_slow = false;
+        if (idx < n) {
+            device const DeferredFuncDecl& df = a.d_def_funcs[idx];
+            if (!df.skip) {
+                device FuncJob* tu_jobs = (df.job_slot != UINT32_MAX) ? (a.d_raw_jobs + (size_t)df.tu_id * a.max_jobs_per_tu) : nullptr;
+                if (!run_deferred_func_fast_tg(*a.d_ts, df, a.d_envs[df.tu_id], tu_jobs, my_pbuf, 8u)) {
+                    need_slow = true;
+                }
+            }
+        }
+        uint32_t off = simd_prefix_exclusive_sum(need_slow ? 1u : 0u);
+        uint32_t tot = simd_sum(need_slow ? 1u : 0u);
+        uint32_t base = 0u;
+        if (tid == 0u && tot > 0u) base = atomicAdd(a.d_slow_cnt, tot);
+        base = simd_broadcast_first(base);
+        if (need_slow && base + off < a.max_def_funcs) {
+            a.d_slow_funcs[base + off] = idx;
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// Phase 3B-Func Tier 2: Full Declarator Fallback
+// ------------------------------------------------------------
+struct DeclDeferredFuncsSlowArgs {
+    device const TokenStreamSoA* d_ts;
+    device const DeferredFuncDecl* d_def_funcs;
+    device const uint32_t*       d_slow_funcs;
+    device uint32_t*             d_next_func;
+    device TuEnv*                d_envs;
+    device FuncJob*              d_raw_jobs;
+    device DeclScratch*          d_decl_scratches;
+    uint32_t                     n_slow;
+    uint32_t                     max_def_funcs;
+    uint32_t                     max_jobs_per_tu;
+    uint32_t                     _pad;
+};
+
+kernel void k_decl_deferred_funcs_slow(
+    constant DeclDeferredFuncsSlowArgs& a [[buffer(0)]],
+    uint wid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (tid != 0u || a.n_slow == 0u) return;
+    device DeclScratch* my_dscr = &a.d_decl_scratches[wid];
+    while (true) {
+        uint32_t slot = atomicAdd(a.d_next_func, 1u);
+        if (slot >= a.n_slow) break;
+        uint32_t idx = a.d_slow_funcs[slot];
+        if (idx >= a.max_def_funcs) continue;
+        device const DeferredFuncDecl& df = a.d_def_funcs[idx];
+        if (df.skip) continue;
+        device TuEnv& env = a.d_envs[df.tu_id];
+        if (env.syms[df.sym_id].type_id != UINT32_MAX) {
+            if (df.job_slot != UINT32_MAX) {
+                a.d_raw_jobs[(size_t)df.tu_id * a.max_jobs_per_tu + df.job_slot].type_id = env.syms[df.sym_id].type_id;
+            }
+            env.syms[df.sym_id].val = 0;
+            continue;
+        }
+        my_dscr->param_sp = 0u;
+        TokCursor cur = make_cursor(a.d_ts, df.start_pos, df.end_pos, my_dscr);
+        uint16_t flags = 0u, align_ov = 0u;
+        DeclAttrInfo attr = {};
+        uint32_t base_tid = decl_parse_type_spec_iter(cur, env, flags, align_ov, nullptr, &attr);
+        uint32_t name_tok = UINT32_MAX;
+        uint32_t decl_tid = decl_parse_declarator_iter(cur, env, base_tid, name_tok, false, nullptr, &flags, &align_ov, &attr);
+        env.syms[df.sym_id].type_id = decl_tid;
+        env.syms[df.sym_id].val     = 0;
+        if (df.job_slot != UINT32_MAX) {
+            a.d_raw_jobs[(size_t)df.tu_id * a.max_jobs_per_tu + df.job_slot].type_id = decl_tid;
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// Phase 3B-Init: Parallel SIMDgroup Global Initializer Pass
+//   Fast Path A: 1D integer arrays (`[+-]? TK_INT, ...`)
+//   Fast Path B: 1D braced struct/array arrays (`{ ... }, ...`)
+//   Fallback:    lane 0 runs `emit_global_init`
+//   staticTG = 256 bytes.
+// ------------------------------------------------------------
+struct DeclDeferredInitsArgs {
+    device const TokenStreamSoA*     d_ts;
+    device const DeferredGlobalInit* d_def_inits;
+    device const uint32_t*           d_def_init_cnt;
+    device TuEnv*                    d_envs;
+    uint32_t                         max_def_inits;
+    uint32_t                         _pad;
+};
+
+kernel void k_decl_deferred_inits(
+    constant DeclDeferredInitsArgs& a [[buffer(0)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]])
+{
+    threadgroup uint32_t s_es[32];
+    threadgroup uint32_t s_er[32];
+    threadgroup uint32_t s_batch_n;
+
+    uint32_t n = *a.d_def_init_cnt;
+    if (n > a.max_def_inits) n = a.max_def_inits;
+    if (bid >= n) return;
+
+    DeferredGlobalInit di = a.d_def_inits[bid];
+    device TuEnv& env = a.d_envs[di.tu_id];
+    device const TokenStreamSoA& ts = *a.d_ts;
+    device const uint8_t* kinds = ts.d_kind;
+
+    if (di.decl_tid < env.max_types) {
+        TypeRec vt = env.types[di.decl_tid];
+        if (vt.kind == TY_ARRAY && vt.is_complete && vt.base < env.max_types) {
+            TypeRec et = env.types[vt.base];
+            uint32_t esz = et.size;
+            uint32_t lb = di.lbrace;
+            uint32_t rb = di.rbrace;
+
+            // Fast Path A: 1D integer arrays (`[+-]? TK_INT, ...`)
+            if (ty_is_int(et) && et.kind != TY_BOOL &&
+                (esz == 1u || esz == 2u || esz == 4u || esz == 8u) &&
+                rb > lb + 32u)
+            {
+                bool ok = true;
+                uint32_t total_elems = 0u;
+                for (uint32_t base_p = lb + 1u; base_p < rb; base_p += 32u) {
+                    uint32_t pos = base_p + lane;
+                    bool in_r = (pos < rb);
+                    bool bad = false;
+                    bool is_el = false;
+                    if (in_r) {
+                        uint8_t k = kinds[pos];
+                        uint8_t kp = (pos > lb + 1u) ? kinds[pos - 1u] : TK_LBRACE;
+                        uint8_t kn = (pos + 1u < rb) ? kinds[pos + 1u] : TK_RBRACE;
+                        if (k == TK_INT) {
+                            if ((kp == TK_LBRACE || kp == TK_COMMA || kp == TK_MINUS || kp == TK_PLUS) &&
+                                (kn == TK_COMMA || kn == TK_RBRACE)) {
+                                is_el = true;
+                            } else bad = true;
+                        } else if (k == TK_MINUS || k == TK_PLUS) {
+                            if (!((kp == TK_LBRACE || kp == TK_COMMA) && kn == TK_INT)) bad = true;
+                        } else if (k == TK_COMMA) {
+                            if (kp != TK_INT) bad = true;
+                        } else {
+                            bad = true;
+                        }
+                    }
+                    if (simd_any(bad)) { ok = false; break; }
+                    total_elems += simd_sum(is_el ? 1u : 0u);
+                }
+                if (ok && total_elems > 0u && total_elems <= vt.array_len) {
+                    uint32_t out_idx = 0u;
+                    for (uint32_t base_p = lb + 1u; base_p < rb; base_p += 32u) {
+                        uint32_t pos = base_p + lane;
+                        bool is_el = (pos < rb && kinds[pos] == TK_INT);
+                        uint32_t off = simd_prefix_exclusive_sum(is_el ? 1u : 0u);
+                        uint32_t cnt = simd_sum(is_el ? 1u : 0u);
+                        if (is_el) {
+                            uint64_t val = ts.d_val[pos];
+                            if (pos > lb + 1u && kinds[pos - 1u] == TK_MINUS) {
+                                val = (uint64_t)(-(int64_t)val);
+                            }
+                            uint32_t doff = di.doff + (out_idx + off) * esz;
+                            if (doff + esz <= env.data_cap) {
+                                for (uint32_t bi = 0u; bi < esz; bi++) {
+                                    env.data[doff + bi] = (uint8_t)((val >> (bi * 8u)) & 0xFFu);
+                                }
+                            }
+                        }
+                        out_idx += cnt;
+                    }
+                    return;
+                }
+            }
+
+            // Fast Path B: 1D positional braced arrays (`{ ... }, { ... }, ...`)
+            if (esz > 0u && rb > lb + 64u && kinds[lb + 1u] == TK_LBRACE) {
+                uint32_t ok_b = 0u;
+                if (lane == 0u) {
+                    uint32_t p = lb + 1u;
+                    uint32_t ne = 0u;
+                    bool good = true;
+                    while (p < rb) {
+                        if (kinds[p] != TK_LBRACE) { good = false; break; }
+                        uint32_t er = (ts.d_match && ts.d_match[p] != UINT32_MAX && ts.d_match[p] < rb) ? ts.d_match[p] : UINT32_MAX;
+                        if (er == UINT32_MAX) { good = false; break; }
+                        ne++;
+                        p = er + 1u;
+                        if (p < rb && kinds[p] == TK_COMMA) p++;
+                    }
+                    if (good && ne >= 4u && ne <= vt.array_len) ok_b = 1u;
+                }
+                ok_b = simd_broadcast_first(ok_b);
+                if (ok_b != 0u) {
+                    uint32_t p_cur = lb + 1u;
+                    uint32_t base_idx = 0u;
+                    while (true) {
+                        if (lane == 0u) {
+                            uint32_t bn = 0u;
+                            while (p_cur < rb && bn < 32u) {
+                                uint32_t er = ts.d_match[p_cur];
+                                s_es[bn] = p_cur;
+                                s_er[bn] = er;
+                                bn++;
+                                p_cur = er + 1u;
+                                if (p_cur < rb && kinds[p_cur] == TK_COMMA) p_cur++;
+                            }
+                            s_batch_n = bn;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        uint32_t bn = s_batch_n;
+                        if (bn == 0u) break;
+                        if (lane < bn) {
+                            TokCursor ec = make_cursor(&ts, s_es[lane], s_er[lane] + 1u, nullptr);
+                            emit_global_init(ec, env, di.doff + (base_idx + lane) * esz, vt.base, di.vsec);
+                        }
+                        base_idx += bn;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // General fallback: lane 0 emits initializer
+    if (lane == 0u) {
+        TokCursor cur = make_cursor(&ts, di.lbrace, di.rbrace + 1u, nullptr);
+        emit_global_init(cur, env, di.doff, di.decl_tid, di.vsec);
+    }
+}
+
+// ------------------------------------------------------------
+// Compact FuncJobs + reset sym_hash_ro before Phase 4 IR!
+// ------------------------------------------------------------
+struct CompactFuncJobsArgs {
+    device const FuncJob*  d_raw_jobs;
+    device const uint32_t* d_tu_counts;
+    device const uint32_t* d_tu_offsets;
+    device TuDesc*         d_tus;
+    device TuEnv*          d_envs;
+    device FuncJob*        d_flat_jobs;
+    device uint32_t*       d_sort_keys;
+    device uint32_t*       d_sort_vals;
+    uint32_t               num_tus;
+    uint32_t               max_jobs_per_tu;
+};
+
+kernel void k_compact_func_jobs_d(
+    constant CompactFuncJobsArgs& a [[buffer(0)]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    uint32_t tu = bid;
+    if (tu >= a.num_tus) return;
+    uint32_t cnt = a.d_tu_counts[tu];
+    uint32_t dst_base = a.d_tu_offsets[tu];
+    if (tid == 0u) {
+        a.d_tus[tu].func_start = dst_base;
+        a.d_envs[tu].sym_hash_ro = 0u;
+    }
+    device const FuncJob* src = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
+    for (uint32_t i = tid; i < cnt; i += bsz) {
+        uint32_t gidx = dst_base + i;
+        FuncJob fj = src[i];
+        a.d_flat_jobs[gidx] = fj;
+        a.d_sort_keys[gidx] = fj.tok_len;
+        a.d_sort_vals[gidx] = gidx;
+    }
+}
