@@ -2116,7 +2116,7 @@ void gpu_run_backend_arch_d(
             ma.d_func_rel_off = (uint64_t)d_func_rel_off;
             ma.num_tus = num_tus;
             ma.total_jobs = total_funcs;
-            METAL_CHECK(metal_launch(lib_name, "k_macho_layout_tus", num_tus, 1, ma));
+            METAL_CHECK(metal_launch(lib_name, "k_macho_layout_tus", num_tus, 256, ma));
         }
         metal_exclusive_sum_u32((const uint32_t*)d_mo_szs, (uint32_t*)d_mo_offs, num_tus + 1u);
         uint32_t total_mo_bytes = 0;
@@ -2141,7 +2141,8 @@ void gpu_run_backend_arch_d(
             METAL_CHECK(metal_launch(lib_name, "k_macho_emit_tus", num_tus, 256, ma));
         }
         if (total_funcs > 0u) {
-            uint32_t fg = (total_funcs + 127u) / 128u;
+            uint32_t fg = (total_funcs + 3u) / 4u;
+            if (fg > 65535u) fg = 65535u;
             mtl_d::MachoEmitFuncsArgs mfa{};
             mfa.d_envs = (uint64_t)d_envs;
             mfa.d_jobs = (uint64_t)d_jobs;

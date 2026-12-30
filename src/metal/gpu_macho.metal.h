@@ -46,16 +46,62 @@ inline void mo_wstr16(device uint8_t* p, constant const char* s) {
     for (; i < 16u; i++) p[i] = 0u;
 }
 inline void mo_write_reloc(device uint8_t* p, int32_t addr, uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uint32_t rtype) {
-    mo_w32(p, uint32_t(addr));
     uint32_t info = (symnum & 0x00FFFFFFu) | ((pcrel & 1u) << 24) | ((len & 3u) << 25) | ((ext & 1u) << 27) | ((rtype & 0xFu) << 28);
-    mo_w32(p + 4u, info);
+    if (((ulong)p & 7ull) == 0ull) {
+        *((device uint64_t*)p) = uint64_t(uint32_t(addr)) | (uint64_t(info) << 32);
+    } else {
+        mo_w32(p, uint32_t(addr));
+        mo_w32(p + 4u, info);
+    }
 }
 inline void mo_write_nlist64(device uint8_t* p, uint32_t strx, uint8_t ntype, uint8_t nsect, uint16_t ndesc, uint64_t nval) {
-    mo_w32(p, strx);
-    p[4] = ntype;
-    p[5] = nsect;
-    mo_w16(p + 6u, ndesc);
-    mo_w64(p + 8u, nval);
+    if (((ulong)p & 7ull) == 0ull) {
+        device uint64_t* dst = (device uint64_t*)p;
+        dst[0] = uint64_t(strx) | (uint64_t(ntype) << 32) | (uint64_t(nsect) << 40) | (uint64_t(ndesc) << 48);
+        dst[1] = nval;
+    } else {
+        mo_w32(p, strx);
+        p[4] = ntype;
+        p[5] = nsect;
+        mo_w16(p + 6u, ndesc);
+        mo_w64(p + 8u, nval);
+    }
+}
+
+inline void mo_copy_strided(
+    device uint8_t* dst, device const uint8_t* src, uint32_t len, uint32_t tid, uint32_t stride)
+{
+    if ((((ulong)dst | (ulong)src) & 3ull) == 0ull) {
+        uint32_t nwords = len >> 2;
+        device uint32_t* dst32 = (device uint32_t*)dst;
+        device const uint32_t* src32 = (device const uint32_t*)src;
+        for (uint32_t i = tid; i < nwords; i += stride) dst32[i] = src32[i];
+        uint32_t tail = nwords << 2;
+        for (uint32_t i = tail + tid; i < len; i += stride) dst[i] = src[i];
+    } else {
+        for (uint32_t i = tid; i < len; i += stride) dst[i] = src[i];
+    }
+}
+
+inline uint32_t mo_tg_exc_sum_256(
+    uint32_t v, uint32_t tid, threadgroup uint32_t* s_warp, thread uint32_t& block_total)
+{
+    uint32_t lane = tid & 31u;
+    uint32_t wid  = tid >> 5;
+    uint32_t ws   = simd_prefix_exclusive_sum(v);
+    uint32_t wtot = simd_sum(v);
+    if (lane == 31u) s_warp[wid] = wtot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0u) {
+        uint32_t x  = (lane < 8u) ? s_warp[lane] : 0u;
+        uint32_t xp = simd_prefix_exclusive_sum(x);
+        uint32_t xt = simd_sum(x);
+        if (lane < 8u) s_warp[lane] = xp;
+        if (lane == 0u) s_warp[8] = xt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    block_total = s_warp[8];
+    return s_warp[wid] + ws;
 }
 
 // Compute effective Mach-O symbol name length (prepends '_' unless asm_name starts with '_' or is set)
@@ -174,106 +220,240 @@ kernel void k_macho_layout_tus(
     uint bid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
-    if (tid != 0u || bid >= a.num_tus) return;
+    if (bid >= a.num_tus) return;
     uint32_t tu = bid;
     TuDesc td = a.d_tus[tu];
     device TuEnv& env = a.d_envs[tu];
 
-    // Layout __TEXT,__text across all functions of this TU sequentially
-    uint32_t text_off = 0u;
-    uint32_t text_rel_cnt = 0u;
+    threadgroup uint32_t s_warp0[9];
+    threadgroup uint32_t s_warp1[9];
+    threadgroup uint32_t s_big_list[256];
+    threadgroup uint32_t s_big_cnt;
+    threadgroup uint32_t s_text_off;
+    threadgroup uint32_t s_text_rel_cnt;
+    threadgroup uint32_t s_n_local;
+    threadgroup uint32_t s_n_extdef;
+    threadgroup uint32_t s_n_undef;
+    threadgroup uint32_t s_str_sz;
+    threadgroup uint32_t s_any_alias;
+
+    if (tid == 0u) {
+        s_big_cnt      = 0u;
+        s_text_off     = 0u;
+        s_text_rel_cnt = 0u;
+        s_n_local      = 3u; // 3 section anchors
+        s_n_extdef     = 0u;
+        s_n_undef      = 0u;
+        // strtab starts with "\0l__rodata\0l__data\0l__bss\0" = 27 bytes
+        s_str_sz       = 1u + 10u + 8u + 7u;
+        s_any_alias    = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel __TEXT,__text layout & expanded relocation counting across chunks of 256 functions
     uint32_t fc = td.func_count;
     uint32_t fs_base = td.func_start;
-    for (uint32_t j = 0u; j < fc; j++) {
-        device FuncJob& fj = a.d_jobs[fs_base + j];
-        if (fj.func_flags & 16u) continue;
-        if (fj.func_flags & 64u) {
-            env.syms[fj.sym_id].is_defined = 0u;
-            env.syms[fj.sym_id].section = SEC_UNDEF;
-            continue;
+    for (uint32_t base = 0u; base < fc; base += 256u) {
+        uint32_t j = base + tid;
+        bool active = false;
+        uint32_t clen = 0u;
+        uint32_t rcnt_exp = 0u;
+        uint32_t sym_id = 0u;
+        if (j < fc) {
+            device FuncJob& fj = a.d_jobs[fs_base + j];
+            uint32_t ff = fj.func_flags;
+            if (!(ff & 16u)) {
+                sym_id = fj.sym_id;
+                if (ff & 64u) {
+                    env.syms[sym_id].is_defined = 0u;
+                    env.syms[sym_id].section = SEC_UNDEF;
+                } else {
+                    active = true;
+                    clen = fj.code_len;
+                    uint32_t rcnt = fj.reloc_count;
+                    if (rcnt <= 128u) {
+                        uint32_t roff = fj.reloc_off;
+                        for (uint32_t r = 0u; r < rcnt; r++) {
+                            rcnt_exp += mo_reloc_entries_for_text(a.d_reloc_arena[roff + r]);
+                        }
+                    } else {
+                        uint32_t slot = atomicAdd(&s_big_cnt, 1u);
+                        s_big_list[slot] = tid;
+                    }
+                }
+            }
         }
-        uint32_t my_off = mo_align(text_off, 4u);
-        fj.text_sec_off = my_off;
-        a.d_func_rel_off[fs_base + j] = text_rel_cnt; // expanded entry index!
-        text_off = my_off + fj.code_len;
-        env.syms[fj.sym_id].val = int64_t(my_off);
-        env.syms[fj.sym_id].section = SEC_TEXT;
-        env.syms[fj.sym_id].is_defined = 1u;
-        for (uint32_t r = 0u; r < fj.reloc_count; r++) {
-            text_rel_cnt += mo_reloc_entries_for_text(a.d_reloc_arena[fj.reloc_off + r]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Cooperatively count expanded relocs for any large functions (rcnt > 128)
+        uint32_t nb = s_big_cnt;
+        for (uint32_t bi = 0u; bi < nb; bi++) {
+            uint32_t bt = s_big_list[bi];
+            FuncJob bfj = a.d_jobs[fs_base + base + bt];
+            uint32_t part = 0u;
+            uint32_t brcnt = bfj.reloc_count;
+            uint32_t broff = bfj.reloc_off;
+            for (uint32_t r = tid; r < brcnt; r += 256u) {
+                part += mo_reloc_entries_for_text(a.d_reloc_arena[broff + r]);
+            }
+            uint32_t wp = simd_sum(part);
+            if ((tid & 31u) == 0u) s_warp0[tid >> 5] = wp;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == bt) {
+                uint32_t tot = 0u;
+                for (uint32_t w = 0u; w < 8u; w++) tot += s_warp0[w];
+                rcnt_exp = tot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+
+        uint32_t cur_text = mo_align(s_text_off, 4u);
+        uint32_t cur_trel = s_text_rel_cnt;
+        uint32_t alen = active ? mo_align(clen, 4u) : 0u;
+        uint32_t tot_a = 0u, tot_r = 0u;
+        uint32_t ex_a = mo_tg_exc_sum_256(alen, tid, s_warp0, tot_a);
+        uint32_t ex_r = mo_tg_exc_sum_256(rcnt_exp, tid, s_warp1, tot_r);
+
+        uint32_t my_end = 0u;
+        if (active) {
+            uint32_t my_off = cur_text + ex_a;
+            my_end = my_off + clen;
+            a.d_jobs[fs_base + j].text_sec_off = my_off;
+            a.d_func_rel_off[fs_base + j] = cur_trel + ex_r; // expanded entry index!
+            device SymRec& fs = env.syms[sym_id];
+            fs.val = int64_t(my_off);
+            fs.section = SEC_TEXT;
+            fs.is_defined = 1u;
+        }
+        uint32_t wmax = simd_max(my_end);
+        if ((tid & 31u) == 0u && wmax > 0u) atomicMax(&s_text_off, wmax);
+        if (tid == 0u) {
+            s_text_rel_cnt = cur_trel + tot_r;
+            s_big_cnt = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint32_t text_sz  = mo_align(text_off, 16u);
-    uint32_t const_sz = mo_align(env.rodata_size, 16u);
-    uint32_t data_sz  = mo_align(env.data_size, 16u);
-    uint32_t bss_sz   = mo_align(env.bss_size, 16u);
-    uint32_t data_rel_cnt = env.num_data_relocs;
+    // Ensure function symbol updates in device memory are visible across the threadgroup
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-    // Resolve aliases inside TU
+    // Parallel alias resolution (read-only hash lookup to avoid racing hot_cache) + symbol counting
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-    for (uint32_t i = 0u; i < nsyms; i++) {
+    uint32_t my_loc = 0u, my_ext = 0u, my_und = 0u, my_str = 0u, my_alias = 0u;
+    for (uint32_t i = tid; i < nsyms; i += 256u) {
         device SymRec& s = env.syms[i];
         if (s.is_alias && s.alias_len > 0u) {
+            my_alias = 1u;
             device const char* anm = tu_str_ptr(env, a.d_src, s.alias_off);
             uint64_t ah = fnv1a_hash(anm, s.alias_len);
-            int32_t tsid = tu_find_sym(env, a.d_src, env.sym_hash, ah, anm, s.alias_len);
+            int32_t tsid = tu_find_sym_ro(env, a.d_src, env.sym_hash, ah, anm, s.alias_len);
             if (tsid >= 0 && env.syms[tsid].is_defined) {
                 s.section = env.syms[tsid].section; s.val = env.syms[tsid].val; s.is_defined = 1u;
             } else {
                 s.is_defined = 0u; s.section = SEC_UNDEF;
             }
         }
-    }
-
-    // Count symbols: 3 section anchors + statics + extdefs + undefs
-    uint32_t n_local = 3u, n_extdef = 0u, n_undef = 0u;
-    // strtab starts with "\0l__rodata\0l__data\0l__bss\0" = 27 bytes
-    uint32_t str_sz = 1u + 10u + 8u + 7u;
-    for (uint32_t i = 0u; i < nsyms; i++) {
-        SymRec s = env.syms[i];
-        if ((s.kind != SYM_VAR && s.kind != SYM_FUNC) || s.linkage == LINK_LOCAL) continue;
-        if (s.is_defined && s.section != SEC_UNDEF) {
-            if (s.linkage == LINK_STATIC) n_local++;
-            else n_extdef++;
+        SymRec sr = s;
+        if ((sr.kind != SYM_VAR && sr.kind != SYM_FUNC) || sr.linkage == LINK_LOCAL) continue;
+        if (sr.is_defined && sr.section != SEC_UNDEF) {
+            if (sr.linkage == LINK_STATIC) my_loc++;
+            else my_ext++;
         } else {
-            if (s.linkage == LINK_STATIC) n_local++;
-            else n_undef++;
+            if (sr.linkage == LINK_STATIC) my_loc++;
+            else my_und++;
         }
-        str_sz += mo_sym_name_len(s, env, a.d_src) + 1u;
+        my_str += mo_sym_name_len(sr, env, a.d_src) + 1u;
     }
 
-    uint32_t cur = MO_TEXT_START;
-    uint32_t f_text  = cur; cur += text_sz;
-    uint32_t f_const = cur; cur += const_sz;
-    uint32_t f_data  = cur; cur += data_sz;
-    uint32_t f_trel  = cur; cur += text_rel_cnt * 8u;
-    uint32_t f_drel  = cur; cur += data_rel_cnt * 8u;
-    cur = mo_align(cur, 8u);
-    uint32_t f_symtab = cur; cur += (n_local + n_extdef + n_undef) * 16u;
-    uint32_t f_strtab = cur; cur += mo_align(str_sz, 8u);
+    if (my_alias) atomicOr(&s_any_alias, 1u);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-    MachoLayoutDesc d = {};
-    d.out_size     = cur;
-    d.text_off     = f_text;
-    d.text_size    = text_off;
-    d.const_off    = f_const;
-    d.const_size   = env.rodata_size;
-    d.data_off     = f_data;
-    d.data_size    = env.data_size;
-    d.bss_size     = bss_sz;
-    d.text_rel_off = f_trel;
-    d.text_rel_cnt = text_rel_cnt;
-    d.data_rel_off = f_drel;
-    d.data_rel_cnt = data_rel_cnt;
-    d.symtab_off   = f_symtab;
-    d.n_local      = n_local;
-    d.n_extdef     = n_extdef;
-    d.n_undef      = n_undef;
-    d.strtab_off   = f_strtab;
-    d.strtab_size  = mo_align(str_sz, 8u);
-    a.d_out[tu]    = d;
-    a.d_tu_sizes[tu] = cur;
+    if (s_any_alias) {
+        // Resolve chained aliases and recount cleanly
+        for (uint32_t i = tid; i < nsyms; i += 256u) {
+            device SymRec& s = env.syms[i];
+            if (!s.is_alias || s.alias_len == 0u || s.is_defined) continue;
+            device const char* anm = tu_str_ptr(env, a.d_src, s.alias_off);
+            uint64_t ah = fnv1a_hash(anm, s.alias_len);
+            int32_t tsid = tu_find_sym_ro(env, a.d_src, env.sym_hash, ah, anm, s.alias_len);
+            if (tsid >= 0 && env.syms[tsid].is_defined) {
+                s.section = env.syms[tsid].section; s.val = env.syms[tsid].val; s.is_defined = 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        my_loc = 0u; my_ext = 0u; my_und = 0u; my_str = 0u;
+        for (uint32_t i = tid; i < nsyms; i += 256u) {
+            SymRec sr = env.syms[i];
+            if ((sr.kind != SYM_VAR && sr.kind != SYM_FUNC) || sr.linkage == LINK_LOCAL) continue;
+            if (sr.is_defined && sr.section != SEC_UNDEF) {
+                if (sr.linkage == LINK_STATIC) my_loc++;
+                else my_ext++;
+            } else {
+                if (sr.linkage == LINK_STATIC) my_loc++;
+                else my_und++;
+            }
+            my_str += mo_sym_name_len(sr, env, a.d_src) + 1u;
+        }
+    }
+
+    uint32_t w_loc = simd_sum(my_loc);
+    uint32_t w_ext = simd_sum(my_ext);
+    uint32_t w_und = simd_sum(my_und);
+    uint32_t w_str = simd_sum(my_str);
+    if ((tid & 31u) == 0u) {
+        if (w_loc) atomicAdd(&s_n_local, w_loc);
+        if (w_ext) atomicAdd(&s_n_extdef, w_ext);
+        if (w_und) atomicAdd(&s_n_undef, w_und);
+        if (w_str) atomicAdd(&s_str_sz, w_str);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint32_t text_off     = s_text_off;
+        uint32_t text_rel_cnt = s_text_rel_cnt;
+        uint32_t n_local      = s_n_local;
+        uint32_t n_extdef     = s_n_extdef;
+        uint32_t n_undef      = s_n_undef;
+        uint32_t str_sz       = s_str_sz;
+
+        uint32_t text_sz      = mo_align(text_off, 16u);
+        uint32_t const_sz     = mo_align(env.rodata_size, 16u);
+        uint32_t data_sz      = mo_align(env.data_size, 16u);
+        uint32_t bss_sz       = mo_align(env.bss_size, 16u);
+        uint32_t data_rel_cnt = env.num_data_relocs;
+
+        uint32_t cur = MO_TEXT_START;
+        uint32_t f_text   = cur; cur += text_sz;
+        uint32_t f_const  = cur; cur += const_sz;
+        uint32_t f_data   = cur; cur += data_sz;
+        uint32_t f_trel   = cur; cur += text_rel_cnt * 8u;
+        uint32_t f_drel   = cur; cur += data_rel_cnt * 8u;
+        cur = mo_align(cur, 8u);
+        uint32_t f_symtab = cur; cur += (n_local + n_extdef + n_undef) * 16u;
+        uint32_t f_strtab = cur; cur += mo_align(str_sz, 8u);
+
+        MachoLayoutDesc d = {};
+        d.out_size     = cur;
+        d.text_off     = f_text;
+        d.text_size    = text_off;
+        d.const_off    = f_const;
+        d.const_size   = env.rodata_size;
+        d.data_off     = f_data;
+        d.data_size    = env.data_size;
+        d.bss_size     = bss_sz;
+        d.text_rel_off = f_trel;
+        d.text_rel_cnt = text_rel_cnt;
+        d.data_rel_off = f_drel;
+        d.data_rel_cnt = data_rel_cnt;
+        d.symtab_off   = f_symtab;
+        d.n_local      = n_local;
+        d.n_extdef     = n_extdef;
+        d.n_undef      = n_undef;
+        d.strtab_off   = f_strtab;
+        d.strtab_size  = mo_align(str_sz, 8u);
+        a.d_out[tu]    = d;
+        a.d_tu_sizes[tu] = cur;
+    }
 }
 
 kernel void k_macho_emit_tus(
@@ -299,9 +479,15 @@ kernel void k_macho_emit_tus(
     uint64_t vm_bss   = vm_data + mo_align(d.data_size, 16u);
     uint64_t vm_total = vm_bss + d.bss_size;
 
-    // Copy __TEXT,__const and __DATA,__data in parallel
-    for (uint32_t i = tid; i < d.const_size; i += bsz) base[d.const_off + i] = env.rodata[i];
-    for (uint32_t i = tid; i < d.data_size; i += bsz)  base[d.data_off + i]  = env.data[i];
+    threadgroup uint32_t s_warp0[9];
+    threadgroup uint32_t s_warp1[9];
+
+    // Copy __TEXT,__const and __DATA,__data in parallel (word-aligned fast path)
+    mo_copy_strided(base + d.const_off, env.rodata, d.const_size, tid, bsz);
+    mo_copy_strided(base + d.data_off,  env.data,   d.data_size,  tid, bsz);
+
+    device uint8_t* strp = base + d.strtab_off;
+    device uint8_t* symp = base + d.symtab_off;
 
     if (tid == 0u) {
         // mach_header_64 (32 bytes)
@@ -406,13 +592,9 @@ kernel void k_macho_emit_tus(
         mo_w32(dst + 24u, d.n_local + d.n_extdef);   // iundefsym
         mo_w32(dst + 28u, d.n_undef);                // nundefsym
 
-        // Emit string table + nlist64 in strict Mach-O order: locals, extdefs, undefs
-        device uint8_t* strp = base + d.strtab_off;
-        device uint8_t* symp = base + d.symtab_off;
+        // 3 local section anchor symbols + leading string table entries
         strp[0] = 0u;
         uint32_t str_pos = 1u;
-
-        // 3 local section anchor symbols
         constant const char* s_ro = "l__rodata";
         constant const char* s_da = "l__data";
         constant const char* s_bs = "l__bss";
@@ -422,136 +604,187 @@ kernel void k_macho_emit_tus(
         mo_write_nlist64(symp + MO_SEC_SYM_RODATA * 16u, o_ro, MO_N_SECT, 2u, 0u, vm_const);
         mo_write_nlist64(symp + MO_SEC_SYM_DATA   * 16u, o_da, MO_N_SECT, 3u, 0u, vm_data);
         mo_write_nlist64(symp + MO_SEC_SYM_BSS    * 16u, o_bs, MO_N_SECT, 4u, 0u, vm_bss);
+    }
 
-        uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-        uint32_t loc_idx = 3u;
-        uint32_t ext_idx = d.n_local;
-        uint32_t und_idx = d.n_local + d.n_extdef;
+    // Parallel string table + nlist64 emission in strict Mach-O order: locals, extdefs, undefs
+    uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
+    uint32_t loc_cur = 3u;
+    uint32_t ext_cur = d.n_local;
+    uint32_t und_cur = d.n_local + d.n_extdef;
+    uint32_t str_cur = 1u + 10u + 8u + 7u;
 
-        for (uint32_t i = 0u; i < nsyms; i++) {
-            SymRec s = env.syms[i];
-            if ((s.kind != SYM_VAR && s.kind != SYM_FUNC) || s.linkage == LINK_LOCAL) {
-                sym_map[i] = 0u;
-                continue;
-            }
-            uint32_t so = str_pos;
-            str_pos += mo_copy_sym_name(strp + str_pos, s, env, a.d_src);
-            if (s.is_defined && s.section != SEC_UNDEF) {
-                uint8_t nsect = 1u;
-                uint64_t val = uint64_t(s.val);
-                if (s.section == SEC_TEXT)        { nsect = 1u; val += vm_text; }
-                else if (s.section == SEC_RODATA) { nsect = 2u; val += vm_const; }
-                else if (s.section == SEC_DATA)   { nsect = 3u; val += vm_data; }
-                else if (s.section == SEC_BSS)    { nsect = 4u; val += vm_bss; }
-                else if (s.section >= SEC_FIRST_CUSTOM) {
-                    if (s.kind == SYM_FUNC) { nsect = 1u; val += vm_text; }
-                    else { nsect = 3u; val += vm_data; }
-                }
-                if (s.linkage == LINK_STATIC) {
-                    uint32_t mi = loc_idx++;
-                    sym_map[i] = mi;
-                    mo_write_nlist64(symp + mi * 16u, so, MO_N_SECT, nsect, 0u, val);
+    for (uint32_t base_i = 0u; base_i < nsyms; base_i += 256u) {
+        uint32_t i = base_i + tid;
+        bool keep = false;
+        uint32_t cls = 0u; // 0 = loc, 1 = ext, 2 = und
+        uint32_t nlen = 0u;
+        SymRec s = {};
+        if (i < nsyms) {
+            s = env.syms[i];
+            if ((s.kind == SYM_VAR || s.kind == SYM_FUNC) && s.linkage != LINK_LOCAL) {
+                keep = true;
+                nlen = mo_sym_name_len(s, env, a.d_src);
+                if (s.is_defined && s.section != SEC_UNDEF) {
+                    cls = (s.linkage == LINK_STATIC) ? 0u : 1u;
                 } else {
-                    uint32_t mi = ext_idx++;
-                    sym_map[i] = mi;
-                    mo_write_nlist64(symp + mi * 16u, so, MO_N_SECT | MO_N_EXT, nsect, 0u, val);
+                    cls = (s.linkage == LINK_STATIC) ? 0u : 2u;
                 }
-            } else if (s.linkage == LINK_STATIC) {
-                uint32_t mi = loc_idx++;
-                sym_map[i] = mi;
-                mo_write_nlist64(symp + mi * 16u, so, MO_N_UNDF, 0u, 0u, 0ull);
-            } else {
-                uint32_t mi = und_idx++;
-                sym_map[i] = mi;
-                mo_write_nlist64(symp + mi * 16u, so, MO_N_UNDF | MO_N_EXT, 0u, 0u, 0ull);
             }
         }
+        // Pack 3 counts into one uint32_t (10 bits each; max chunk sum is 256 < 1024)
+        uint32_t pack_in = keep ? (cls == 0u ? (1u << 20) : (cls == 1u ? (1u << 10) : 1u)) : 0u;
+        uint32_t slen_in = keep ? (nlen + 1u) : 0u;
+        uint32_t pack_tot = 0u, str_tot = 0u;
+        uint32_t pack_ex = mo_tg_exc_sum_256(pack_in, tid, s_warp0, pack_tot);
+        uint32_t str_ex  = mo_tg_exc_sum_256(slen_in, tid, s_warp1, str_tot);
 
-        // Emit __DATA,__data relocations (ARM64_RELOC_UNSIGNED, length=3 -> 8 bytes, addend inline in data!)
-        for (uint32_t r = 0u; r < d.data_rel_cnt; r++) {
-            RelocRec rr = env.data_relocs[r];
-            uint32_t symnum = 0u;
-            int64_t inline_add = int64_t(rr.addend);
-            if (rr.target_kind == REL_SYM) {
-                symnum = sym_map[rr.target_id];
-            } else if (rr.target_kind == REL_RODATA) {
-                symnum = MO_SEC_SYM_RODATA;
-                inline_add += int64_t(rr.target_id);
-            } else if (rr.target_kind == REL_DATA) {
-                symnum = MO_SEC_SYM_DATA;
-                inline_add += int64_t(rr.target_id);
-            } else if (rr.target_kind == REL_BSS) {
-                symnum = MO_SEC_SYM_BSS;
-                inline_add += int64_t(rr.target_id);
+        if (i < nsyms) {
+            if (!keep) {
+                sym_map[i] = 0u;
+            } else {
+                uint32_t so = str_cur + str_ex;
+                mo_copy_sym_name(strp + so, s, env, a.d_src);
+                uint32_t mi = 0u;
+                uint8_t ntype = 0u, nsect = 0u;
+                uint64_t val = 0ull;
+                if (s.is_defined && s.section != SEC_UNDEF) {
+                    nsect = 1u;
+                    val = uint64_t(s.val);
+                    if (s.section == SEC_TEXT)        { nsect = 1u; val += vm_text; }
+                    else if (s.section == SEC_RODATA) { nsect = 2u; val += vm_const; }
+                    else if (s.section == SEC_DATA)   { nsect = 3u; val += vm_data; }
+                    else if (s.section == SEC_BSS)    { nsect = 4u; val += vm_bss; }
+                    else if (s.section >= SEC_FIRST_CUSTOM) {
+                        if (s.kind == SYM_FUNC) { nsect = 1u; val += vm_text; }
+                        else { nsect = 3u; val += vm_data; }
+                    }
+                    if (cls == 0u) {
+                        mi = loc_cur + (pack_ex >> 20);
+                        ntype = MO_N_SECT;
+                    } else {
+                        mi = ext_cur + ((pack_ex >> 10) & 0x3FFu);
+                        ntype = MO_N_SECT | MO_N_EXT;
+                    }
+                } else if (cls == 0u) {
+                    mi = loc_cur + (pack_ex >> 20);
+                    ntype = MO_N_UNDF;
+                } else {
+                    mi = und_cur + (pack_ex & 0x3FFu);
+                    ntype = MO_N_UNDF | MO_N_EXT;
+                }
+                sym_map[i] = mi;
+                mo_write_nlist64(symp + mi * 16u, so, ntype, nsect, 0u, val);
             }
-            if (rr.offset + 8u <= d.data_size) {
-                mo_w64(base + d.data_off + rr.offset, uint64_t(inline_add));
-            }
-            mo_write_reloc(base + d.data_rel_off + r * 8u, int32_t(rr.offset), symnum, 0u, 3u, 1u, MO_ARM64_UNSIGNED);
         }
+        loc_cur += (pack_tot >> 20);
+        ext_cur += ((pack_tot >> 10) & 0x3FFu);
+        und_cur += (pack_tot & 0x3FFu);
+        str_cur += str_tot;
+    }
+
+    // Ensure env.data copy and sym_map writes are visible before emitting data relocations
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    // Parallel __DATA,__data relocations (ARM64_RELOC_UNSIGNED, length=3 -> 8 bytes, addend inline in data!)
+    for (uint32_t r = tid; r < d.data_rel_cnt; r += bsz) {
+        RelocRec rr = env.data_relocs[r];
+        uint32_t symnum = 0u;
+        int64_t inline_add = int64_t(rr.addend);
+        if (rr.target_kind == REL_SYM) {
+            symnum = sym_map[rr.target_id];
+        } else if (rr.target_kind == REL_RODATA) {
+            symnum = MO_SEC_SYM_RODATA;
+            inline_add += int64_t(rr.target_id);
+        } else if (rr.target_kind == REL_DATA) {
+            symnum = MO_SEC_SYM_DATA;
+            inline_add += int64_t(rr.target_id);
+        } else if (rr.target_kind == REL_BSS) {
+            symnum = MO_SEC_SYM_BSS;
+            inline_add += int64_t(rr.target_id);
+        }
+        if (rr.offset + 8u <= d.data_size) {
+            mo_w64(base + d.data_off + rr.offset, uint64_t(inline_add));
+        }
+        mo_write_reloc(base + d.data_rel_off + r * 8u, int32_t(rr.offset), symnum, 0u, 3u, 1u, MO_ARM64_UNSIGNED);
     }
 }
 
 kernel void k_macho_emit_funcs(
     constant MachoEmitFuncsArgs& a [[buffer(0)]],
-    uint gid [[thread_position_in_grid]])
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]],
+    uint ngr [[threadgroups_per_grid]])
 {
-    if (gid >= a.num_jobs) return;
-    FuncJob fj = a.d_jobs[gid];
-    if ((fj.func_flags & 16u) || (fj.func_flags & 64u)) return;
-    uint32_t tu = fj.tu_id;
-    MachoLayoutDesc d = a.d_out[tu];
-    device uint8_t* base = a.d_buf + d.out_off;
-    device const uint32_t* sym_map = a.d_sym_to_idx + (size_t)tu * a.max_syms_per_tu;
+    uint32_t lane = tid & 31u;
+    uint32_t w_stride = ngr * 4u;
+    for (uint32_t gid = bid * 4u + (tid >> 5); gid < a.num_jobs; gid += w_stride) {
+        FuncJob fj = a.d_jobs[gid];
+        if ((fj.func_flags & 16u) || (fj.func_flags & 64u)) continue;
+        uint32_t tu = fj.tu_id;
+        MachoLayoutDesc d = a.d_out[tu];
+        device uint8_t* base = a.d_buf + d.out_off;
+        device const uint32_t* sym_map = a.d_sym_to_idx + (size_t)tu * a.max_syms_per_tu;
 
-    // Copy machine code bytes
-    device uint8_t* cdst = base + d.text_off + fj.text_sec_off;
-    device const uint8_t* csrc = a.d_code_arena + fj.code_off;
-    for (uint32_t i = 0u; i < fj.code_len; i++) cdst[i] = csrc[i];
+        // Cooperative 32-lane machine code copy (4-byte word fast path when aligned)
+        mo_copy_strided(base + d.text_off + fj.text_sec_off, a.d_code_arena + fj.code_off, fj.code_len, lane, 32u);
 
-    // Emit expanded Mach-O relocation_info entries
-    uint32_t wr = a.d_func_rel_off[gid];
-    for (uint32_t r = 0u; r < fj.reloc_count; r++) {
-        RelocRec rr = a.d_reloc_arena[fj.reloc_off + r];
-        uint32_t roff = fj.text_sec_off + rr.offset;
-        uint32_t symnum = 0u;
-        int32_t addend = rr.addend;
-        if (rr.target_kind == REL_SYM) {
-            symnum = sym_map[rr.target_id];
-        } else if (rr.target_kind == REL_RODATA) {
-            symnum = MO_SEC_SYM_RODATA;
-            addend += int32_t(rr.target_id);
-        } else if (rr.target_kind == REL_DATA) {
-            symnum = MO_SEC_SYM_DATA;
-            addend += int32_t(rr.target_id);
-        } else if (rr.target_kind == REL_BSS) {
-            symnum = MO_SEC_SYM_BSS;
-            addend += int32_t(rr.target_id);
-        }
-        device uint8_t* rp = base + d.text_rel_off + wr * 8u;
-        if (rr.type == MO_ARM64_BRANCH26) {
-            mo_write_reloc(rp, int32_t(roff), symnum, 1u, 2u, 1u, MO_ARM64_BRANCH26);
-            wr++;
-        } else if (rr.type == MO_ARM64_GOT_LOAD_PAGE21) {
-            mo_write_reloc(rp, int32_t(roff), symnum, 1u, 2u, 1u, MO_ARM64_GOT_LOAD_PAGE21);
-            wr++;
-        } else if (rr.type == MO_ARM64_GOT_LOAD_PAGEOFF12) {
-            mo_write_reloc(rp, int32_t(roff), symnum, 0u, 2u, 1u, MO_ARM64_GOT_LOAD_PAGEOFF12);
-            wr++;
-        } else if (rr.type == MO_ARM64_PAGE21) {
-            if (addend != 0) {
-                mo_write_reloc(rp, int32_t(roff), uint32_t(addend), 0u, 2u, 0u, MO_RELOC_ADDEND);
-                rp += 8u; wr++;
+        // Cooperative 32-lane expanded Mach-O relocation_info emission
+        uint32_t rcnt = fj.reloc_count;
+        if (rcnt > 0u) {
+            uint32_t wr = a.d_func_rel_off[gid];
+            device uint8_t* trel_base = base + d.text_rel_off;
+            uint32_t f_tso = fj.text_sec_off;
+            uint32_t f_roff = fj.reloc_off;
+            for (uint32_t rbase = 0u; rbase < rcnt; rbase += 32u) {
+                uint32_t r = rbase + lane;
+                bool valid = (r < rcnt);
+                RelocRec rr = {};
+                uint32_t entries = 0u;
+                if (valid) {
+                    rr = a.d_reloc_arena[f_roff + r];
+                    entries = mo_reloc_entries_for_text(rr);
+                }
+                uint32_t ex = simd_prefix_exclusive_sum(entries);
+                uint32_t wtot = simd_sum(entries);
+                if (valid) {
+                    uint32_t roff = f_tso + rr.offset;
+                    uint32_t symnum = 0u;
+                    int32_t addend = rr.addend;
+                    if (rr.target_kind == REL_SYM) {
+                        symnum = sym_map[rr.target_id];
+                    } else if (rr.target_kind == REL_RODATA) {
+                        symnum = MO_SEC_SYM_RODATA;
+                        addend += int32_t(rr.target_id);
+                    } else if (rr.target_kind == REL_DATA) {
+                        symnum = MO_SEC_SYM_DATA;
+                        addend += int32_t(rr.target_id);
+                    } else if (rr.target_kind == REL_BSS) {
+                        symnum = MO_SEC_SYM_BSS;
+                        addend += int32_t(rr.target_id);
+                    }
+                    device uint8_t* rp = trel_base + (wr + ex) * 8u;
+                    if (rr.type == MO_ARM64_BRANCH26) {
+                        mo_write_reloc(rp, int32_t(roff), symnum, 1u, 2u, 1u, MO_ARM64_BRANCH26);
+                    } else if (rr.type == MO_ARM64_GOT_LOAD_PAGE21) {
+                        mo_write_reloc(rp, int32_t(roff), symnum, 1u, 2u, 1u, MO_ARM64_GOT_LOAD_PAGE21);
+                    } else if (rr.type == MO_ARM64_GOT_LOAD_PAGEOFF12) {
+                        mo_write_reloc(rp, int32_t(roff), symnum, 0u, 2u, 1u, MO_ARM64_GOT_LOAD_PAGEOFF12);
+                    } else if (rr.type == MO_ARM64_PAGE21) {
+                        if (addend != 0) {
+                            mo_write_reloc(rp, int32_t(roff), uint32_t(addend), 0u, 2u, 0u, MO_RELOC_ADDEND);
+                            rp += 8u;
+                        }
+                        mo_write_reloc(rp, int32_t(roff), symnum, 1u, 2u, 1u, MO_ARM64_PAGE21);
+                    } else if (rr.type == MO_ARM64_PAGEOFF12) {
+                        if (addend != 0) {
+                            mo_write_reloc(rp, int32_t(roff), uint32_t(addend), 0u, 2u, 0u, MO_RELOC_ADDEND);
+                            rp += 8u;
+                        }
+                        mo_write_reloc(rp, int32_t(roff), symnum, 0u, 2u, 1u, MO_ARM64_PAGEOFF12);
+                    }
+                }
+                wr += wtot;
             }
-            mo_write_reloc(rp, int32_t(roff), symnum, 1u, 2u, 1u, MO_ARM64_PAGE21);
-            wr++;
-        } else if (rr.type == MO_ARM64_PAGEOFF12) {
-            if (addend != 0) {
-                mo_write_reloc(rp, int32_t(roff), uint32_t(addend), 0u, 2u, 0u, MO_RELOC_ADDEND);
-                rp += 8u; wr++;
-            }
-            mo_write_reloc(rp, int32_t(roff), symnum, 0u, 2u, 1u, MO_ARM64_PAGEOFF12);
-            wr++;
         }
     }
 }
