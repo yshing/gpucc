@@ -16,6 +16,9 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#if defined(__APPLE__) && !defined(st_mtim)
+#define st_mtim st_mtimespec
+#endif
 #include <unistd.h>
 #include <algorithm>
 #include <thread>
@@ -1706,8 +1709,21 @@ struct HostVfsBuilder {
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
         if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
-            inc_dirs.push_back("/usr/include");
+            const char* sysroot = getenv("GPUCC_SYSROOT");
+            bool is_arm64_darwin = (compile_flags & CF_TARGET_ARM64_DARWIN) != 0;
+            if (sysroot && sysroot[0]) {
+                std::string sr = sysroot;
+                if (!sr.empty() && sr.back() == '/') sr.pop_back();
+                if (!is_arm64_darwin) {
+                    inc_dirs.push_back(norm_path(sr + "/usr/include/x86_64-linux-gnu"));
+                }
+                inc_dirs.push_back(norm_path(sr + "/usr/include"));
+            } else {
+                if (!is_arm64_darwin) {
+                    inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+                }
+                inc_dirs.push_back("/usr/include");
+            }
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
@@ -1721,66 +1737,166 @@ struct HostVfsBuilder {
 
         std::string pd;
         pd.reserve(4096);
+        bool is_arm64_darwin = (compile_flags & CF_TARGET_ARM64_DARWIN) != 0;
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
-        pd +=
-            "#define __GPUCC__ 1\n"
-            "#define __x86_64__ 1\n"
-            "#define __x86_64 1\n"
-            "#define __amd64__ 1\n"
-            "#define __amd64 1\n"
-            "#define __LP64__ 1\n"
-            "#define _LP64 1\n"
-            "#define __linux__ 1\n"
-            "#define __linux 1\n"
-            "#define linux 1\n"
-            "#define __unix__ 1\n"
-            "#define __unix 1\n"
-            "#define unix 1\n"
-            "#define __ELF__ 1\n"
-            "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
-            "#define __ORDER_BIG_ENDIAN__ 4321\n"
-            "#define __BYTE_ORDER__ 1234\n"
-            "#define __FLOAT_WORD_ORDER__ 1234\n"
-            "#define __SIZEOF_POINTER__ 8\n"
-            "#define __SIZEOF_LONG__ 8\n"
-            "#define __SIZEOF_LONG_LONG__ 8\n"
-            "#define __SIZEOF_INT__ 4\n"
-            "#define __SIZEOF_SHORT__ 2\n"
-            "#define __SIZEOF_FLOAT__ 4\n"
-            "#define __SIZEOF_DOUBLE__ 8\n"
-            "#define __SIZEOF_LONG_DOUBLE__ 16\n"
-            "#define __SIZEOF_INT128__ 16\n"
-            "#define __SIZEOF_SIZE_T__ 8\n"
-            "#define __SIZEOF_PTRDIFF_T__ 8\n"
-            "#define __SIZEOF_WCHAR_T__ 4\n"
-            "#define __CHAR_BIT__ 8\n"
-            "#define __SCHAR_MAX__ 127\n"
-            "#define __SHRT_MAX__ 32767\n"
-            "#define __INT_MAX__ 2147483647\n"
-            "#define __LONG_MAX__ 9223372036854775807L\n"
-            "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
-            "#define __SIZE_TYPE__ unsigned long\n"
-            "#define __PTRDIFF_TYPE__ long\n"
-            "#define __WCHAR_TYPE__ int\n"
-            "#define __WINT_TYPE__ unsigned int\n"
-            "#define __INTMAX_TYPE__ long\n"
-            "#define __UINTMAX_TYPE__ unsigned long\n"
-            "#define __INTPTR_TYPE__ long\n"
-            "#define __UINTPTR_TYPE__ unsigned long\n"
-            "#define __INT8_TYPE__ signed char\n"
-            "#define __INT16_TYPE__ short\n"
-            "#define __INT32_TYPE__ int\n"
-            "#define __INT64_TYPE__ long\n"
-            "#define __UINT8_TYPE__ unsigned char\n"
-            "#define __UINT16_TYPE__ unsigned short\n"
-            "#define __UINT32_TYPE__ unsigned int\n"
-            "#define __UINT64_TYPE__ unsigned long\n"
-            "#define __DATE__ \"Dec 26 2026\"\n"
-            "#define __TIME__ \"00:00:00\"\n"
-            "#define _Pragma(x)\n"
-            "#define static_assert _Static_assert\n";
+        if (is_arm64_darwin) {
+            pd +=
+                "#define __GPUCC__ 1\n"
+                "#define __APPLE__ 1\n"
+                "#define __MACH__ 1\n"
+                "#define __arm64__ 1\n"
+                "#define __arm64 1\n"
+                "#define __aarch64__ 1\n"
+                "#define __LP64__ 1\n"
+                "#define _LP64 1\n"
+                "#define __LITTLE_ENDIAN__ 1\n"
+                "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
+                "#define __ORDER_BIG_ENDIAN__ 4321\n"
+                "#define __BYTE_ORDER__ 1234\n"
+                "#define __FLOAT_WORD_ORDER__ 1234\n"
+                "#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 140000\n"
+                "#define __MAC_OS_X_VERSION_MIN_REQUIRED 140000\n"
+                "#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 140000\n"
+                "#define __SIZEOF_POINTER__ 8\n"
+                "#define __SIZEOF_LONG__ 8\n"
+                "#define __SIZEOF_LONG_LONG__ 8\n"
+                "#define __SIZEOF_INT__ 4\n"
+                "#define __SIZEOF_SHORT__ 2\n"
+                "#define __SIZEOF_FLOAT__ 4\n"
+                "#define __SIZEOF_DOUBLE__ 8\n"
+                "#define __SIZEOF_LONG_DOUBLE__ 8\n"
+                "#define __SIZEOF_INT128__ 16\n"
+                "#define __SIZEOF_SIZE_T__ 8\n"
+                "#define __SIZEOF_PTRDIFF_T__ 8\n"
+                "#define __SIZEOF_WCHAR_T__ 4\n"
+                "#define __CHAR_BIT__ 8\n"
+                "#define __SCHAR_MAX__ 127\n"
+                "#define __SHRT_MAX__ 32767\n"
+                "#define __INT_MAX__ 2147483647\n"
+                "#define __LONG_MAX__ 9223372036854775807L\n"
+                "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
+                "#define __SIZE_TYPE__ long unsigned int\n"
+                "#define __PTRDIFF_TYPE__ long int\n"
+                "#define __WCHAR_TYPE__ int\n"
+                "#define __WINT_TYPE__ int\n"
+                "#define __INTMAX_TYPE__ long int\n"
+                "#define __UINTMAX_TYPE__ long unsigned int\n"
+                "#define __INTPTR_TYPE__ long int\n"
+                "#define __UINTPTR_TYPE__ long unsigned int\n"
+                "#define __INT8_TYPE__ signed char\n"
+                "#define __INT16_TYPE__ short\n"
+                "#define __INT32_TYPE__ int\n"
+                "#define __INT64_TYPE__ long long int\n"
+                "#define __UINT8_TYPE__ unsigned char\n"
+                "#define __UINT16_TYPE__ unsigned short\n"
+                "#define __UINT32_TYPE__ unsigned int\n"
+                "#define __UINT64_TYPE__ long long unsigned int\n"
+                "#define __GNUC__ 4\n"
+                "#define __GNUC_MINOR__ 2\n"
+                "#define __GNUC_PATCHLEVEL__ 1\n"
+                "#define __DATE__ \"Dec 30 2026\"\n"
+                "#define __TIME__ \"00:00:00\"\n"
+                "#define _Pragma(x)\n"
+                "#define static_assert _Static_assert\n"
+                "#define _Nullable\n"
+                "#define _Nonnull\n"
+                "#define _Null_unspecified\n"
+                "#define __nullable\n"
+                "#define __nonnull\n"
+                "#define __null_unspecified\n"
+                "#define __swift_attr__(x)\n"
+                "#define __clang_literal_encoding__ \"UTF-8\"\n"
+                "#define __apple_build_version__ 15000000\n"
+                "#define __CONSTANT_CFSTRINGS__ 1\n"
+                "#define __FLT_MIN__ 1.17549435e-38F\n"
+                "#define __FLT_MAX__ 3.40282347e+38F\n"
+                "#define __FLT_EPSILON__ 1.19209290e-7F\n"
+                "#define __FLT_DENORM_MIN__ 1.40129846e-45F\n"
+                "#define __FLT_MANT_DIG__ 24\n"
+                "#define __FLT_DIG__ 6\n"
+                "#define __DBL_MIN__ 2.2250738585072014e-308\n"
+                "#define __DBL_MAX__ 1.7976931348623157e+308\n"
+                "#define __DBL_EPSILON__ 2.2204460492503131e-16\n"
+                "#define __DBL_DENORM_MIN__ 4.9406564584124654e-324\n"
+                "#define __DBL_MANT_DIG__ 53\n"
+                "#define __DBL_DIG__ 15\n"
+                "#define __LDBL_MIN__ 2.2250738585072014e-308L\n"
+                "#define __LDBL_MAX__ 1.7976931348623157e+308L\n"
+                "#define __LDBL_EPSILON__ 2.2204460492503131e-16L\n"
+                "#define __LDBL_DENORM_MIN__ 4.9406564584124654e-324L\n"
+                "#define __LDBL_MANT_DIG__ 53\n"
+                "#define __LDBL_DIG__ 15\n"
+                "#define __builtin_fabs(x) fabs(x)\n"
+                "#define __builtin_fabsf(x) fabsf(x)\n"
+                "#define __builtin_fabsl(x) fabs(x)\n"
+                "#define __builtin_infl() __builtin_inf()\n"
+                "#define __builtin_nanl(x) __builtin_nan(x)\n"
+                "#define __builtin_inff() __builtin_inf()\n"
+                "#define __builtin_nanf(x) __builtin_nan(x)\n"
+                "#define __builtin_huge_val() __builtin_inf()\n"
+                "#define __builtin_huge_valf() __builtin_inf()\n"
+                "#define __builtin_huge_vall() __builtin_inf()\n";
+        } else {
+            pd +=
+                "#define __GPUCC__ 1\n"
+                "#define __x86_64__ 1\n"
+                "#define __x86_64 1\n"
+                "#define __amd64__ 1\n"
+                "#define __amd64 1\n"
+                "#define __LP64__ 1\n"
+                "#define _LP64 1\n"
+                "#define __linux__ 1\n"
+                "#define __linux 1\n"
+                "#define linux 1\n"
+                "#define __unix__ 1\n"
+                "#define __unix 1\n"
+                "#define unix 1\n"
+                "#define __ELF__ 1\n"
+                "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
+                "#define __ORDER_BIG_ENDIAN__ 4321\n"
+                "#define __BYTE_ORDER__ 1234\n"
+                "#define __FLOAT_WORD_ORDER__ 1234\n"
+                "#define __SIZEOF_POINTER__ 8\n"
+                "#define __SIZEOF_LONG__ 8\n"
+                "#define __SIZEOF_LONG_LONG__ 8\n"
+                "#define __SIZEOF_INT__ 4\n"
+                "#define __SIZEOF_SHORT__ 2\n"
+                "#define __SIZEOF_FLOAT__ 4\n"
+                "#define __SIZEOF_DOUBLE__ 8\n"
+                "#define __SIZEOF_LONG_DOUBLE__ 16\n"
+                "#define __SIZEOF_INT128__ 16\n"
+                "#define __SIZEOF_SIZE_T__ 8\n"
+                "#define __SIZEOF_PTRDIFF_T__ 8\n"
+                "#define __SIZEOF_WCHAR_T__ 4\n"
+                "#define __CHAR_BIT__ 8\n"
+                "#define __SCHAR_MAX__ 127\n"
+                "#define __SHRT_MAX__ 32767\n"
+                "#define __INT_MAX__ 2147483647\n"
+                "#define __LONG_MAX__ 9223372036854775807L\n"
+                "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
+                "#define __SIZE_TYPE__ unsigned long\n"
+                "#define __PTRDIFF_TYPE__ long\n"
+                "#define __WCHAR_TYPE__ int\n"
+                "#define __WINT_TYPE__ unsigned int\n"
+                "#define __INTMAX_TYPE__ long\n"
+                "#define __UINTMAX_TYPE__ unsigned long\n"
+                "#define __INTPTR_TYPE__ long\n"
+                "#define __UINTPTR_TYPE__ unsigned long\n"
+                "#define __INT8_TYPE__ signed char\n"
+                "#define __INT16_TYPE__ short\n"
+                "#define __INT32_TYPE__ int\n"
+                "#define __INT64_TYPE__ long\n"
+                "#define __UINT8_TYPE__ unsigned char\n"
+                "#define __UINT16_TYPE__ unsigned short\n"
+                "#define __UINT32_TYPE__ unsigned int\n"
+                "#define __UINT64_TYPE__ unsigned long\n"
+                "#define __DATE__ \"Dec 26 2026\"\n"
+                "#define __TIME__ \"00:00:00\"\n"
+                "#define _Pragma(x)\n"
+                "#define static_assert _Static_assert\n";
+        }
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }

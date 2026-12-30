@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on a GPU (NVIDIA CUDA &amp; Apple Silicon Metal).</strong>
 </p>
 
 <p align="center">
@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/metal.md">Apple Metal &amp; ARM64</a> &middot;
   <a href="docs/architecture.md">Architecture</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
@@ -38,6 +39,39 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 > [!WARNING]
 > **`gpucc` is an experimental, very early-stage implementation.** It was built as a proof of concept to explore compiling real-world C codebases on a GPU. Expect rough edges, incomplete language coverage, and breaking changes. Do not use it for production builds (unless you're in a hurry and need to compile a bootable Linux kernel within a second for whatever reason; who am I to judge).
+
+---
+
+## Apple Silicon (Metal + Native ARM64 Mach-O)
+
+This fork ports the full GPU pipeline of [`kklemon/gpucc`](https://github.com/kklemon/gpucc) to **Apple Metal** and adds a **native macOS ARM64 Mach-O backend** (`--target=arm64-darwin`, zero Docker required), while preserving all Linux CUDA build rules.
+
+```bash
+# Build all Metal shaders (0 recursion cycles enforced), gpucc, and gpucc-client
+make
+
+# Run native ARM64 tests (c99_torture 45/45, kernel_features_test, SQLite 3.47)
+make test-native && make test-sqlite-native
+
+# Compile and run a C program natively on Apple Silicon
+./build/gpucc --target=arm64-darwin hello.c -o hello && ./hello
+
+# Reproduce the native SQLite 3.47 benchmark vs clang -O0/-O2
+python3 scripts/bench_metal_native.py
+```
+
+Measured on **Apple M4 Max** (macOS 27.3.1, Apple clang 21.0.0) compiling SQLite 3.47 (`sqlite3.c + shell.c`, 3,111 functions, 808K tokens, median of 5 runs):
+
+| Metric | `gpucc` (Metal + ARM64) | `clang -O0` | Comparison |
+|---|---:|---:|---|
+| Compile-only (`-c`, daemon) | **442.5 ms** | 832.0 ms (`-j2`: 639.2 ms) | **1.88× faster** (`-j2`: **1.44×**) |
+| Compile + link (daemon) | **473.2 ms** | 840.6 ms (`-j2`: 669.4 ms) | **1.78× faster** (`-j2`: **1.41×**) |
+| Runtime: 10K insert + scan + `ORDER BY` | **15.3 ms** | 15.4 ms | **0.99×** (bit-identical) |
+| Runtime: 30K + `CREATE INDEX` + `GROUP BY` | **65.8 ms** | 60.8 ms | **1.08×** (bit-identical) |
+| Runtime: `scripts/sqlite_verify.sql` | **32.3 ms** | 29.0 ms | **1.12×** (bit-identical) |
+| Runtime: 100K recursive CTE CPU loop | **43.1 ms** | 38.4 ms | **1.12×** (bit-identical) |
+
+See [docs/metal.md](docs/metal.md) for architecture details (zero-recursion Continuation-VM, `soft_f64`, parallel PP/Decl/giant-function splitting, O(1) switch jump tables, 9-register ARM64 RegAlloc `x19–x27`, `CBZ`/`CBNZ` fusion), full `clang -O2` comparisons, and known limitations.
 
 ---
 
@@ -108,7 +142,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `Makefile`).
+- **GPU backends**: Supports **NVIDIA CUDA** on Linux (`sm_75`+ tested; auto-detected by `Makefile`) and **Apple Metal** on Apple Silicon (native ARM64 Mach-O + optional x86-64 ELF64 cross-target; inline asm / Linux kernel boot remain CUDA-only).
 
 ---
 
@@ -128,6 +162,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 
 ## Documentation
 
+- [docs/metal.md](docs/metal.md) — Apple Silicon Metal port, native ARM64 Mach-O backend, and M4 Max benchmarks
 - [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
 - [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU

@@ -176,7 +176,8 @@ void gpu_run_backend_arch_c(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
-    CompiledObjResult& out);
+    CompiledObjResult& out,
+    uint32_t compile_flags = CF_NONE);
 
 // arch_ab.cu (Arch A: 1-TU-per-thread naive SIMT; Arch B: 1-TU-per-warp cooperative)
 void gpu_run_backend_arch_a(
