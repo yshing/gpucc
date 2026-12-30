@@ -1140,6 +1140,25 @@ struct FuncCompilerT {
         }
     }
 
+    inline void emit_narrow_int(uint32_t tid) {
+        TypeRec t = env->types[tid];
+        switch (t.kind) {
+            case TY_BOOL: a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); break;
+            case TY_I8:   a.movsx_rr8(RAX, RAX); break;
+            case TY_U8:   a.movzx_rr8(RAX, RAX); break;
+            case TY_I16:  a.movsx_rr16(RAX, RAX); break;
+            case TY_U16:  a.movzx_rr16(RAX, RAX); break;
+            case TY_I32:  if (t.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); break;
+            case TY_U32:  a.mov_rr32(RAX, RAX); break;
+            case TY_ENUM:
+                if (t.size == 1u) { if (t.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
+                else if (t.size == 2u) { if (t.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
+                else if (t.size == 4u) { if (t.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
+                break;
+            default: break;
+        }
+    }
+
     GPUCC_NOINLINE void emit_inc_dec(uint32_t tid, uint8_t bit_off, uint8_t bit_width, uint8_t seg, bool is_inc, bool is_post) {
         // RAX holds lvalue address on entry
         a.mov_rr64(R10, RAX);
@@ -1177,7 +1196,7 @@ struct FuncCompilerT {
             emit_bitfield_store(tid, R10, bit_off, bit_width, seg);
             a.pop(R11);
         } else {
-            emit_cast(tid, tid);
+            emit_narrow_int(tid);
             emit_store(tid, R10, 0, seg);
         }
         if (is_post) a.mov_rr64(RAX, R11);
@@ -1194,21 +1213,7 @@ struct FuncCompilerT {
         }
         if (is_inc) a.add_ri64(RAX, step);
         else a.sub_ri64(RAX, step);
-        switch (t.kind) {
-            case TY_BOOL: a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX); break;
-            case TY_I8:   a.movsx_rr8(RAX, RAX); break;
-            case TY_U8:   a.movzx_rr8(RAX, RAX); break;
-            case TY_I16:  a.movsx_rr16(RAX, RAX); break;
-            case TY_U16:  a.movzx_rr16(RAX, RAX); break;
-            case TY_I32:  if (t.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); break;
-            case TY_U32:  a.mov_rr32(RAX, RAX); break;
-            case TY_ENUM:
-                if (t.size == 1u) { if (t.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
-                else if (t.size == 2u) { if (t.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
-                else if (t.size == 4u) { if (t.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
-                break;
-            default: break;
-        }
+        emit_narrow_int(tid);
         emit_store(tid, RBP, slot);
         if (is_post) a.mov_rr64(RAX, R10);
     }

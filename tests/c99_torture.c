@@ -226,6 +226,21 @@ skip_mid:
     // Bit builtins
     CHECK(__builtin_bswap32(0x12345678U) == 0x78563412U, "bswap32");
 
+    // Non-local sub-64-bit pre-inc/dec wraparound
+    unsigned char u8b[2] = {0, 255};
+    if (++u8b[1] == 0) u8b[0]++;
+    CHECK(u8b[0] == 1 && u8b[1] == 0, "u8 array pre-inc wrap");
+    unsigned char u8d[1] = {0};
+    CHECK(--u8d[0] == 255 && u8d[0] == 255, "u8 array pre-dec wrap");
+    signed char i8b[1] = {127};
+    CHECK(++i8b[0] == -128 && i8b[0] == -128, "i8 array pre-inc wrap");
+    unsigned short u16b[1] = {65535};
+    CHECK(++u16b[0] == 0 && u16b[0] == 0, "u16 array pre-inc wrap");
+    unsigned int u32b[1] = {0xFFFFFFFFu};
+    CHECK(++u32b[0] == 0u && u32b[0] == 0u, "u32 array pre-inc wrap");
+    _Bool bb[2] = {1, 0};
+    CHECK(++bb[0] == 1 && --bb[1] == 1 && --bb[0] == 0, "bool array pre-inc/dec");
+
     printf("C99 TORTURE SUITE: %d PASSED, %d FAILED\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
