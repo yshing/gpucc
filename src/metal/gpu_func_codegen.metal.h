@@ -26,6 +26,12 @@ constant constexpr uint32_t FC_MAX_CALLS     = 16u;
 constant constexpr uint32_t FC_MAX_CALL_ARGS = 32u;
 constant constexpr uint32_t FC_MAX_VM        = 512u;
 constant constexpr uint32_t FC_MAX_VALS      = 256u;
+constant constexpr uint32_t FC_SYM_CACHE_SIZE   = 32u;
+constant constexpr uint32_t FC_SYM_CACHE_MASK   = 31u;
+constant constexpr uint32_t FC_FIELD_CACHE_SIZE = 16u;
+constant constexpr uint32_t FC_FIELD_CACHE_MASK = 15u;
+constant constexpr uint32_t FC_TG_VM            = 64u;
+constant constexpr uint32_t FC_TG_VALS          = 32u;
 
 struct SwitchCaseRec {
     int64_t  val;
@@ -217,6 +223,40 @@ struct InlineCallFrame {
     int64_t  pcval[16];
     int32_t  pksym[16];
     uint8_t  pknown[16];
+};
+
+struct SymCacheEntry {
+    uint64_t name_hash;
+    uint32_t name_len;
+    int32_t  sid;
+    uint32_t epoch;
+    uint32_t pad;
+};
+
+struct FieldCacheEntry {
+    uint32_t agg_tid;
+    uint32_t name_len;
+    uint32_t extra_off;
+    uint32_t epoch;
+    uint64_t name_hash;
+    FieldRec field;
+};
+
+struct FuncTgCache {
+    int16_t         local_hash[256];
+    SymCacheEntry   sym_cache[FC_SYM_CACHE_SIZE];
+    FieldCacheEntry field_cache[FC_FIELD_CACHE_SIZE];
+    FuncVmFrame     vm_stack[FC_TG_VM];
+    ExprVal         val_stack[FC_TG_VALS];
+    uint32_t        cache_epoch;
+    uint32_t        dev_lh_synced;
+
+    inline void init() threadgroup {
+        for (uint32_t i = 0u; i < FC_SYM_CACHE_SIZE; i++) sym_cache[i].epoch = 0u;
+        for (uint32_t i = 0u; i < FC_FIELD_CACHE_SIZE; i++) field_cache[i].epoch = 0u;
+        cache_epoch = 0u;
+        dev_lh_synced = 0u;
+    }
 };
 
 struct FuncScratch {
@@ -446,7 +486,7 @@ GPUCC_NOINLINE A64HfaInfo classify_a64_hfa(device const TuEnv& env, uint32_t roo
 
 constant constexpr uint8_t FC_A64_PHYS = 0x40u;
 
-template <typename EmitT, bool IsArm64Darwin = false>
+template <typename EmitT, bool IsArm64Darwin = false, bool UseTgCache = false>
 struct FuncCompilerT {
     TokCursor           cur;
     device const TokenStreamSoA* wave_ts;
@@ -454,6 +494,7 @@ struct FuncCompilerT {
     device TuEnv*       env;
     EmitT               a;
     device FuncScratch* sc;
+    threadgroup FuncTgCache* tg;
 
     uint32_t func_sym_id;
     uint32_t func_type_id;
@@ -507,26 +548,114 @@ struct FuncCompilerT {
     bool                   par_ifchain_top;
     bool                   par_ifchain_has_more;
 
+    inline void bump_cache_epoch() {
+        if (UseTgCache) {
+            uint32_t ep = tg->cache_epoch + 1u;
+            if (ep == 0u) {
+                for (uint32_t i = 0u; i < FC_SYM_CACHE_SIZE; i++) tg->sym_cache[i].epoch = 0u;
+                for (uint32_t i = 0u; i < FC_FIELD_CACHE_SIZE; i++) tg->field_cache[i].epoch = 0u;
+                ep = 1u;
+            }
+            tg->cache_epoch = ep;
+        }
+    }
+
     inline LocalTypedefTable get_ltabs() const {
         LocalTypedefTable lt;
         lt.entries = sc->ltypedefs;
         lt.count = num_ltypedefs;
         lt.locals = sc->locals;
-        lt.local_hash = sc->local_hash;
+        if (UseTgCache) {
+            if (num_locals == 0u) {
+                lt.local_hash = nullptr;
+            } else {
+                if (!tg->dev_lh_synced) {
+                    for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = tg->local_hash[b];
+                    tg->dev_lh_synced = 1u;
+                }
+                lt.local_hash = sc->local_hash;
+            }
+        } else {
+            lt.local_hash = sc->local_hash;
+        }
         lt.env = env;
         return lt;
     }
 
     inline void vm_push(const FuncVmFrame fr) {
-        if (vm_sp < FC_MAX_VM) sc->vm_stack[vm_sp++] = fr;
-        else err_code = -10;
+        if (vm_sp < FC_MAX_VM) {
+            if (UseTgCache && vm_sp < FC_TG_VM) tg->vm_stack[vm_sp] = fr;
+            else sc->vm_stack[vm_sp] = fr;
+            vm_sp++;
+        } else {
+            err_code = -10;
+        }
+    }
+    inline FuncVmFrame vm_pop() {
+        vm_sp--;
+        return (UseTgCache && vm_sp < FC_TG_VM) ? tg->vm_stack[vm_sp] : sc->vm_stack[vm_sp];
     }
     inline void val_push(const ExprVal ev) {
-        if (val_sp < FC_MAX_VALS) sc->val_stack[val_sp++] = ev;
-        else err_code = -11;
+        if (val_sp < FC_MAX_VALS) {
+            if (UseTgCache && val_sp < FC_TG_VALS) tg->val_stack[val_sp] = ev;
+            else sc->val_stack[val_sp] = ev;
+            val_sp++;
+        } else {
+            err_code = -11;
+        }
     }
     inline ExprVal val_pop() {
-        return (val_sp > 0u) ? sc->val_stack[--val_sp] : ExprVal{TID_I32, 0u, 0u, 0u, 0u};
+        if (val_sp == 0u) return ExprVal{TID_I32, 0u, 0u, 0u, 0u};
+        val_sp--;
+        return (UseTgCache && val_sp < FC_TG_VALS) ? tg->val_stack[val_sp] : sc->val_stack[val_sp];
+    }
+    inline ExprVal val_top() const {
+        uint32_t i = val_sp - 1u;
+        return (UseTgCache && i < FC_TG_VALS) ? tg->val_stack[i] : sc->val_stack[i];
+    }
+
+    inline int32_t find_global_sym_cached(uint64_t h, device const char* nm, uint32_t nl) const {
+        if (UseTgCache) {
+            uint32_t ep = tg->cache_epoch;
+            threadgroup SymCacheEntry& ce = tg->sym_cache[(uint32_t)h & FC_SYM_CACHE_MASK];
+            if (ce.epoch == ep && ce.sid >= 0 && ce.name_hash == h && ce.name_len == nl) return ce.sid;
+            int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+            if (sid >= 0) {
+                ce.name_hash = h;
+                ce.name_len = nl;
+                ce.sid = sid;
+                ce.epoch = ep;
+            }
+            return sid;
+        } else {
+            return tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+        }
+    }
+
+    inline bool find_field_cached(uint32_t agg_tid, uint64_t h, device const char* nm, uint32_t nl,
+                                  thread FieldRec& out_f, thread uint32_t& out_ex) const {
+        if (UseTgCache) {
+            uint32_t ep = tg->cache_epoch;
+            uint32_t idx = ((agg_tid * 2654435761u) ^ (uint32_t)h) & FC_FIELD_CACHE_MASK;
+            threadgroup FieldCacheEntry& fe = tg->field_cache[idx];
+            if (fe.epoch == ep && fe.agg_tid == agg_tid && fe.name_hash == h && fe.name_len == nl) {
+                out_f = fe.field;
+                out_ex = fe.extra_off;
+                return true;
+            }
+            if (tu_find_field(*env, cur.src, agg_tid, h, nm, nl, out_f, out_ex)) {
+                fe.agg_tid = agg_tid;
+                fe.name_len = nl;
+                fe.extra_off = out_ex;
+                fe.epoch = ep;
+                fe.name_hash = h;
+                fe.field = out_f;
+                return true;
+            }
+            return false;
+        } else {
+            return tu_find_field(*env, cur.src, agg_tid, h, nm, nl, out_f, out_ex);
+        }
     }
 
     inline int32_t alloc_stack(uint32_t size, uint32_t align = 8u) {
@@ -605,7 +734,12 @@ struct FuncCompilerT {
             LocalVar lv = sc->locals[num_locals];
             if (lv.name_len > 0u) {
                 uint32_t b = (uint32_t)(lv.name_hash & 255u);
-                sc->local_hash[b] = lv.prev_local;
+                if (UseTgCache) {
+                    tg->local_hash[b] = lv.prev_local;
+                    if (tg->dev_lh_synced) sc->local_hash[b] = lv.prev_local;
+                } else {
+                    sc->local_hash[b] = lv.prev_local;
+                }
             }
         }
         num_ltypedefs = sc->ltypedef_base[scope_depth];
@@ -619,7 +753,7 @@ struct FuncCompilerT {
     inline void add_local(uint64_t h, uint32_t noff, uint32_t nlen, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0) {
         if (num_locals >= FC_MAX_LOCALS) return;
         uint32_t b = (uint32_t)(h & 255u);
-        int16_t prev = sc->local_hash[b];
+        int16_t prev = UseTgCache ? tg->local_hash[b] : sc->local_hash[b];
         LocalVar lv;
         lv.name_hash = h;
         lv.name_off = tag_cur_off(noff);
@@ -632,12 +766,20 @@ struct FuncCompilerT {
         lv.known_sym_id = -1;
         lv.enum_val = eval;
         sc->locals[num_locals] = lv;
-        if (nlen > 0u) sc->local_hash[b] = (int16_t)num_locals;
+        if (nlen > 0u) {
+            if (UseTgCache) {
+                tg->local_hash[b] = (int16_t)num_locals;
+                if (tg->dev_lh_synced) sc->local_hash[b] = (int16_t)num_locals;
+            } else {
+                sc->local_hash[b] = (int16_t)num_locals;
+            }
+        }
         num_locals++;
     }
 
     inline int32_t find_local(uint64_t h, device const char* nm, uint32_t len) const {
-        int16_t idx = sc->local_hash[(uint32_t)(h & 255u)];
+        int16_t idx = UseTgCache ? tg->local_hash[(uint32_t)(h & 255u)]
+                                 : sc->local_hash[(uint32_t)(h & 255u)];
         int guard = 0;
         while (idx >= 0 && guard++ < 512) {
             LocalVar lv = sc->locals[idx];
@@ -1754,7 +1896,7 @@ struct FuncCompilerT {
                     if (sc->locals[li].kind == 3u || sc->locals[li].known_kind == 1u) continue;
                     return false;
                 }
-                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cur.src + no, nl);
+                int32_t sid = find_global_sym_cached(h, cur.src + no, nl);
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) continue;
                 if (sid >= 0 && env->syms[sid].kind == SYM_FUNC && env->syms[sid].is_inline_asm == 2u &&
                     p + 1u < e && cur.kinds[p + 1u] == TK_LPAREN) {
@@ -2196,7 +2338,7 @@ struct FuncCompilerT {
         }
 
         // Global / enum / function symbol
-        int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nlen);
+        int32_t sid = find_global_sym_cached(h, nm, nlen);
         if (sid >= 0) {
             SymRec sr = env->syms[sid];
             if (sr.kind == SYM_ENUMVAL) {
@@ -2256,7 +2398,7 @@ struct FuncCompilerT {
         uint32_t nlen = cur.ts->d_len[tok_pos];
         device const char* nm = cur.src + noff;
         if (find_local(h, nm, nlen) >= 0) return -1;
-        int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nlen);
+        int32_t sid = find_global_sym_cached(h, nm, nlen);
         if (sid >= 0 && env->syms[sid].kind == SYM_FUNC) return sid;
         if (sid < 0) return -2; // implicit extern
         return -1;
@@ -3138,8 +3280,8 @@ struct FuncCompilerT {
                     if (cur.match(TK_SEMI)) break;
                     int32_t base_csid = -1;
                     if (battr.cleanup_len > 0u) {
-                        base_csid = tu_find_sym(*env, cur.src, env->sym_hash, battr.cleanup_hash,
-                                                cur.src + battr.cleanup_off, battr.cleanup_len);
+                        base_csid = find_global_sym_cached(battr.cleanup_hash,
+                                                           cur.src + battr.cleanup_off, battr.cleanup_len);
                     }
                     fr.u0 = base_tid;
                     fr.u1 = (uint32_t)dflags | ((uint32_t)dalign << 16);
@@ -3236,7 +3378,7 @@ struct FuncCompilerT {
                         add_local_typedef(nh, no, nl, dtid);
                     } else if (lf & SF_EXTERN) {
                         // Ensure sym exists in global env
-                        if (tu_find_sym(*env, cur.src, env->sym_hash, nh, cur.src + no, nl) < 0) {
+                        if (find_global_sym_cached(nh, cur.src + no, nl) < 0) {
                             SymRec sr = {}; sr.name_hash = nh; sr.name_off = tag_cur_off(no); sr.name_len = nl;
                             sr.type_id = dtid; sr.kind = (env->types[dtid].kind == TY_FUNC) ? SYM_FUNC : SYM_VAR;
                             sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
@@ -3270,8 +3412,8 @@ struct FuncCompilerT {
                         if (num_locals > 0u) {
                             int32_t csid = fr.i1;
                             if (dattr.cleanup_len > 0u) {
-                                csid = tu_find_sym(*env, cur.src, env->sym_hash, dattr.cleanup_hash,
-                                                   cur.src + dattr.cleanup_off, dattr.cleanup_len);
+                                csid = find_global_sym_cached(dattr.cleanup_hash,
+                                                              cur.src + dattr.cleanup_off, dattr.cleanup_len);
                             }
                             if (csid >= 0) {
                                 sc->locals[num_locals - 1u].known_kind = 4u;
@@ -3443,7 +3585,7 @@ struct FuncCompilerT {
                                 cur.pos++;
                                 if (cur.kind() == TK_IDENT) {
                                     FieldRec frec = {}; uint32_t ex = 0u;
-                                    if (tu_find_field(*env, cur.src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex)) {
+                                    if (find_field_cached(cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex)) {
                                         cur_off += (int32_t)(frec.offset + ex);
                                         cur_tid = frec.type_id;
                                         f_bo = frec.bit_offset;
@@ -4250,8 +4392,8 @@ struct FuncCompilerT {
                                         if (ak == TK_INC || ak == TK_DEC || ak == TK_ASM || ak == TK_LBRACE ||
                                             (ak >= TK_ASSIGN && ak <= TK_OR_ASSIGN)) { pure = false; break; }
                                         if (ak == TK_IDENT && ap + 1u < rp && cur.kinds[ap + 1u] == TK_LPAREN) {
-                                            int32_t asid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[ap],
-                                                                       cur.src + cur.offs[ap], cur.lens[ap]);
+                                            int32_t asid = find_global_sym_cached(cur.vals[ap],
+                                                                                  cur.src + cur.offs[ap], cur.lens[ap]);
                                             if (asid < 0 || (env->syms[asid].is_inline_asm != 2u && env->syms[asid].is_inline_asm != 3u)) {
                                                 pure = false; break;
                                             }
@@ -4277,8 +4419,8 @@ struct FuncCompilerT {
                             cur.pos += 2u; // skip ident and '('
                             if (dsym == -2) {
                                 emit_ident_load(fn_pos, false, fv);
-                                dsym = tu_find_sym(*env, cur.src, env->sym_hash, cur.ts->d_val[fn_pos],
-                                                   cur.src + cur.ts->d_off[fn_pos], cur.ts->d_len[fn_pos]);
+                                dsym = find_global_sym_cached(cur.ts->d_val[fn_pos],
+                                                              cur.src + cur.ts->d_off[fn_pos], cur.ts->d_len[fn_pos]);
                             } else {
                                 fv.type_id = env->syms[dsym].type_id;
                             }
@@ -4321,7 +4463,7 @@ struct FuncCompilerT {
                                 agg_tid = (env->types[bt].kind == TY_PTR) ? env->types[bt].base : bt;
                             }
                             FieldRec frec = {}; uint32_t ex = 0u;
-                            bool found = tu_find_field(*env, cur.src, agg_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex);
+                            bool found = find_field_cached(agg_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex);
                             cur.pos++;
                             uint32_t off = found ? (frec.offset + ex) : 0u;
                             uint32_t ftid = found ? frec.type_id : TID_I32;
@@ -4691,7 +4833,7 @@ struct FuncCompilerT {
                     uint8_t nk = cur.kind();
                     if (nk == TK_DOT || nk == TK_ARROW || nk == TK_LBRACK) {
                         if (fr.flag == 0u && !sizeof_depth && val_sp > 0u) {
-                            ExprVal top = sc->val_stack[val_sp - 1u];
+                            ExprVal top = val_top();
                             if (top.is_lval != 0u && (nk == TK_ARROW || (nk == TK_LBRACK && env->types[top.type_id].kind == TY_PTR))) {
                                 emit_load(top.type_id, RAX, 0, top.addr_space);
                             }
@@ -4799,7 +4941,7 @@ struct FuncCompilerT {
                             if (cur.kind() == TK_DOT) cur.pos++;
                             if (cur.kind() == TK_IDENT) {
                                 FieldRec frec = {}; uint32_t ex = 0u;
-                                if (tu_find_field(*env, cur.src, cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex)) {
+                                if (find_field_cached(cur_tid, cur.tok_val(), cur.tok_str(), cur.tok_len(), frec, ex)) {
                                     off += (uint64_t)(frec.offset + ex);
                                     cur_tid = frec.type_id;
                                 }
@@ -5411,7 +5553,7 @@ struct FuncCompilerT {
                     if (sc->locals[li].kind == 2u || sc->locals[li].kind == 3u || sc->locals[li].known_kind == 1u) continue;
                     return false;
                 }
-                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
+                int32_t sid = find_global_sym_cached(cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) continue;
                 if (sid >= 0 && env->syms[sid].kind == SYM_FUNC && env->syms[sid].is_inline_asm == 2u &&
                     p + 1u < ee && cur.kinds[p + 1u] == TK_LPAREN) {
@@ -5516,7 +5658,7 @@ struct FuncCompilerT {
                     return false;
                 }
             } else {
-                sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+                sid = find_global_sym_cached(h, nm, nl);
             }
             if (sid >= 0 && (env->syms[sid].kind == SYM_VAR || env->syms[sid].kind == SYM_FUNC)) {
                 uint32_t ctid = env->syms[sid].type_id;
@@ -5524,7 +5666,7 @@ struct FuncCompilerT {
                 while (p < e) {
                     if (cur.kinds[p] == TK_DOT && p + 1u < e && cur.kinds[p + 1u] == TK_IDENT) {
                         FieldRec f = {}; uint32_t ex = 0u;
-                        if (tu_find_field(*env, cur.src, ctid, cur.vals[p + 1u], cur.src + cur.offs[p + 1u], cur.lens[p + 1u], f, ex)) {
+                        if (find_field_cached(ctid, cur.vals[p + 1u], cur.src + cur.offs[p + 1u], cur.lens[p + 1u], f, ex)) {
                             out_add += (int64_t)(f.offset + ex);
                             ctid = f.type_id;
                         }
@@ -5842,7 +5984,7 @@ struct FuncCompilerT {
                     op.fixed_reg < 0 && op.tied_to < 0 && op.allow_reg) {
                     op.fixed_reg = (int8_t)sc->locals[li].known_sym_id;
                 } else if (li < 0) {
-                    int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, cur.vals[ep], cur.src + cur.offs[ep], cur.lens[ep]);
+                    int32_t sid = find_global_sym_cached(cur.vals[ep], cur.src + cur.offs[ep], cur.lens[ep]);
                     if (sid >= 0 && env->syms[sid].section == SEC_REGVAR) {
                         uint8_t rr = RSP;
                         if (env->syms[sid].asm_name_len > 0u) {
@@ -6465,7 +6607,7 @@ struct FuncCompilerT {
         uint32_t prev_pos = cur.pos, prev_sp = vm_sp, stall = 0u;
         while (vm_sp > 0u && err_code == 0) {
             if (++guard > max_steps) { err_code = -97; break; }
-            FuncVmFrame fr = sc->vm_stack[--vm_sp];
+            FuncVmFrame fr = vm_pop();
             switch (fr.kind) {
             case VM_STMT:       vm_step_stmt(); break;
             case VM_BLOCK:
@@ -6537,7 +6679,13 @@ struct FuncCompilerT {
         par_ifchain_top = false;
         par_ifchain_has_more = false;
         par_chunk_res = nullptr;
-        for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
+        bump_cache_epoch();
+        if (UseTgCache) {
+            tg->dev_lh_synced = 0u;
+            for (uint32_t b = 0u; b < 256u; b++) tg->local_hash[b] = -1;
+        } else {
+            for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
+        }
 
         // Prologue
         a.push(RBP);
@@ -6783,7 +6931,11 @@ struct FuncCompilerT {
         pd.snap_num_ltypedefs = num_ltypedefs;
         pd.snap_scope_depth   = scope_depth;
         for (uint32_t i = 0u; i < num_locals; i++) pd.snap_locals[i] = sc->locals[i];
-        for (uint32_t b = 0u; b < 256u; b++) pd.snap_local_hash[b] = sc->local_hash[b];
+        if (UseTgCache) {
+            for (uint32_t b = 0u; b < 256u; b++) pd.snap_local_hash[b] = tg->local_hash[b];
+        } else {
+            for (uint32_t b = 0u; b < 256u; b++) pd.snap_local_hash[b] = sc->local_hash[b];
+        }
         for (uint32_t i = 0u; i < num_ltypedefs; i++) pd.snap_ltypedefs[i] = sc->ltypedefs[i];
         for (uint32_t i = 0u; i < scope_depth; i++) {
             pd.snap_scope_base[i]       = sc->scope_base[i];
@@ -6831,8 +6983,14 @@ struct FuncCompilerT {
         par_ifchain_top      = (pd.mode == PAR_IFCHAIN) && (cur.kind() == TK_IF);
         par_ifchain_has_more = (pd.mode == PAR_IFCHAIN) && (res.chunk_idx + 1u < pd.num_chunks);
 
+        bump_cache_epoch();
         for (uint32_t i = 0u; i < num_locals; i++) sc->locals[i] = pd.snap_locals[i];
-        for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = pd.snap_local_hash[b];
+        if (UseTgCache) {
+            tg->dev_lh_synced = 0u;
+            for (uint32_t b = 0u; b < 256u; b++) tg->local_hash[b] = pd.snap_local_hash[b];
+        } else {
+            for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = pd.snap_local_hash[b];
+        }
         for (uint32_t i = 0u; i < num_ltypedefs; i++) sc->ltypedefs[i] = pd.snap_ltypedefs[i];
         for (uint32_t i = 0u; i < scope_depth; i++) {
             sc->scope_base[i]       = pd.snap_scope_base[i];
@@ -6900,7 +7058,11 @@ struct FuncCompilerT {
         }
 
         uint32_t nc = (pd.mode == PAR_SWITCH) ? num_cases : 0u;
-        for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
+        if (UseTgCache) {
+            for (uint32_t b = 0u; b < 256u; b++) tg->local_hash[b] = -1;
+        } else {
+            for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
+        }
 
         if (par_chunk_abort || has_inline_asm || a.overflow || err_code != 0 ||
             nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {

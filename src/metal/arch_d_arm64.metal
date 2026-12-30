@@ -12,7 +12,7 @@
 //   D4: k_macho_layout_tus, k_macho_emit_tus, k_macho_emit_funcs
 // ============================================================
 
-using FuncCompilerIrArm64 = FuncCompilerT<X64IrRec, true>;
+using FuncCompilerIrArm64 = FuncCompilerT<X64IrRec, true, true>;
 
 struct ArchDParseToIrArgs {
     device const TokenStreamSoA* d_ts;
@@ -33,6 +33,8 @@ kernel void k_arch_d_arm64_parse_to_ir(
     constant ArchDParseToIrArgs& a [[buffer(0)]],
     uint wid [[threadgroup_position_in_grid]])
 {
+    threadgroup FuncTgCache s_tg;
+    s_tg.init();
     device FuncScratch* my_sc = &a.d_scratches[wid];
     while (true) {
         uint32_t slot = atomicAdd(a.d_next_job, 1u);
@@ -60,6 +62,7 @@ kernel void k_arch_d_arm64_parse_to_ir(
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
+        fc.tg = &s_tg;
         my_sc->dscr.param_sp = 0u;
         fc.func_sym_id = fj.sym_id;
         fc.func_type_id = fj.type_id;
@@ -98,7 +101,9 @@ kernel void k_arch_d_arm64_parse_skeletons(
     uint pfid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
+    threadgroup FuncTgCache s_tg;
     if (tid != 0u || pfid >= a.n_par_funcs) return;
+    s_tg.init();
     device ParFuncDesc& pd = a.d_par_funcs[pfid];
     uint32_t jid = pd.jid;
     device FuncJob& fj = a.d_jobs[jid];
@@ -122,6 +127,7 @@ kernel void k_arch_d_arm64_parse_skeletons(
     fc.env = &a.d_envs[fj.tu_id];
     fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
     fc.sc = my_sc;
+    fc.tg = &s_tg;
     my_sc->dscr.param_sp = 0u;
     fc.func_sym_id = fj.sym_id;
     fc.func_type_id = fj.type_id;
@@ -170,7 +176,9 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
     uint wid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
+    threadgroup FuncTgCache s_tg;
     if (tid != 0u) return;
+    s_tg.init();
     device FuncScratch* my_sc = &a.d_scratches[wid];
 
     while (true) {
@@ -205,6 +213,7 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
+        fc.tg = &s_tg;
         my_sc->dscr.param_sp = 0u;
         fc.func_sym_id = fj.sym_id;
         fc.func_type_id = fj.type_id;
@@ -237,6 +246,7 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
+        fc.tg = &s_tg;
         my_sc->dscr.param_sp = 0u;
         fc.func_sym_id = fj.sym_id;
         fc.func_type_id = fj.type_id;
@@ -275,7 +285,9 @@ kernel void k_arch_d_arm64_parse_fallback(
     uint bid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
+    threadgroup FuncTgCache s_tg;
     if (tid != 0u || bid >= a.n_fb) return;
+    s_tg.init();
     uint32_t jid = a.d_fallback_jids[bid];
     device FuncJob& fj = a.d_jobs[jid];
     device FuncScratch* my_sc = &a.d_scratches[bid];
@@ -298,6 +310,7 @@ kernel void k_arch_d_arm64_parse_fallback(
     fc.env = &a.d_envs[fj.tu_id];
     fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
     fc.sc = my_sc;
+    fc.tg = &s_tg;
     my_sc->dscr.param_sp = 0u;
     fc.func_sym_id = fj.sym_id;
     fc.func_type_id = fj.type_id;
