@@ -6,6 +6,48 @@
 // Included by both arch_d.metal (x86-64) and arch_d_arm64.metal.
 // ============================================================
 
+// ------------------------------------------------------------
+// Phase 3A-Pre: Multi-Warp Giant-TU Parallel Read-Only Pre-Scanner
+//   GIANT_W=16 SIMDgroups (512 threads) per giant TU, staticTG = 0 B.
+// ------------------------------------------------------------
+struct DeclGiantPrescanArgs {
+    device const TokenStreamSoA* d_ts;
+    device const TuDesc*         d_tus;
+    device const uint32_t*       d_giant_tus;
+    device PreDeclItem*          d_pre_items;
+    device uint32_t*             d_pre_cnts;
+    uint32_t                     n_giant;
+    uint32_t                     _pad;
+};
+
+kernel void k_decl_giant_prescan(
+    constant DeclGiantPrescanArgs& a [[buffer(0)]],
+    uint bid  [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]])
+{
+    uint32_t g = bid / GIANT_W;
+    uint32_t w = bid % GIANT_W;
+    if (g >= a.n_giant) return;
+    uint32_t tu      = a.d_giant_tus[g];
+    uint32_t t_start = a.d_tus[tu].tok_start;
+    uint32_t t_count = a.d_tus[tu].tok_count;
+    uint32_t t_end   = t_start + t_count;
+    uint32_t step    = t_count / GIANT_W;
+    uint32_t cs = (w == 0u) ? t_start : find_safe_tu_cut_warp(*a.d_ts, t_start + w * step, t_start, t_end, lane);
+    uint32_t ce = (w + 1u == GIANT_W) ? t_end : find_safe_tu_cut_warp(*a.d_ts, t_start + (w + 1u) * step, t_start, t_end, lane);
+    uint32_t cnt = 0u;
+    if (cs < ce) {
+        device PreDeclItem* my_out = a.d_pre_items + (size_t)(g * GIANT_W + w) * MAX_PRE_PER_CHUNK;
+        run_giant_tu_prescan_warp(*a.d_ts, cs, ce, my_out, MAX_PRE_PER_CHUNK, cnt, lane);
+    }
+    if (lane == 0u) a.d_pre_cnts[g * GIANT_W + w] = cnt;
+}
+
+// ------------------------------------------------------------
+// Phase 3A: Per-TU Top-Level Declaration Pass
+//   tg=1 with threadgroup DeclHotCacheTG (15,360 B <= 16 KB)
+//   + O(1) PreDeclItem replay for giant TUs!
+// ------------------------------------------------------------
 struct DeclPassArgs {
     device const TokenStreamSoA* d_ts;
     device TuDesc*               d_tus;
@@ -20,6 +62,9 @@ struct DeclPassArgs {
     device uint32_t*             d_def_struct_cnt;
     device DeferredGlobalInit*   d_def_inits;
     device uint32_t*             d_def_init_cnt;
+    device const int32_t*        d_tu_giant_idx;
+    device const PreDeclItem*    d_pre_items;
+    device const uint32_t*       d_pre_cnts;
     uint32_t                     num_tus;
     uint32_t                     max_jobs_per_tu;
     uint32_t                     max_def_funcs;
@@ -33,16 +78,23 @@ kernel void k_decl_pass(
     uint bid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
+    threadgroup DeclHotCacheTG s_hot;
     if (tid != 0u || bid >= a.num_tus) return;
+    for (uint32_t i = 0u; i < DHC_TG_SYM_CAP; i++) s_hot.sym_meta[i] = 0u;
+    for (uint32_t i = 0u; i < DHC_TG_TAG_CAP; i++) s_hot.tag_len[i]  = 0u;
     uint32_t tu = a.d_tu_order ? a.d_tu_order[bid] : bid;
     device FuncJob* my_jobs = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
     uint32_t n_jobs = a.d_tu_func_counts[tu];
+    int32_t gidx = (a.d_tu_giant_idx && a.d_pre_items && a.d_pre_cnts) ? a.d_tu_giant_idx[tu] : -1;
+    device const PreDeclItem* my_pre = (gidx >= 0) ? (a.d_pre_items + (size_t)gidx * GIANT_W * MAX_PRE_PER_CHUNK) : nullptr;
+    device const uint32_t*    my_pc  = (gidx >= 0) ? (a.d_pre_cnts  + (size_t)gidx * GIANT_W) : nullptr;
     run_tu_decl_pass_dev(
         *a.d_ts, a.d_tus[tu], a.d_envs[tu], my_jobs, a.max_jobs_per_tu, n_jobs,
         &a.d_decl_scratches[tu],
         a.d_def_funcs, a.d_def_func_cnt, a.max_def_funcs,
         a.d_def_structs, a.d_def_struct_cnt, a.max_def_structs,
-        a.d_def_inits, a.d_def_init_cnt, a.max_def_inits);
+        a.d_def_inits, a.d_def_init_cnt, a.max_def_inits,
+        &s_hot, my_pre, my_pc);
     a.d_tus[tu].func_start = tu * a.max_jobs_per_tu;
     a.d_tus[tu].func_count = n_jobs;
     a.d_tu_func_counts[tu] = n_jobs;

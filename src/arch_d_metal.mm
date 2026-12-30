@@ -739,10 +739,34 @@ struct DeferredGlobalInit {
     uint8_t  pad[3];
 };
 
+static constexpr uint32_t GIANT_W           = 16u;
+static constexpr uint32_t MAX_GIANT_TUS     = 192u;
+static constexpr uint32_t MAX_PRE_PER_CHUNK = 3072u;
+
+struct PreDeclItem {
+    uint32_t start_pos;
+    uint32_t end_pos;
+    uint32_t aux0;
+    uint32_t aux1;
+    uint32_t meta;
+    uint32_t extra;
+};
+
 static_assert(sizeof(DeclHotCache) == 16000, "DeclHotCache size mismatch");
 static_assert(sizeof(DeferredFuncDecl) == 32, "DeferredFuncDecl size mismatch");
 static_assert(sizeof(DeferredStructDef) == 24, "DeferredStructDef size mismatch");
 static_assert(sizeof(DeferredGlobalInit) == 36, "DeferredGlobalInit size mismatch");
+static_assert(sizeof(PreDeclItem) == 24, "PreDeclItem size mismatch");
+
+struct DeclGiantPrescanArgs {
+    uint64_t d_ts;
+    uint64_t d_tus;
+    uint64_t d_giant_tus;
+    uint64_t d_pre_items;
+    uint64_t d_pre_cnts;
+    uint32_t n_giant;
+    uint32_t _pad;
+};
 
 struct DeclPassArgs {
     uint64_t d_ts;
@@ -758,6 +782,9 @@ struct DeclPassArgs {
     uint64_t d_def_struct_cnt;
     uint64_t d_def_inits;
     uint64_t d_def_init_cnt;
+    uint64_t d_tu_giant_idx;
+    uint64_t d_pre_items;
+    uint64_t d_pre_cnts;
     uint32_t num_tus;
     uint32_t max_jobs_per_tu;
     uint32_t max_def_funcs;
@@ -1112,8 +1139,9 @@ struct MetalPoolBuf {
 
 struct ArchDPool {
     MetalPoolBuf decl_scratches, def_funcs, def_structs, def_inits, slow_idx, struct_fbufs, decl_ctrl, tu_order;
+    MetalPoolBuf giant_tus, tu_giant_idx, pre_items, pre_cnts;
     MetalPoolBuf all_types, all_fields, all_params, all_syms, all_shash, all_thash;
-    MetalPoolBuf all_rodata, all_data, all_drelocs, all_synth, all_csecs, all_cdata, all_asm_txt, all_hot_caches;
+    MetalPoolBuf all_rodata, all_data, all_drelocs, all_synth, all_csecs, all_cdata, all_asm_txt;
     MetalPoolBuf envs, ts, pch_ts, raw_jobs, fcnt, foff;
     MetalPoolBuf jobs, live_jobs, keys_in, keys_out, vals_in, vals_out;
     MetalPoolBuf sym_to_job, job_alive, bfs_queue, q_tail, live_tu_cnt, live_tu_off;
@@ -1126,10 +1154,11 @@ struct ArchDPool {
     void release_all() {
         decl_scratches.release(); def_funcs.release(); def_structs.release(); def_inits.release();
         slow_idx.release(); struct_fbufs.release(); decl_ctrl.release(); tu_order.release();
+        giant_tus.release(); tu_giant_idx.release(); pre_items.release(); pre_cnts.release();
         all_types.release(); all_fields.release(); all_params.release(); all_syms.release();
         all_shash.release(); all_thash.release();
         all_rodata.release(); all_data.release(); all_drelocs.release(); all_synth.release();
-        all_csecs.release(); all_cdata.release(); all_asm_txt.release(); all_hot_caches.release();
+        all_csecs.release(); all_cdata.release(); all_asm_txt.release();
         envs.release(); ts.release(); pch_ts.release(); raw_jobs.release(); fcnt.release(); foff.release();
         jobs.release(); live_jobs.release(); keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
         sym_to_job.release(); job_alive.release(); bfs_queue.release(); q_tail.release();
@@ -1160,7 +1189,6 @@ static void run_decl_pipeline_metal(
     void* d_fcnt,
     uint32_t num_tus,
     uint32_t max_jobs_per_tu,
-    void* d_all_hot_caches,
     uint32_t sm_count,
     bool decl_prof,
     double& out_3a_ms, double& out_3bs_ms, double& out_3bf_ms, double& out_3bi_ms,
@@ -1184,10 +1212,17 @@ static void run_decl_pipeline_metal(
     void* d_decl_ctrl      = g_arch_d_pool.decl_ctrl.ensure(16u * sizeof(uint32_t));
     METAL_CHECK(metal_memset(d_decl_ctrl, 0,    16u * sizeof(uint32_t)));
 
-    // LPT TU scheduling by tok_count descending so heaviest TUs launch first on t=0!
-    void* d_tu_order = nullptr;
+    // LPT TU scheduling by tok_count descending + select Giant TUs for Multi-Warp Pre-Scan!
+    void* d_tu_order     = nullptr;
+    void* d_giant_tus    = nullptr;
+    void* d_tu_giant_idx = nullptr;
+    void* d_pre_items    = nullptr;
+    void* d_pre_cnts     = nullptr;
+    uint32_t n_giant     = 0u;
+    const uint32_t giant_thresh = (num_tus <= 8u) ? 32000u : 180000u;
     std::vector<TuDesc> h_tus_ord;
     std::vector<uint32_t> h_tu_order;
+    std::vector<uint32_t> h_giant_tus;
     if (num_tus > 1u || decl_prof) {
         h_tus_ord.resize(num_tus);
         METAL_CHECK(metal_memcpy(h_tus_ord.data(), d_tus, (size_t)num_tus * sizeof(TuDesc), metalMemcpyDeviceToHost));
@@ -1200,9 +1235,45 @@ static void run_decl_pipeline_metal(
             d_tu_order = g_arch_d_pool.tu_order.ensure((size_t)num_tus * sizeof(uint32_t));
             METAL_CHECK(metal_memcpy(d_tu_order, h_tu_order.data(), (size_t)num_tus * sizeof(uint32_t), metalMemcpyHostToDevice));
         }
+        uint32_t top_n = std::min(num_tus, mtl_d::MAX_GIANT_TUS);
+        for (uint32_t i = 0; i < top_n; i++) {
+            uint32_t tu = h_tu_order[i];
+            if (h_tus_ord[tu].tok_count >= giant_thresh) h_giant_tus.push_back(tu);
+            else break;
+        }
+    } else if (num_tus == 1u && ts.total_tokens >= giant_thresh) {
+        h_giant_tus.push_back(0u);
     }
 
+    n_giant = (uint32_t)h_giant_tus.size();
+    if (n_giant > 0u) {
+        std::vector<int32_t> h_gmap(num_tus, -1);
+        for (uint32_t g = 0; g < n_giant; g++) h_gmap[h_giant_tus[g]] = (int32_t)g;
+        d_giant_tus    = g_arch_d_pool.giant_tus.ensure((size_t)n_giant * sizeof(uint32_t));
+        d_tu_giant_idx = g_arch_d_pool.tu_giant_idx.ensure((size_t)num_tus * sizeof(int32_t));
+        d_pre_items    = g_arch_d_pool.pre_items.ensure((size_t)n_giant * mtl_d::GIANT_W * mtl_d::MAX_PRE_PER_CHUNK * sizeof(mtl_d::PreDeclItem));
+        d_pre_cnts     = g_arch_d_pool.pre_cnts.ensure((size_t)n_giant * mtl_d::GIANT_W * sizeof(uint32_t));
+        METAL_CHECK(metal_memcpy(d_giant_tus, h_giant_tus.data(), (size_t)n_giant * sizeof(uint32_t), metalMemcpyHostToDevice));
+        METAL_CHECK(metal_memcpy(d_tu_giant_idx, h_gmap.data(), (size_t)num_tus * sizeof(int32_t), metalMemcpyHostToDevice));
+    }
+
+    double tpre_ms = 0.0;
     double t3a_0 = now_ms();
+    if (n_giant > 0u) {
+        mtl_d::DeclGiantPrescanArgs gpa{};
+        gpa.d_ts        = (uint64_t)d_ts;
+        gpa.d_tus       = (uint64_t)d_tus;
+        gpa.d_giant_tus = (uint64_t)d_giant_tus;
+        gpa.d_pre_items = (uint64_t)d_pre_items;
+        gpa.d_pre_cnts  = (uint64_t)d_pre_cnts;
+        gpa.n_giant     = n_giant;
+        gpa._pad        = 0u;
+        METAL_CHECK(metal_launch(lib_name, "k_decl_giant_prescan", n_giant * mtl_d::GIANT_W, 32, gpa));
+        if (decl_prof) {
+            METAL_CHECK(metal_sync());
+            tpre_ms = now_ms() - t3a_0;
+        }
+    }
     {
         mtl_d::DeclPassArgs da{};
         da.d_ts = (uint64_t)d_ts;
@@ -1218,6 +1289,9 @@ static void run_decl_pipeline_metal(
         da.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
         da.d_def_inits = (uint64_t)d_def_inits;
         da.d_def_init_cnt = (uint64_t)d_decl_ctrl + 8ull;
+        da.d_tu_giant_idx = (uint64_t)d_tu_giant_idx;
+        da.d_pre_items = (uint64_t)d_pre_items;
+        da.d_pre_cnts = (uint64_t)d_pre_cnts;
         da.num_tus = num_tus;
         da.max_jobs_per_tu = max_jobs_per_tu;
         da.max_def_funcs = max_def_funcs;
@@ -1381,11 +1455,10 @@ static void run_decl_pipeline_metal(
         uint32_t t0 = (h_tu_order.size() > 0) ? h_tus_ord[h_tu_order[0]].tok_count : 0u;
         uint32_t t1 = (h_tu_order.size() > 1) ? h_tus_ord[h_tu_order[1]].tok_count : 0u;
         uint32_t t2 = (h_tu_order.size() > 2) ? h_tus_ord[h_tu_order[2]].tok_count : 0u;
-        fprintf(stderr, "[DECL-PROF] 3A=%.2fms 3B-S=%.2fms(%u) 3B-F=%.2fms(%u) 3B-I=%.2fms(%u) top3_toks=[%u,%u,%u]\n",
-                out_3a_ms, out_3bs_ms, n_def_structs, out_3bf_ms, n_def_funcs, out_3bi_ms, n_def_inits, t0, t1, t2);
+        fprintf(stderr, "[DECL-PROF] pre=%.2fms(g=%u) 3A=%.2fms 3B-S=%.2fms(%u) 3B-F=%.2fms(%u) 3B-I=%.2fms(%u) top3_toks=[%u,%u,%u]\n",
+                tpre_ms, n_giant, out_3a_ms, out_3bs_ms, n_def_structs, out_3bf_ms, n_def_funcs, out_3bi_ms, n_def_inits, t0, t1, t2);
     }
 
-    (void)d_all_hot_caches;
     out_decl_scratches = d_decl_scratches;
 }
 
@@ -1478,10 +1551,6 @@ void gpu_build_multi_pch(
     METAL_CHECK(metal_memset(out_pch.d_slab_csecs, 0x00, sizeof(mtl_d::CustomSecRec) * K * P_CSECS));
     METAL_CHECK(metal_memset(out_pch.d_slab_cdata, 0x00, sizeof(mtl_d::CustomDataItem) * K * P_CDATA));
 
-    void* d_hot = nullptr;
-    METAL_CHECK(metal_malloc(&d_hot, (size_t)K * sizeof(mtl_d::DeclHotCache)));
-    METAL_CHECK(metal_memset(d_hot, 0x00, (size_t)K * sizeof(mtl_d::DeclHotCache)));
-
     void* d_pch_ts = nullptr;
     METAL_CHECK(metal_malloc(&d_pch_ts, sizeof(TokenStreamSoA)));
     METAL_CHECK(metal_memcpy(d_pch_ts, &out_pch.pch_ts, sizeof(TokenStreamSoA), metalMemcpyHostToDevice));
@@ -1514,7 +1583,7 @@ void gpu_build_multi_pch(
         e.max_cdata_items = P_CDATA;
         e.asm_text        = (uint64_t)out_pch.d_slab_asmtxt  + (uint64_t)k * P_ASMTXT;
         e.asm_text_cap    = P_ASMTXT;
-        e.hot_cache       = (uint64_t)d_hot                  + (uint64_t)k * sizeof(mtl_d::DeclHotCache);
+        e.hot_cache       = 0ull; // k_decl_pass uses on-chip threadgroup DeclHotCacheTG!
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
         e.wave_src        = (uint64_t)out_pch.pch_ts.d_src;
@@ -1527,11 +1596,10 @@ void gpu_build_multi_pch(
     uint32_t ndf = 0, nds = 0, ndi = 0;
     void* d_dscr = nullptr;
     run_decl_pipeline_metal(lib_name, out_pch.pch_ts, d_pch_ts, d_ptus, out_pch.d_pch_envs,
-                            out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS, d_hot,
+                            out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS,
                             sm_count, (getenv("GPUCC_DECL_PROFILE") != nullptr),
                             m3a, m3bs, m3bf, m3bi, ndf, nds, ndi, d_dscr);
     (void)d_dscr;
-    metal_free(d_hot);
     metal_free(d_pch_ts);
 
     mtl_d::TagPchEnvOffsetsArgs ta{};
@@ -1634,7 +1702,6 @@ void gpu_run_backend_arch_d(
     void* d_all_csecs      = g_arch_d_pool.all_csecs.ensure((size_t)num_tus * MAX_CSECS_TU  * sizeof(mtl_d::CustomSecRec));
     void* d_all_cdata      = g_arch_d_pool.all_cdata.ensure((size_t)num_tus * MAX_CDATA_TU  * sizeof(mtl_d::CustomDataItem));
     void* d_all_asm_txt    = g_arch_d_pool.all_asm_txt.ensure((size_t)num_tus * MAX_ASM_TXT_TU);
-    void* d_all_hot_caches = g_arch_d_pool.all_hot_caches.ensure((size_t)num_tus * sizeof(mtl_d::DeclHotCache));
     void* d_envs           = g_arch_d_pool.envs.ensure((size_t)num_tus * sizeof(mtl_d::TuEnv));
     void* d_ts             = g_arch_d_pool.ts.ensure(sizeof(TokenStreamSoA));
 
@@ -1645,7 +1712,6 @@ void gpu_run_backend_arch_d(
     }
     METAL_CHECK(metal_memset(d_all_csecs,      0x00, (size_t)num_tus * MAX_CSECS_TU * sizeof(mtl_d::CustomSecRec)));
     METAL_CHECK(metal_memset(d_all_cdata,      0x00, (size_t)num_tus * MAX_CDATA_TU * sizeof(mtl_d::CustomDataItem)));
-    METAL_CHECK(metal_memset(d_all_hot_caches, 0x00, (size_t)num_tus * sizeof(mtl_d::DeclHotCache)));
     METAL_CHECK(metal_memcpy(d_ts, &ts, sizeof(TokenStreamSoA), metalMemcpyHostToDevice));
 
     std::vector<mtl_d::TuEnv> h_envs(num_tus);
@@ -1676,7 +1742,7 @@ void gpu_run_backend_arch_d(
         e.max_cdata_items = MAX_CDATA_TU;
         e.asm_text        = (uint64_t)d_all_asm_txt + (uint64_t)t * MAX_ASM_TXT_TU;
         e.asm_text_cap    = MAX_ASM_TXT_TU;
-        e.hot_cache       = (uint64_t)d_all_hot_caches + (uint64_t)t * sizeof(mtl_d::DeclHotCache);
+        e.hot_cache       = 0ull; // k_decl_pass uses on-chip threadgroup DeclHotCacheTG!
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
         e.wave_src        = (uint64_t)ts.d_src;
@@ -1713,7 +1779,7 @@ void gpu_run_backend_arch_d(
     uint32_t n_def_funcs = 0, n_def_structs = 0, n_def_inits = 0;
     void* d_decl_scratches = nullptr;
     run_decl_pipeline_metal(lib_name, ts, d_ts, d_tus, d_envs, d_raw_jobs, d_fcnt, num_tus, MAX_JOBS_TU,
-                            d_all_hot_caches, sm_count, decl_prof,
+                            sm_count, decl_prof,
                             t3a_ms, t3bs_ms, t3bf_ms, t3bi_ms, n_def_funcs, n_def_structs, n_def_inits,
                             d_decl_scratches);
 
