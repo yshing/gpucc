@@ -72,19 +72,24 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,
     IR_CLABEL,
-    IR_RAW_BYTES
+    IR_RAW_BYTES,
+    IR_JT_BR
 };
 
 struct IrOp {
     uint8_t  op;
     uint8_t  r1;      // dst / base / cc / tkind
     uint8_t  r2;      // src / aux
-    uint8_t  flags;   // bit 0 = is_branch_target, bit 2 = cmp flags live, bits 4..5 = seg prefix
+    uint8_t  flags;   // bit 0 = is_branch_target, bit 1 = cbz/cbnz, bit 2 = cmp flags live, bit 3 = fp cc, bits 4..5 = seg prefix, bit 6 = call temp (no_promote)
     uint32_t aux;     // addend or secondary field (e.g. LEA obj_sz)
     uint64_t imm;     // imm64, disp32, target IR idx, or sym_id
 };
 
 constant uint8_t IR_CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+constant uint8_t IR_CALLEE_REGS_ALL[9] = {
+    RBX, R12, R13, R14, R15,
+    uint8_t(0x40u | 24u), uint8_t(0x40u | 25u), uint8_t(0x40u | 26u), uint8_t(0x40u | 27u)
+};
 constant constexpr uint64_t IR_H_SETJMP    = 0xAF67E54D5E1166C6ull;
 constant constexpr uint64_t IR_H__SETJMP   = 0x490CCE899CD389B1ull;
 constant constexpr uint64_t IR_H_SIGSETJMP = 0x22498DC55D9E0417ull;
@@ -269,6 +274,19 @@ struct X64IrRec {
     inline bool is_branch_unresolved(uint32_t br_idx) const {
         return br_idx < cap && ops[br_idx].imm == uint64_t(UINT32_MAX);
     }
+    inline void mark_last_no_promote() {
+        if (pos > 0u && pos - 1u < cap) ops[pos - 1u].flags |= 0x40u;
+    }
+    inline void jt_br() { emit_ir(IR_JT_BR); }
+    inline uint32_t emit_jt_slot(uint32_t def_tgt) {
+        return emit_ir(IR_JMP, 1u, 0u, uint64_t(def_tgt));
+    }
+    inline void patch_jt_slot(uint32_t jt_base, uint32_t idx, uint32_t tgt) {
+        patch_branch(jt_base + idx, tgt);
+    }
+    inline uint32_t jt_end_pos(uint32_t jt_base, uint32_t span) const {
+        return jt_base + span;
+    }
     inline void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0u, 0u, uint64_t(sym_id)); }
     inline void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
     inline void rep_movsb() { emit_ir(IR_REP_MOVSB); }
@@ -332,8 +350,8 @@ using FuncCompilerIr = FuncCompilerT<X64IrRec>;
 struct IrFuncMeta {
     uint32_t ir_off;
     uint32_t ir_len;
-    uint8_t  used_callee_mask; // bit 0=RBX, 1=R12, 2=R13, 3=R14, 4=R15
-    uint8_t  pad[3];
+    uint16_t used_callee_mask; // bits 0..4=RBX,R12..R15; bits 5..8=ARM64 x24..x27
+    uint16_t pad;
     int32_t  callee_save_base; // negative rbp offset where callee-saved regs are stored
 };
 
@@ -354,7 +372,40 @@ inline bool ir_is_tgt(device const IrOp* ops, uint32_t idx) {
 }
 
 inline bool ir_is_prom_reg(uint8_t r) {
-    return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
+    return r == RBX || r == R12 || r == R13 || r == R14 || r == R15 ||
+           (r >= uint8_t(0x40u | 24u) && r <= uint8_t(0x40u | 27u));
+}
+
+inline bool ir_is_pure_no_dst(IrOp o, uint8_t dst) {
+    uint8_t op = o.op;
+    if (op == IR_NOP) return true;
+    if (op == IR_MOV_RI64 || op == IR_MOV_RI32 ||
+        op == IR_LEA_RIP_RELOC || op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S ||
+        op == IR_ADD_RI64 || op == IR_SUB_RI64 || op == IR_AND_RI64 || op == IR_OR_RI64 || op == IR_XOR_RI64 ||
+        op == IR_ADD_RI32 || op == IR_SUB_RI32 || op == IR_AND_RI32 || op == IR_OR_RI32 || op == IR_XOR_RI32 ||
+        op == IR_SHL_I64 || op == IR_SHR_I64 || op == IR_SAR_I64 ||
+        op == IR_NEG64 || op == IR_NOT64 || op == IR_NEG32 || op == IR_NOT32 ||
+        op == IR_BSWAP32 || op == IR_BSWAP64) {
+        return o.r1 != dst && o.r1 != RSP;
+    }
+    if ((op >= IR_MOV_RM64 && op <= IR_MOVZX_RM16) ||
+        op == IR_MOV_RR64 || op == IR_MOV_RR32 ||
+        (op >= IR_MOVSX_RR8 && op <= IR_MOVSXD_RR) ||
+        op == IR_LEA || op == IR_IMUL_RRI64) {
+        return o.r1 != dst && o.r1 != RSP && o.r2 != dst && o.r2 != RSP;
+    }
+    return false;
+}
+
+inline bool ir_is_simple_rax_load(IrOp o, uint8_t forbid_reg) {
+    uint8_t op = o.op;
+    if (o.r1 != RAX || (o.flags & 0x30u) != 0u) return false;
+    if (op == IR_MOV_RI64 || op == IR_MOV_RI32 || op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S || op == IR_LEA_RIP_RELOC) return true;
+    if (op == IR_MOV_RR64 || op == IR_MOV_RR32 || op == IR_MOVSXD_RR ||
+        (op >= IR_MOV_RM64 && op <= IR_MOVZX_RM16) || op == IR_LEA) {
+        return o.r2 != forbid_reg;
+    }
+    return false;
 }
 
 inline bool ir_is_load_from_prom(IrOp o) {
@@ -380,6 +431,7 @@ inline int ir_ht_find_or_add(threadgroup OptWarpSmem& ws, int32_t d, bool allow_
     return -1;
 }
 
+template <bool IsArm64 = false>
 GPUCC_NOINLINE void opt_regalloc_warp(
     uint32_t jid,
     uint32_t lane,
@@ -411,7 +463,7 @@ GPUCC_NOINLINE void opt_regalloc_warp(
     uint32_t nsyms = env.num_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        ops[i].flags &= 0x38u; // preserve FP cond bit (3) and segment prefix bits (4..5)
+        ops[i].flags &= 0x78u; // preserve FP cond bit (3), segment prefix bits (4..5), and no_promote bit (6)
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = uint32_t(ops[i].imm);
@@ -455,11 +507,41 @@ GPUCC_NOINLINE void opt_regalloc_warp(
             if ((ops[i].flags & 0x30u) != 0u) continue;
             if ((ops[i].flags & 0x08u) != 0u) continue;
             if (op != IR_PUSH && op != IR_LEA && op != IR_ADD_RI64 && op != IR_SUB_RI64 && op != IR_MOV_RR64 &&
-                op != IR_CMP_RR64 && op != IR_CMP_RR32 && op != IR_CMP_RI64 && op != IR_CMP_RI32) continue;
+                op != IR_CMP_RR64 && op != IR_CMP_RR32 && op != IR_CMP_RI64 && op != IR_CMP_RI32 &&
+                op != IR_TEST_RR64 && op != IR_TEST_RR32 && op != IR_MOV_MR64 &&
+                op != IR_MOVSXD_RM && op != IR_MOVSXD_RR && op != IR_MOVSX_RM8 && op != IR_MOVSX_RM16 &&
+                op != IR_MOVZX_RM8 && op != IR_MOVZX_RM16 && op != IR_SETCC && op != IR_MOV_RI64) continue;
 
-            // 1A: Eliminate no-op add/sub/mov & fold ADD_RI64 RAX, d1 + MOV_RM* RAX, RAX, d2
+            // 1E: Call-arg spill elimination (`str x0, [x29, #-s]; ldr rd, [x29, #-s]` -> `mov rd, x0` or NOP)
+            if (op == IR_MOV_MR64 && ops[i].r1 == RBP && ops[i].r2 == RAX && (ops[i].flags & 0x40u) &&
+                i + 1u < c_e && !ir_is_tgt(ops, i+1u) &&
+                ops[i+1u].op == IR_MOV_RM64 && ops[i+1u].r2 == RBP && ops[i+1u].imm == ops[i].imm &&
+                (ops[i+1u].flags & 0x40u)) {
+                uint8_t rd = ops[i+1u].r1;
+                ops[i].op = IR_NOP;
+                if (rd == RAX || (IsArm64 && rd == uint8_t(0x40u | 0u))) {
+                    ops[i+1u].op = IR_NOP;
+                } else {
+                    ops[i+1u] = IrOp{IR_MOV_RR64, rd, RAX, 0u, 0u, 0ull};
+                }
+                continue;
+            }
+
+            // 1A: Eliminate no-op add/sub/mov, redundant sxtw, & fold ADD_RI64 RAX, d1 + MOV_RM* RAX, RAX, d2
             if ((op == IR_ADD_RI64 || op == IR_SUB_RI64) && ops[i].imm == 0ull) {
                 ops[i].op = IR_NOP; continue;
+            }
+            if (i + 1u < c_e && !ir_is_tgt(ops, i+1u) &&
+                ops[i+1u].op == IR_MOVSXD_RR && ops[i+1u].r1 == RAX && ops[i+1u].r2 == RAX) {
+                bool already_sext32 =
+                    (((op == IR_MOVSXD_RM || op == IR_MOVSXD_RR || op == IR_MOVSX_RM8 || op == IR_MOVSX_RM16 ||
+                       op == IR_MOVZX_RM8 || op == IR_MOVZX_RM16) && ops[i].r1 == RAX) ||
+                     (op == IR_SETCC && ops[i].r2 == RAX) ||
+                     (op == IR_MOV_RI64 && ops[i].r1 == RAX &&
+                      int64_t(ops[i].imm) >= -2147483648ll && int64_t(ops[i].imm) <= 2147483647ll));
+                if (already_sext32) {
+                    ops[i+1u].op = IR_NOP;
+                }
             }
             if (op == IR_ADD_RI64 && ops[i].r1 == RAX && i + 1u < c_e && !ir_is_tgt(ops, i+1u)) {
                 uint8_t n_op = ops[i+1u].op;
@@ -581,8 +663,29 @@ GPUCC_NOINLINE void opt_regalloc_warp(
                 }
             }
 
-            // 1D: Compare + SetCC + Test + JCC Branch Fusion (4 ops -> 2 ops!)
-            if ((op == IR_CMP_RR64 || op == IR_CMP_RR32 || op == IR_CMP_RI64 || op == IR_CMP_RI32) &&
+            // 1C-gen: General 1..4 pure-op push/pop elimination (PUSH RAX; <pure>; POP RCX/R10 -> MOV RCX/R10, RAX; <pure>)
+            if (op == IR_PUSH && ops[i].r1 == RAX) {
+                uint32_t lim = (i + 5u < c_e) ? (i + 5u) : (c_e - 1u);
+                for (uint32_t p = i + 1u; p <= lim; p++) {
+                    if (ir_is_tgt(ops, p)) break;
+                    if (ops[p].op == IR_POP && (ops[p].r1 == RCX || ops[p].r1 == R10)) {
+                        uint8_t dst = ops[p].r1;
+                        bool pure = (p > i + 1u);
+                        for (uint32_t k = i + 1u; k < p; k++) {
+                            if (!ir_is_pure_no_dst(ops[k], dst)) { pure = false; break; }
+                        }
+                        if (pure) {
+                            ops[i] = IrOp{IR_MOV_RR64, dst, RAX, ops[i].flags, 0u, 0ull};
+                            ops[p].op = IR_NOP;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // 1D: Compare/Test + SetCC + Test + JCC Branch Fusion (4 ops -> 2 ops!)
+            if ((op == IR_CMP_RR64 || op == IR_CMP_RR32 || op == IR_CMP_RI64 || op == IR_CMP_RI32 ||
+                 op == IR_TEST_RR64 || op == IR_TEST_RR32) &&
                 i + 3u < c_e && !ir_is_tgt(ops, i+1u) && !ir_is_tgt(ops, i+2u) && !ir_is_tgt(ops, i+3u) &&
                 ops[i+1u].op == IR_SETCC && ops[i+1u].r2 == RAX &&
                 ops[i+2u].op == IR_TEST_RR64 && ops[i+2u].r1 == RAX && ops[i+2u].r2 == RAX &&
@@ -613,7 +716,13 @@ GPUCC_NOINLINE void opt_regalloc_warp(
         if (op == IR_LEA && o.r2 == RBP) {
             req_k = 255u;
             lea_sp = o.aux ? int32_t(o.aux) : 1024;
-        } else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = 1u;
+        } else if ((o.flags & 0x40u) != 0u &&
+                   (((op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM || op == IR_MOVSX_RM8 ||
+                      op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
+                      op == IR_MOVSD_XM || op == IR_MOVSS_XM) && o.r2 == RBP) ||
+                    ((op == IR_MOV_MR64 || op == IR_MOV_MR32 || op == IR_MOV_MR16 || op == IR_MOV_MR8 ||
+                      op == IR_MOVSD_MX || op == IR_MOVSS_MX) && o.r1 == RBP))) req_k = 255u;
+        else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = 1u;
         else if (op == IR_MOV_MR64 && o.r1 == RBP) req_k = 1u;
         else if (op == IR_MOVSXD_RM && o.r2 == RBP) req_k = 2u;
         else if (op == IR_MOV_RM32 && o.r2 == RBP) req_k = 3u;
@@ -719,12 +828,13 @@ GPUCC_NOINLINE void opt_regalloc_warp(
     }
     __syncwarp();
 
-    // Step 2C: Pick top 5 hottest eligible locals -> RBX, R12, R13, R14, R15
-    int32_t prom_disp[5];
-    uint8_t prom_kind[5];
+    // Step 2C: Pick hottest eligible locals (x86-64: 5 regs RBX,R12..R15; ARM64: 9 regs x19..x27)
+    constexpr int MAX_PROM = IsArm64 ? 9 : 5;
+    int32_t prom_disp[9];
+    uint8_t prom_kind[9];
     int nprom = 0;
 
-    for (int r = 0; r < 5; r++) {
+    for (int r = 0; r < MAX_PROM; r++) {
         uint32_t best_u = 2u;
         int32_t  best_s = -1;
         for (uint32_t s = lane; s < 256u; s += 32u) {
@@ -764,7 +874,7 @@ GPUCC_NOINLINE void opt_regalloc_warp(
                 ops[i].imm = uint64_t(orig_frame + save_bytes);
                 fm.callee_save_base = -int32_t(orig_frame + 8u);
                 used_mask = (1u << nprom) - 1u;
-                fm.used_callee_mask = uint8_t(used_mask);
+                fm.used_callee_mask = uint16_t(used_mask);
                 break;
             }
         }
@@ -781,8 +891,9 @@ GPUCC_NOINLINE void opt_regalloc_warp(
             int32_t d = int32_t(int64_t(o.imm));
             for (int r = 0; r < nprom; r++) {
                 if (prom_disp[r] == d) {
-                    uint8_t preg = IR_CALLEE_REGS[r];
-                    if (op == IR_MOV_RM64) ops[i] = IrOp{IR_MOV_RR64, o.r1, preg, o.flags, 0u, 0ull};
+                    uint8_t preg = IR_CALLEE_REGS_ALL[r];
+                    if (op == IR_MOV_RM64 || (op == IR_MOVSXD_RM && prom_kind[r] == 2u))
+                        ops[i] = IrOp{IR_MOV_RR64, o.r1, preg, o.flags, 0u, 0ull};
                     else if (op == IR_MOVSXD_RM) ops[i] = IrOp{IR_MOVSXD_RR, o.r1, preg, o.flags, 0u, 0ull};
                     else ops[i] = IrOp{IR_MOV_RR32, o.r1, preg, o.flags, 0u, 0ull};
                     break;
@@ -792,7 +903,7 @@ GPUCC_NOINLINE void opt_regalloc_warp(
             int32_t d = int32_t(int64_t(o.imm));
             for (int r = 0; r < nprom; r++) {
                 if (prom_disp[r] == d) {
-                    uint8_t preg = IR_CALLEE_REGS[r];
+                    uint8_t preg = IR_CALLEE_REGS_ALL[r];
                     if (op == IR_MOV_MR64) ops[i] = IrOp{IR_MOV_RR64, preg, o.r2, o.flags, 0u, 0ull};
                     else if (prom_kind[r] == 2u) ops[i] = IrOp{IR_MOVSXD_RR, preg, o.r2, o.flags, 0u, 0ull};
                     else ops[i] = IrOp{IR_MOV_RR32, preg, o.r2, o.flags, 0u, 0ull};
@@ -811,10 +922,11 @@ GPUCC_NOINLINE void opt_regalloc_warp(
             uint8_t op = ops[i].op;
             if ((ops[i].flags & 0x30u) != 0u) continue;
             if ((ops[i].flags & 0x08u) != 0u) continue;
-            if (op != IR_MOV_RR64 && op != IR_MOV_RR32 && op != IR_MOVSXD_RR && op != IR_JMP) continue;
+            if (op != IR_MOV_RR64 && op != IR_MOV_RR32 && op != IR_MOVSXD_RR && op != IR_JMP && op != IR_TEST_RR64) continue;
 
-            // 3F: Eliminate trivial fallthrough JMP (over NOPs only)
+            // 3F: Eliminate trivial fallthrough JMP (over NOPs only; never touch jump-table slots r1!=0!)
             if (op == IR_JMP) {
+                if (ops[i].r1 != 0u) continue;
                 uint32_t tgt = uint32_t(ops[i].imm);
                 if (tgt > i && tgt <= i + 8u && tgt < n) {
                     bool all_nop = true;
@@ -824,6 +936,62 @@ GPUCC_NOINLINE void opt_regalloc_warp(
                     if (all_nop) ops[i].op = IR_NOP;
                 }
                 continue;
+            }
+
+            // 3B2 (ARM64): TEST_RR64 r, r + JCC CC_E/CC_NE -> CBZ/CBNZ r, tgt
+            if (IsArm64 && op == IR_TEST_RR64 && ops[i].r1 == ops[i].r2 &&
+                i + 1u < c_e && !ir_is_tgt(ops, i+1u) &&
+                ops[i+1u].op == IR_JCC && (ops[i+1u].r1 == CC_E || ops[i+1u].r1 == CC_NE) &&
+                (ops[i+1u].flags & 0x08u) == 0u) {
+                uint8_t r = ops[i].r1;
+                ops[i].op = IR_NOP;
+                ops[i+1u].r2 = r;
+                ops[i+1u].flags |= 0x02u;
+                continue;
+            }
+            if (IsArm64 && op == IR_MOV_RR64 && ops[i].r1 == RAX && ir_is_prom_reg(ops[i].r2) &&
+                i + 2u < c_e && !ir_is_tgt(ops, i+1u) && !ir_is_tgt(ops, i+2u) &&
+                ops[i+1u].op == IR_TEST_RR64 && ops[i+1u].r1 == RAX && ops[i+1u].r2 == RAX &&
+                ops[i+2u].op == IR_JCC && (ops[i+2u].r1 == CC_E || ops[i+2u].r1 == CC_NE) &&
+                (ops[i+2u].flags & 0x08u) == 0u) {
+                uint8_t p = ops[i].r2;
+                ops[i].op = IR_NOP;
+                ops[i+1u].op = IR_NOP;
+                ops[i+2u].r2 = p;
+                ops[i+2u].flags |= 0x02u;
+                continue;
+            }
+
+            // 3A0-store: Direct field/deref store for promoted pointers (`p->field = simple` / `*p = simple`)
+            if (op == IR_MOV_RR64 && ops[i].r1 == RAX && ir_is_prom_reg(ops[i].r2)) {
+                uint8_t p = ops[i].r2;
+                if (i + 4u < c_e && !ir_is_tgt(ops, i+1u) && !ir_is_tgt(ops, i+2u) && !ir_is_tgt(ops, i+3u) && !ir_is_tgt(ops, i+4u) &&
+                    ops[i+1u].op == IR_ADD_RI64 && ops[i+1u].r1 == RAX &&
+                    ops[i+2u].op == IR_MOV_RR64 && ops[i+2u].r1 == R10 && ops[i+2u].r2 == RAX &&
+                    ir_is_simple_rax_load(ops[i+3u], R10) &&
+                    (ops[i+4u].op == IR_MOV_MR64 || ops[i+4u].op == IR_MOV_MR32 || ops[i+4u].op == IR_MOV_MR16 || ops[i+4u].op == IR_MOV_MR8) &&
+                    ops[i+4u].r1 == R10 && ops[i+4u].r2 == RAX && ops[i+4u].imm == 0ull && (ops[i+4u].flags & 0x30u) == 0u) {
+                    int64_t off = int64_t(ops[i+1u].imm);
+                    if (off >= -2147483648ll && off <= 2147483647ll) {
+                        ops[i].op = IR_NOP;
+                        ops[i+1u].op = IR_NOP;
+                        ops[i+2u].op = IR_NOP;
+                        ops[i+4u].r1 = p;
+                        ops[i+4u].imm = uint64_t(off);
+                        continue;
+                    }
+                }
+                if (i + 3u < c_e && !ir_is_tgt(ops, i+1u) && !ir_is_tgt(ops, i+2u) && !ir_is_tgt(ops, i+3u) &&
+                    ops[i+1u].op == IR_MOV_RR64 && ops[i+1u].r1 == R10 && ops[i+1u].r2 == RAX &&
+                    ir_is_simple_rax_load(ops[i+2u], R10) &&
+                    (ops[i+3u].op == IR_MOV_MR64 || ops[i+3u].op == IR_MOV_MR32 || ops[i+3u].op == IR_MOV_MR16 || ops[i+3u].op == IR_MOV_MR8) &&
+                    ops[i+3u].r1 == R10 && ops[i+3u].r2 == RAX && ops[i+3u].imm == 0ull && (ops[i+3u].flags & 0x30u) == 0u) {
+                    ops[i].op = IR_NOP;
+                    ops[i+1u].op = IR_NOP;
+                    ops[i+3u].r1 = p;
+                    ops[i+3u].imm = 0ull;
+                    continue;
+                }
             }
 
             // 3A0: Base+offset fusion for promoted pointers (`mov rax, p; ldr rax, [rax, d]` -> `ldr rax, [p, d]`)
@@ -1038,6 +1206,7 @@ GPUCC_NOINLINE void emit_one_ir_op(IrOp o, IrFuncMeta fm, thread X64Asm& a) {
         case IR_SETCC:    a.setcc(o.r1, o.r2); break;
         case IR_JMP:      a.jmp_rel32(0); break;
         case IR_JCC:      a.jcc_rel32(o.r1, 0); break;
+        case IR_JT_BR:    a.jt_br(); break;
         case IR_CALL_SYM: a.call_sym(uint32_t(o.imm)); break;
         case IR_CALL_R64: a.call_r64(o.r1); break;
         case IR_REP_MOVSB: a.rep_movsb(); break;

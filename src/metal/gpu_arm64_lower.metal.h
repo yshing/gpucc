@@ -90,9 +90,9 @@ GPUCC_NOINLINE void emit_one_arm64_op(IrOp o, IrFuncMeta fm, device const TuEnv&
             }
             if (fm.used_callee_mask) {
                 int slot = 0;
-                for (int r = 0; r < 5; r++) {
+                for (int r = 0; r < 9; r++) {
                     if (fm.used_callee_mask & (1u << r)) {
-                        a.mem_op(10u, a64_map_reg(IR_CALLEE_REGS[r]), A64_FP, fm.callee_save_base - slot * 8);
+                        a.mem_op(10u, a64_map_reg(IR_CALLEE_REGS_ALL[r]), A64_FP, fm.callee_save_base - slot * 8);
                         slot++;
                     }
                 }
@@ -114,9 +114,9 @@ GPUCC_NOINLINE void emit_one_arm64_op(IrOp o, IrFuncMeta fm, device const TuEnv&
         case IR_LEAVE:
             if (fm.used_callee_mask) {
                 int slot = 0;
-                for (int r = 0; r < 5; r++) {
+                for (int r = 0; r < 9; r++) {
                     if (fm.used_callee_mask & (1u << r)) {
-                        a.mem_op(6u, a64_map_reg(IR_CALLEE_REGS[r]), A64_FP, fm.callee_save_base - slot * 8);
+                        a.mem_op(6u, a64_map_reg(IR_CALLEE_REGS_ALL[r]), A64_FP, fm.callee_save_base - slot * 8);
                         slot++;
                     }
                 }
@@ -294,7 +294,19 @@ GPUCC_NOINLINE void emit_one_arm64_op(IrOp o, IrFuncMeta fm, device const TuEnv&
 
         case IR_SETCC:    a.cset(a64_map_reg(o.r2), a64_map_cc(o.r1, is_fp_cc)); break;
         case IR_JMP:      a.b_rel(); break;
-        case IR_JCC:      a.b_cond(a64_map_cc(o.r1, is_fp_cc)); break;
+        case IR_JCC:
+            if (o.flags & 0x02u) {
+                uint8_t rd = a64_map_reg(o.r2);
+                a.emit32(((o.r1 == CC_E) ? 0xB4000000u : 0xB5000000u) | rd); // cbz / cbnz xD, #0
+            } else {
+                a.b_cond(a64_map_cc(o.r1, is_fp_cc));
+            }
+            break;
+        case IR_JT_BR:
+            a.emit32(0x10000070u); // adr x16, .+12
+            a.emit32(0x8B000A10u); // add x16, x16, x0, lsl #2
+            a.emit32(0xD61F0200u); // br  x16
+            break;
         case IR_CALL_SYM: a.bl_sym(uint32_t(o.imm)); break;
         case IR_CALL_R64: a.blr(a64_map_reg(o.r1)); break;
 

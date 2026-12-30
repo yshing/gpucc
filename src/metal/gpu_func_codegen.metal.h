@@ -97,7 +97,7 @@ struct CallState {
     uint32_t nargs;
     uint8_t  ret_mem;
     uint8_t  is_var;
-    uint8_t  pad[2];
+    uint16_t saved_non_call_allocs;
     ArgSlot  args[FC_MAX_CALL_ARGS];
 };
 
@@ -379,6 +379,7 @@ struct FuncCompilerT {
 
     int32_t  frame_used;
     int32_t  max_frame_used;
+    uint16_t non_call_allocs;
     uint32_t num_locals;
     uint32_t num_ltypedefs;
     uint32_t scope_depth;
@@ -438,6 +439,18 @@ struct FuncCompilerT {
     }
 
     inline int32_t alloc_stack(uint32_t size, uint32_t align = 8u) {
+        if (align < 1u) align = 1u;
+        if (align > 16u) align = 16u;
+        if (size < 1u) size = 1u;
+        int32_t off = (frame_used + (int32_t)align - 1) & ~((int32_t)align - 1);
+        off += (int32_t)size;
+        frame_used = off;
+        if (off > max_frame_used) max_frame_used = off;
+        non_call_allocs++;
+        return -off;
+    }
+
+    inline int32_t alloc_call_temp(uint32_t size, uint32_t align = 8u) {
         if (align < 1u) align = 1u;
         if (align > 16u) align = 16u;
         if (size < 1u) size = 1u;
@@ -1218,6 +1231,49 @@ struct FuncCompilerT {
         if (is_post) a.mov_rr64(RAX, R10);
     }
 
+    GPUCC_NOINLINE void emit_call_ret_val(device CallState& cs) {
+        TypeRec rt = env->types[cs.rtid];
+        if (ty_is_agg(rt) && rt.size > 0u) {
+            if (!cs.ret_mem) {
+                if (IsArm64Darwin) {
+                    A64HfaInfo hfa = classify_a64_hfa(*env, cs.rtid);
+                    if (hfa.is_hfa) {
+                        uint32_t esz = hfa.is_f32 ? 4u : 8u;
+                        for (uint32_t c = 0u; c < hfa.count; c++) {
+                            if (hfa.is_f32) a.movss_mx(RBP, cs.ret_slot + int32_t(c * esz), (uint8_t)c);
+                            else a.movsd_mx(RBP, cs.ret_slot + int32_t(c * esz), (uint8_t)c);
+                        }
+                    } else {
+                        a.mov_mr64(RBP, cs.ret_slot, uint8_t(FC_A64_PHYS | 0u));
+                        if (rt.size > 8u) a.mov_mr64(RBP, cs.ret_slot + 8, uint8_t(FC_A64_PHYS | 1u));
+                    }
+                } else {
+                    SysvClass rc = classify_sysv_agg(*env, cs.rtid);
+                    int gp_r = 0, fp_r = 0;
+                    if (rc.lo == SYSV_INT) { a.mov_mr64(RBP, cs.ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
+                    else if (rc.lo == SYSV_SSE) { a.movsd_mx(RBP, cs.ret_slot, (uint8_t)fp_r++); }
+                    if (rc.n_eightbytes == 2u) {
+                        if (rc.hi == SYSV_INT) { a.mov_mr64(RBP, cs.ret_slot + 8, gp_r == 0 ? RAX : RDX); gp_r++; }
+                        else if (rc.hi == SYSV_SSE) { a.movsd_mx(RBP, cs.ret_slot + 8, (uint8_t)fp_r++); }
+                    }
+                }
+            }
+            a.lea(RAX, RBP, cs.ret_slot, rt.size);
+        } else {
+            if (rt.kind == TY_I8) a.movsx_rr8(RAX, RAX);
+            else if (rt.kind == TY_U8 || rt.kind == TY_BOOL) a.movzx_rr8(RAX, RAX);
+            else if (rt.kind == TY_I16) a.movsx_rr16(RAX, RAX);
+            else if (rt.kind == TY_U16) a.movzx_rr16(RAX, RAX);
+            else if (rt.kind == TY_I32) a.movsxd_rr(RAX, RAX);
+            else if (rt.kind == TY_U32) a.mov_rr32(RAX, RAX);
+            else if (rt.kind == TY_ENUM) {
+                if (rt.size == 1u) { if (rt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
+                else if (rt.size == 2u) { if (rt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
+                else if (rt.size == 4u) { if (rt.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
+            }
+        }
+    }
+
     GPUCC_NOINLINE void emit_call_finish(device CallState& cs) {
         if (IsArm64Darwin) {
             uint8_t a64_gp[8] = {
@@ -1228,15 +1284,18 @@ struct FuncCompilerT {
             };
             int32_t fn_ptr_slot = 0;
             if (cs.direct_sym < 0) {
-                fn_ptr_slot = alloc_stack(8u, 8u);
+                fn_ptr_slot = alloc_call_temp(8u, 8u);
                 a.pop(RAX);
                 a.mov_mr64(RBP, fn_ptr_slot, RAX);
+                a.mark_last_no_promote();
             }
             int gp_idx = 0, fp_idx = 0, stack_qwords = 0;
             bool on_stack[FC_MAX_CALL_ARGS];
+            uint8_t arg_reg_base[FC_MAX_CALL_ARGS];
             uint32_t n = cs.nargs;
             for (uint32_t i = 0u; i < n; i++) {
                 on_stack[i] = false;
+                arg_reg_base[i] = 0u;
                 bool is_va_arg_i = cs.is_var && (i >= cs.nparams);
                 TypeRec at = env->types[cs.args[i].tid];
                 if (is_va_arg_i) {
@@ -1245,22 +1304,22 @@ struct FuncCompilerT {
                 } else if (ty_is_agg(at)) {
                     A64HfaInfo hfa = classify_a64_hfa(*env, cs.args[i].tid);
                     if (hfa.is_hfa) {
-                        if (fp_idx + hfa.count <= 8) fp_idx += hfa.count;
+                        if (fp_idx + hfa.count <= 8) { arg_reg_base[i] = (uint8_t)fp_idx; fp_idx += hfa.count; }
                         else { on_stack[i] = true; stack_qwords += (int)((at.size + 7u) / 8u); }
                     } else if (at.size <= 16u) {
                         int ng = (at.size > 8u) ? 2 : 1;
-                        if (gp_idx + ng <= 8) gp_idx += ng;
+                        if (gp_idx + ng <= 8) { arg_reg_base[i] = (uint8_t)gp_idx; gp_idx += ng; }
                         else { on_stack[i] = true; stack_qwords += ng; }
                     } else {
                         // >16B struct passed via pointer
-                        if (gp_idx < 8) gp_idx++;
+                        if (gp_idx < 8) { arg_reg_base[i] = (uint8_t)gp_idx; gp_idx++; }
                         else { on_stack[i] = true; stack_qwords++; }
                     }
                 } else if (ty_is_float(at)) {
-                    if (fp_idx < 8) fp_idx++;
+                    if (fp_idx < 8) { arg_reg_base[i] = (uint8_t)fp_idx; fp_idx++; }
                     else { on_stack[i] = true; stack_qwords++; }
                 } else {
-                    if (gp_idx < 8) gp_idx++;
+                    if (gp_idx < 8) { arg_reg_base[i] = (uint8_t)gp_idx; gp_idx++; }
                     else { on_stack[i] = true; stack_qwords++; }
                 }
             }
@@ -1286,83 +1345,63 @@ struct FuncCompilerT {
                     stk_off += nq * 8;
                 } else {
                     a.mov_rm64(RAX, RBP, cs.args[i].rbp_off);
+                    a.mark_last_no_promote();
                     a.mov_mr64(RSP, stk_off, RAX);
                     stk_off += 8;
                 }
             }
 
-            gp_idx = 0; fp_idx = 0;
             if (cs.ret_mem) {
                 uint32_t rsz = env->types[cs.rtid].size;
                 a.lea(uint8_t(FC_A64_PHYS | 8u), RBP, cs.ret_slot, rsz ? rsz : 8u);
             }
-            for (uint32_t i = 0u; i < n; i++) {
+            // Reverse load order when stack_bytes==0 and direct call so the last arg's store & load are adjacent for Step 1E!
+            bool rev = (stack_bytes == 0 && cs.direct_sym >= 0 && !cs.ret_mem && n > 0u);
+            for (uint32_t k = 0u; k < n; k++) {
+                uint32_t i = rev ? (n - 1u - k) : k;
                 if (on_stack[i]) continue;
+                uint8_t rb = arg_reg_base[i];
                 TypeRec at = env->types[cs.args[i].tid];
                 if (ty_is_agg(at)) {
                     A64HfaInfo hfa = classify_a64_hfa(*env, cs.args[i].tid);
                     if (hfa.is_hfa) {
                         uint32_t esz = hfa.is_f32 ? 4u : 8u;
                         for (uint32_t c = 0u; c < hfa.count; c++) {
-                            if (hfa.is_f32) a.movss_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off + int32_t(c * esz));
-                            else a.movsd_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off + int32_t(c * esz));
+                            if (hfa.is_f32) a.movss_xm((uint8_t)(rb + c), RBP, cs.args[i].rbp_off + int32_t(c * esz));
+                            else a.movsd_xm((uint8_t)(rb + c), RBP, cs.args[i].rbp_off + int32_t(c * esz));
                         }
                     } else if (at.size <= 16u) {
-                        a.mov_rm64(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off);
-                        if (at.size > 8u) a.mov_rm64(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off + 8);
+                        a.mov_rm64(a64_gp[rb], RBP, cs.args[i].rbp_off);
+                        if (at.size > 8u) a.mov_rm64(a64_gp[rb + 1u], RBP, cs.args[i].rbp_off + 8);
                     } else {
-                        a.lea(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off, at.size);
+                        a.lea(a64_gp[rb], RBP, cs.args[i].rbp_off, at.size);
                     }
                 } else if (ty_is_float(at)) {
-                    if (at.kind == TY_F32) a.movss_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off);
-                    else a.movsd_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off);
+                    if (at.kind == TY_F32) a.movss_xm(rb, RBP, cs.args[i].rbp_off);
+                    else a.movsd_xm(rb, RBP, cs.args[i].rbp_off);
+                    a.mark_last_no_promote();
                 } else {
-                    a.mov_rm64(a64_gp[gp_idx++], RBP, cs.args[i].rbp_off);
+                    a.mov_rm64(a64_gp[rb], RBP, cs.args[i].rbp_off);
+                    a.mark_last_no_promote();
                 }
             }
 
             if (cs.direct_sym >= 0) a.call_sym((uint32_t)cs.direct_sym);
-            else { a.mov_rm64(R10, RBP, fn_ptr_slot); a.call_r64(R10); }
+            else { a.mov_rm64(R10, RBP, fn_ptr_slot); a.mark_last_no_promote(); a.call_r64(R10); }
 
             if (stack_bytes > 0) a.add_ri64(RSP, stack_bytes);
 
-            TypeRec rt = env->types[cs.rtid];
-            if (ty_is_agg(rt) && rt.size > 0u) {
-                if (!cs.ret_mem) {
-                    A64HfaInfo hfa = classify_a64_hfa(*env, cs.rtid);
-                    if (hfa.is_hfa) {
-                        uint32_t esz = hfa.is_f32 ? 4u : 8u;
-                        for (uint32_t c = 0u; c < hfa.count; c++) {
-                            if (hfa.is_f32) a.movss_mx(RBP, cs.ret_slot + int32_t(c * esz), (uint8_t)c);
-                            else a.movsd_mx(RBP, cs.ret_slot + int32_t(c * esz), (uint8_t)c);
-                        }
-                    } else {
-                        a.mov_mr64(RBP, cs.ret_slot, uint8_t(FC_A64_PHYS | 0u));
-                        if (rt.size > 8u) a.mov_mr64(RBP, cs.ret_slot + 8, uint8_t(FC_A64_PHYS | 1u));
-                    }
-                }
-                a.lea(RAX, RBP, cs.ret_slot, rt.size);
-            } else {
-                if (rt.kind == TY_I8) a.movsx_rr8(RAX, RAX);
-                else if (rt.kind == TY_U8 || rt.kind == TY_BOOL) a.movzx_rr8(RAX, RAX);
-                else if (rt.kind == TY_I16) a.movsx_rr16(RAX, RAX);
-                else if (rt.kind == TY_U16) a.movzx_rr16(RAX, RAX);
-                else if (rt.kind == TY_I32) a.movsxd_rr(RAX, RAX);
-                else if (rt.kind == TY_U32) a.mov_rr32(RAX, RAX);
-                else if (rt.kind == TY_ENUM) {
-                    if (rt.size == 1u) { if (rt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
-                    else if (rt.size == 2u) { if (rt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
-                    else if (rt.size == 4u) { if (rt.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
-                }
-            }
+            emit_call_ret_val(cs);
+            if (non_call_allocs == cs.saved_non_call_allocs) frame_used = cs.f_before_args;
             return;
         }
         uint8_t gp_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
         int32_t fn_ptr_slot = 0;
         if (cs.direct_sym < 0) {
-            fn_ptr_slot = alloc_stack(8u, 8u);
+            fn_ptr_slot = alloc_call_temp(8u, 8u);
             a.pop(RAX);
             a.mov_mr64(RBP, fn_ptr_slot, RAX);
+            a.mark_last_no_promote();
         }
 
         int gp_idx = cs.ret_mem ? 1 : 0;
@@ -1412,6 +1451,7 @@ struct FuncCompilerT {
                 stk_off += nq * 8;
             } else {
                 a.mov_rm64(RAX, RBP, cs.args[i].rbp_off);
+                a.mark_last_no_promote();
                 a.mov_mr64(RSP, stk_off, RAX);
                 stk_off += 8;
             }
@@ -1436,45 +1476,23 @@ struct FuncCompilerT {
             } else if (ty_is_float(at)) {
                 if (at.kind == TY_F32) a.movss_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off);
                 else a.movsd_xm((uint8_t)fp_idx++, RBP, cs.args[i].rbp_off);
+                a.mark_last_no_promote();
             } else {
                 a.mov_rm64(gp_regs[gp_idx++], RBP, cs.args[i].rbp_off);
+                a.mark_last_no_promote();
             }
         }
 
         if (cs.is_var || cs.nparams == 0u) a.mov_ri32(RAX, (uint32_t)fp_idx);
 
         if (cs.direct_sym >= 0) a.call_sym((uint32_t)cs.direct_sym);
-        else { a.mov_rm64(R10, RBP, fn_ptr_slot); a.call_r64(R10); }
+        else { a.mov_rm64(R10, RBP, fn_ptr_slot); a.mark_last_no_promote(); a.call_r64(R10); }
 
         if (stack_bytes > 0) a.add_ri64(RSP, stack_bytes);
         a.mov_rm64(RSP, RSP, 0);
 
-        TypeRec rt = env->types[cs.rtid];
-        if (ty_is_agg(rt) && rt.size > 0u) {
-            if (!cs.ret_mem) {
-                SysvClass rc = classify_sysv_agg(*env, cs.rtid);
-                int gp_r = 0, fp_r = 0;
-                if (rc.lo == SYSV_INT) { a.mov_mr64(RBP, cs.ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
-                else if (rc.lo == SYSV_SSE) { a.movsd_mx(RBP, cs.ret_slot, (uint8_t)fp_r++); }
-                if (rc.n_eightbytes == 2u) {
-                    if (rc.hi == SYSV_INT) { a.mov_mr64(RBP, cs.ret_slot + 8, gp_r == 0 ? RAX : RDX); gp_r++; }
-                    else if (rc.hi == SYSV_SSE) { a.movsd_mx(RBP, cs.ret_slot + 8, (uint8_t)fp_r++); }
-                }
-            }
-            a.lea(RAX, RBP, cs.ret_slot, rt.size);
-        } else {
-            if (rt.kind == TY_I8) a.movsx_rr8(RAX, RAX);
-            else if (rt.kind == TY_U8 || rt.kind == TY_BOOL) a.movzx_rr8(RAX, RAX);
-            else if (rt.kind == TY_I16) a.movsx_rr16(RAX, RAX);
-            else if (rt.kind == TY_U16) a.movzx_rr16(RAX, RAX);
-            else if (rt.kind == TY_I32) a.movsxd_rr(RAX, RAX);
-            else if (rt.kind == TY_U32) a.mov_rr32(RAX, RAX);
-            else if (rt.kind == TY_ENUM) {
-                if (rt.size == 1u) { if (rt.is_unsigned) a.movzx_rr8(RAX, RAX); else a.movsx_rr8(RAX, RAX); }
-                else if (rt.size == 2u) { if (rt.is_unsigned) a.movzx_rr16(RAX, RAX); else a.movsx_rr16(RAX, RAX); }
-                else if (rt.size == 4u) { if (rt.is_unsigned) a.mov_rr32(RAX, RAX); else a.movsxd_rr(RAX, RAX); }
-            }
-        }
+        emit_call_ret_val(cs);
+        if (non_call_allocs == cs.saved_non_call_allocs) frame_used = cs.f_before_args;
     }
 
     GPUCC_NOINLINE void emit_emit_call_arg_store(device CallState& cs, uint32_t atid) {
@@ -1502,19 +1520,20 @@ struct FuncCompilerT {
             TypeRec at = env->types[atid];
             if (ty_is_agg(at)) {
                 uint32_t sz = at.size ? at.size : 8u;
-                as.rbp_off = alloc_stack(sz, 8u);
+                as.rbp_off = alloc_call_temp(sz, 8u);
                 emit_store(atid, RBP, as.rbp_off);
                 SysvClass sc_cls = classify_sysv_agg(*env, atid);
                 as.cls_lo = sc_cls.lo; as.cls_hi = sc_cls.hi; as.n_eb = sc_cls.n_eightbytes;
                 as.is_agg_mem = (sc_cls.n_eightbytes == 0u && at.size > 0u) ? 1u : 0u;
             } else {
-                as.rbp_off = alloc_stack(8u, 8u);
+                as.rbp_off = alloc_call_temp(8u, 8u);
                 if (ty_is_float(at)) {
                     if (at.kind == TY_F32) a.movss_mx(RBP, as.rbp_off, XMM0);
                     else a.movsd_mx(RBP, as.rbp_off, XMM0);
                 } else {
                     a.mov_mr64(RBP, as.rbp_off, RAX);
                 }
+                a.mark_last_no_promote();
             }
             cs.args[idx] = as;
             cs.nargs = idx + 1u;
@@ -1549,7 +1568,7 @@ struct FuncCompilerT {
         cs.nargs = 0u;
         cs.ret_mem = ret_mem ? 1u : 0u;
         cs.is_var = is_var ? 1u : 0u;
-        cs.pad[0] = 0u; cs.pad[1] = 0u;
+        cs.saved_non_call_allocs = non_call_allocs;
     }
 
     inline bool is_builtin_tok(uint8_t k) const {
@@ -2344,25 +2363,65 @@ struct FuncCompilerT {
                         a.patch_branch(sw.dispatch_jmp, a.pos);
                         bool is64 = (env->types[sw.expr_tid].size == 8u);
                         a.mov_rm64(RAX, RBP, sw.expr_slot);
+                        bool has_range = false;
+                        uint32_t non_def_cnt = 0u;
+                        int64_t min_val = 0ll, max_val = 0ll;
                         for (uint32_t i = 0u; i < sw.case_count; i++) {
                             SwitchCaseRec c = sc->cases[sw.case_start + i];
                             if (c.is_default) continue;
-                            if (!c.is_range) {
-                                if (is64) { a.mov_ri64(RCX, (uint64_t)c.val); a.cmp_rr64(RAX, RCX); }
-                                else { a.mov_ri32(RCX, (uint32_t)(int32_t)c.val); a.cmp_rr32(RAX, RCX); }
-                                a.patch_branch(a.jcc_rel32(CC_E), c.target_pos);
-                            } else {
-                                a.mov_ri64(RCX, (uint64_t)c.val);
-                                a.cmp_rr64(RAX, RCX);
-                                uint32_t j_skip = a.jcc_rel32(CC_L);
-                                a.mov_ri64(RCX, (uint64_t)c.hi_val);
-                                a.cmp_rr64(RAX, RCX);
-                                a.patch_branch(a.jcc_rel32(CC_LE), c.target_pos);
-                                a.patch_branch(j_skip, a.pos);
+                            if (c.is_range) { has_range = true; continue; }
+                            if (non_def_cnt == 0u) { min_val = max_val = c.val; }
+                            else {
+                                if (c.val < min_val) min_val = c.val;
+                                if (c.val > max_val) max_val = c.val;
                             }
+                            non_def_cnt++;
                         }
-                        if (sw.default_pos >= 0) {
-                            a.patch_branch(a.jmp_rel32(), (uint32_t)sw.default_pos);
+                        bool use_jt = (!has_range && non_def_cnt >= 8u &&
+                                       min_val >= -2147483648ll && max_val <= 2147483647ll &&
+                                       (max_val - min_val) >= 0ll && (max_val - min_val) < 512ll &&
+                                       (uint64_t)(max_val - min_val + 1ll) <= (uint64_t)non_def_cnt * 4ull);
+                        if (use_jt) {
+                            uint32_t span = (uint32_t)(max_val - min_val + 1ll);
+                            if (min_val != 0ll) a.sub_ri64(RAX, (int32_t)min_val);
+                            a.cmp_ri64(RAX, (int32_t)span);
+                            uint32_t j_def = a.jcc_rel32(CC_AE);
+                            a.jt_br();
+                            uint32_t jt_base = a.emit_jt_slot(0u);
+                            uint32_t def_tgt = (sw.default_pos >= 0) ? (uint32_t)sw.default_pos : a.jt_end_pos(jt_base, span);
+                            a.patch_jt_slot(jt_base, 0u, def_tgt);
+                            for (uint32_t k = 1u; k < span; k++) a.emit_jt_slot(def_tgt);
+                            for (uint32_t i = 0u; i < sw.case_count; i++) {
+                                SwitchCaseRec c = sc->cases[sw.case_start + i];
+                                if (c.is_default) continue;
+                                a.patch_jt_slot(jt_base, (uint32_t)(c.val - min_val), c.target_pos);
+                            }
+                            a.patch_branch(j_def, def_tgt);
+                        } else {
+                            for (uint32_t i = 0u; i < sw.case_count; i++) {
+                                SwitchCaseRec c = sc->cases[sw.case_start + i];
+                                if (c.is_default) continue;
+                                if (!c.is_range) {
+                                    bool fits_i32 = (c.val >= -2147483648ll && c.val <= 2147483647ll);
+                                    if (fits_i32) {
+                                        if (is64) a.cmp_ri64(RAX, (int32_t)c.val);
+                                        else a.cmp_ri32(RAX, (int32_t)c.val);
+                                    } else if (is64) { a.mov_ri64(RCX, (uint64_t)c.val); a.cmp_rr64(RAX, RCX); }
+                                    else { a.mov_ri32(RCX, (uint32_t)(int32_t)c.val); a.cmp_rr32(RAX, RCX); }
+                                    a.patch_branch(a.jcc_rel32(CC_E), c.target_pos);
+                                } else {
+                                    a.mov_ri64(RCX, (uint64_t)c.val);
+                                    a.cmp_rr64(RAX, RCX);
+                                    uint32_t j_skip = a.jcc_rel32(CC_L);
+                                    a.mov_ri64(RCX, (uint64_t)c.hi_val);
+                                    a.cmp_rr64(RAX, RCX);
+                                    a.patch_branch(a.jcc_rel32(CC_LE), c.target_pos);
+                                    a.patch_branch(j_skip, a.pos);
+                                }
+                            }
+                            if (sw.default_pos >= 0) {
+                                a.patch_branch(a.jmp_rel32(), (uint32_t)sw.default_pos);
+                            }
                         }
                         a.patch_branch(j_end, a.pos);
                         for (uint32_t i = sw.break_start; i < num_breaks; i++) {
@@ -2835,8 +2894,11 @@ struct FuncCompilerT {
                             emit_push_val(rtid);
                             a.mov_rm64(R10, RSP, (IsArm64Darwin || ty_is_float(env->types[rtid])) ? 16 : 8);
                             // Wait: simpler sequence using a stack slot for LHS addr!
-                            int32_t addr_slot = alloc_stack(8u, 8u);
+                            int32_t saved_fu = frame_used;
+                            uint16_t saved_nca = non_call_allocs;
+                            int32_t addr_slot = alloc_call_temp(8u, 8u);
                             a.mov_mr64(RBP, addr_slot, R10);
+                            a.mark_last_no_promote();
                             emit_load(lv.type_id, R10, 0, lv.addr_space);
                             if (lv.bit_width > 0u) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
                             if (ty_is_float(env->types[lv.type_id])) a.movsd_rr(XMM1, XMM0);
@@ -2853,11 +2915,13 @@ struct FuncCompilerT {
                             uint32_t res_tid = emit_binary_op(bop, lv.type_id, rtid);
                             emit_cast(res_tid, lv.type_id);
                             a.mov_rm64(R10, RBP, addr_slot);
+                            a.mark_last_no_promote();
                             if (lv.bit_width > 0u) {
                                 emit_bitfield_store(lv.type_id, R10, lv.bit_off, lv.bit_width, lv.addr_space);
                             } else {
                                 emit_store(lv.type_id, R10, 0, lv.addr_space);
                             }
+                            if (non_call_allocs == saved_nca) frame_used = saved_fu;
                         }
                     }
                     val_push(ExprVal{lv.type_id, 0u, 0u, 0u, 0u});
@@ -3151,6 +3215,26 @@ struct FuncCompilerT {
                                     vm_push(FuncVmFrame{VM_UNARY, 7u, 0u, 0u, tid, 0u, 0u, 0u, slot, 0, {}});
                                     vm_push(FuncVmFrame{VM_LOCAL_INIT, 0u, 0u, 1u, tid, 0u, rb, 0u, slot, 0, {}});
                                     break;
+                                }
+                                if (tid == TID_VOID) {
+                                    uint8_t k0 = cur.kind();
+                                    if (k0 == TK_INT) {
+                                        uint8_t k1 = cur.kind(1u);
+                                        if (k1 != TK_LBRACK && k1 != TK_DOT && k1 != TK_ARROW &&
+                                            k1 != TK_LPAREN && k1 != TK_INC && k1 != TK_DEC) {
+                                            cur.pos++;
+                                            val_push(ExprVal{TID_VOID, 0u, 0u, 0u, 0u});
+                                            break;
+                                        }
+                                    } else if (k0 == TK_LPAREN && cur.kind(1u) == TK_INT && cur.kind(2u) == TK_RPAREN) {
+                                        uint8_t k3 = cur.kind(3u);
+                                        if (k3 != TK_LBRACK && k3 != TK_DOT && k3 != TK_ARROW &&
+                                            k3 != TK_LPAREN && k3 != TK_INC && k3 != TK_DEC) {
+                                            cur.pos += 3u;
+                                            val_push(ExprVal{TID_VOID, 0u, 0u, 0u, 0u});
+                                            break;
+                                        }
+                                    }
                                 }
                                 vm_push(FuncVmFrame{VM_UNARY, 6u, 0u, 0u, tid, 0u, 0u, 0u, 0, 0, {}});
                                 vm_push(FuncVmFrame{VM_UNARY, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -3485,6 +3569,53 @@ struct FuncCompilerT {
                 ExprVal av = val_pop();
                 if (call_sp > 0u) {
                     device CallState& cs = sc->call_stack[call_sp - 1u];
+                    if (!sizeof_depth && cs.nargs == 0u && cur.kind() != TK_COMMA &&
+                        cs.direct_sym >= 0 && !cs.ret_mem && !cs.is_var) {
+                        uint32_t atid = ty_decay(*env, av.type_id);
+                        TypeRec ft = env->types[cs.fn_tid];
+                        if (cs.nparams > 0u && ft.members_start < env->max_params) {
+                            uint32_t ptid = env->params[ft.members_start].type_id;
+                            TypeRec pt = env->types[ptid];
+                            if (!ty_is_agg(pt) || pt.kind == TY_I128 || pt.kind == TY_U128) {
+                                if (IsArm64Darwin && env->types[av.type_id].kind == TY_VA_LIST) a.mov_rm64(RAX, RAX, 0);
+                                emit_cast(atid, ptid);
+                                atid = ptid;
+                            }
+                        } else if (cs.nparams == 0u) {
+                            TypeRec at0 = env->types[atid];
+                            if (IsArm64Darwin && env->types[av.type_id].kind == TY_VA_LIST) a.mov_rm64(RAX, RAX, 0);
+                            if (at0.kind == TY_F32) { emit_cast(atid, TID_F64); atid = TID_F64; }
+                            else if (ty_is_int(at0) && at0.size < 4u) {
+                                uint32_t p = ty_int_promote(*env, atid);
+                                emit_cast(atid, p);
+                                atid = p;
+                            }
+                        }
+                        TypeRec at = env->types[atid];
+                        if (!ty_is_agg(at)) {
+                            cur.match(TK_RPAREN);
+                            uint32_t rtid = cs.rtid;
+                            if (IsArm64Darwin) {
+                                a.call_sym((uint32_t)cs.direct_sym);
+                            } else {
+                                bool is_fp = ty_is_float(at);
+                                a.mov_rr64(R11, RSP);
+                                a.sub_ri64(RSP, 16);
+                                a.and_ri64(RSP, -16);
+                                a.mov_mr64(RSP, 0, R11);
+                                if (!is_fp) a.mov_rr64(RDI, RAX);
+                                if (cs.nparams == 0u) a.mov_ri32(RAX, is_fp ? 1u : 0u);
+                                a.call_sym((uint32_t)cs.direct_sym);
+                                a.mov_rm64(RSP, RSP, 0);
+                            }
+                            emit_call_ret_val(cs);
+                            if (non_call_allocs == cs.saved_non_call_allocs) frame_used = cs.f_before_args;
+                            call_sp--;
+                            val_push(ExprVal{rtid, 0u, 0u, 0u, 0u});
+                            vm_push(FuncVmFrame{VM_POSTFIX, 1u, 0u, fr.flag, 0u, 0u, 0u, 0u, 0, 0, {}});
+                            break;
+                        }
+                    }
                     if (!sizeof_depth) {
                         if (IsArm64Darwin && env->types[av.type_id].kind == TY_VA_LIST) a.mov_rm64(RAX, RAX, 0);
                         emit_emit_call_arg_store(cs, ty_decay(*env, av.type_id));
@@ -4309,6 +4440,7 @@ struct FuncCompilerT {
         ret_tid = ft.base;
         frame_used = 0;
         max_frame_used = 0;
+        non_call_allocs = 0u;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0u;
         switch_depth = loop_depth = num_labels = num_gotos = num_rets = 0u;
         sret_rbp_off = rsa_rbp_off = 0;
@@ -4586,6 +4718,7 @@ struct FuncCompilerT {
         va_overflow_off      = pd.va_overflow_off;
         frame_used           = pd.skel_frame_used;
         max_frame_used       = pd.skel_frame_used;
+        non_call_allocs      = 0u;
         num_locals           = pd.snap_num_locals;
         num_ltypedefs        = pd.snap_num_ltypedefs;
         scope_depth          = pd.snap_scope_depth;

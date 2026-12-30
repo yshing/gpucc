@@ -562,6 +562,9 @@ kernel void k_par_stitch(
     threadgroup int32_t  s_max_frame;
     threadgroup uint32_t s_final_ir_off;
     threadgroup int32_t  s_final_default_pos;
+    threadgroup uint32_t s_jt_use;
+    threadgroup int64_t  s_jt_min;
+    threadgroup uint32_t s_jt_span;
 
     if (tid == 0u) {
         s_ok = 0u;
@@ -576,6 +579,9 @@ kernel void k_par_stitch(
             int32_t max_fr = pd.skel_frame_used;
             int32_t def_pos = -1;
             uint32_t disp_ops = 0u;
+            bool has_range = false;
+            uint32_t non_def_cnt = 0u;
+            int64_t min_val = 0ll, max_val = 0ll;
 
             for (uint32_t c = 0u; c < pd.num_chunks; c++) {
                 device const ParChunkResult& cr = a.d_par_chunks[pd.chunk_base + c];
@@ -586,7 +592,19 @@ kernel void k_par_stitch(
                     for (uint32_t i = 0u; i < cr.num_cases; i++) {
                         SwitchCaseRec sc_rec = cr.cases[i];
                         if (sc_rec.is_default) continue;
-                        disp_ops += sc_rec.is_range ? 6u : 3u;
+                        if (sc_rec.is_range) {
+                            has_range = true;
+                            disp_ops += 6u;
+                        } else {
+                            if (non_def_cnt == 0u) { min_val = max_val = sc_rec.val; }
+                            else {
+                                if (sc_rec.val < min_val) min_val = sc_rec.val;
+                                if (sc_rec.val > max_val) max_val = sc_rec.val;
+                            }
+                            non_def_cnt++;
+                            bool fits_i32 = (sc_rec.val >= -2147483648ll && sc_rec.val <= 2147483647ll);
+                            disp_ops += fits_i32 ? 2u : 3u;
+                        }
                     }
                 }
                 cur_pos += cr.ir_len;
@@ -595,10 +613,26 @@ kernel void k_par_stitch(
 
             if (all_ok) {
                 uint32_t after_chunks = cur_pos;
+                s_jt_use = 0u;
+                s_jt_min = 0ll;
+                s_jt_span = 0u;
                 if (pd.mode == PAR_SWITCH) {
                     s_j_after_body = after_chunks;
                     s_disp_pos     = after_chunks + 1u;
-                    uint32_t total_disp = 1u + disp_ops + ((def_pos >= 0) ? 1u : 0u);
+                    bool use_jt = (!has_range && non_def_cnt >= 8u &&
+                                   min_val >= -2147483648ll && max_val <= 2147483647ll &&
+                                   (max_val - min_val) >= 0ll && (max_val - min_val) < 512ll &&
+                                   (uint64_t)(max_val - min_val + 1ll) <= (uint64_t)non_def_cnt * 4ull);
+                    uint32_t total_disp = 0u;
+                    if (use_jt) {
+                        uint32_t span = (uint32_t)(max_val - min_val + 1ll);
+                        s_jt_use = 1u;
+                        s_jt_min = min_val;
+                        s_jt_span = span;
+                        total_disp = 1u + (min_val != 0ll ? 1u : 0u) + 3u + span;
+                    } else {
+                        total_disp = 1u + disp_ops + ((def_pos >= 0) ? 1u : 0u);
+                    }
                     s_suffix_base  = s_disp_pos + total_disp;
                 } else {
                     s_j_after_body = UINT32_MAX;
@@ -683,35 +717,64 @@ kernel void k_par_stitch(
             dst[pd.sw_j_disp].imm = uint64_t(s_disp_pos);
             uint32_t wp = s_disp_pos;
             dst[wp++] = IrOp{IR_MOV_RM64, RAX, RBP, 0u, 0u, uint64_t(int64_t(pd.sw_expr_slot))};
-            for (uint32_t c = 0u; c < pd.num_chunks; c++) {
-                device const ParChunkResult& cr = a.d_par_chunks[pd.chunk_base + c];
-                uint32_t cbase = s_chunk_base[c];
-                for (uint32_t i = 0u; i < cr.num_cases; i++) {
-                    SwitchCaseRec sc_rec = cr.cases[i];
-                    if (sc_rec.is_default) continue;
-                    uint32_t tgt = cbase + sc_rec.target_pos;
-                    if (!sc_rec.is_range) {
-                        if (is64) {
-                            dst[wp++] = IrOp{IR_MOV_RI64, RCX, 0u, 0u, 0u, uint64_t(sc_rec.val)};
-                            dst[wp++] = IrOp{IR_CMP_RR64, RAX, RCX, 0u, 0u, 0ull};
-                        } else {
-                            dst[wp++] = IrOp{IR_MOV_RI32, RCX, 0u, 0u, 0u, uint64_t(uint32_t(int32_t(sc_rec.val)))};
-                            dst[wp++] = IrOp{IR_CMP_RR32, RAX, RCX, 0u, 0u, 0ull};
+            if (s_jt_use != 0u) {
+                uint32_t def_tgt = (s_final_default_pos >= 0) ? uint32_t(s_final_default_pos) : s_suffix_base;
+                if (s_jt_min != 0ll) {
+                    dst[wp++] = IrOp{IR_SUB_RI64, RAX, 0u, 0u, 0u, uint64_t(int64_t(int32_t(s_jt_min)))};
+                }
+                dst[wp++] = IrOp{IR_CMP_RI64, RAX, 0u, 0u, 0u, uint64_t(s_jt_span)};
+                dst[wp++] = IrOp{IR_JCC, CC_AE, 0u, 0u, 0u, uint64_t(def_tgt)};
+                dst[wp++] = IrOp{IR_JT_BR, 0u, 0u, 0u, 0u, 0ull};
+                uint32_t jt_base = wp;
+                for (uint32_t k = 0u; k < s_jt_span; k++) {
+                    dst[wp++] = IrOp{IR_JMP, 1u, 0u, 0u, 0u, uint64_t(def_tgt)};
+                }
+                for (uint32_t c = 0u; c < pd.num_chunks; c++) {
+                    device const ParChunkResult& cr = a.d_par_chunks[pd.chunk_base + c];
+                    uint32_t cbase = s_chunk_base[c];
+                    for (uint32_t i = 0u; i < cr.num_cases; i++) {
+                        SwitchCaseRec sc_rec = cr.cases[i];
+                        if (sc_rec.is_default || sc_rec.is_range) continue;
+                        uint32_t idx = uint32_t(sc_rec.val - s_jt_min);
+                        if (idx < s_jt_span) {
+                            dst[jt_base + idx].imm = uint64_t(cbase + sc_rec.target_pos);
                         }
-                        dst[wp++] = IrOp{IR_JCC, CC_E, 0u, 0u, 0u, uint64_t(tgt)};
-                    } else {
-                        dst[wp++] = IrOp{IR_MOV_RI64, RCX, 0u, 0u, 0u, uint64_t(sc_rec.val)};
-                        dst[wp++] = IrOp{IR_CMP_RR64, RAX, RCX, 0u, 0u, 0ull};
-                        uint32_t j_skip = wp++;
-                        dst[wp++] = IrOp{IR_MOV_RI64, RCX, 0u, 0u, 0u, uint64_t(sc_rec.hi_val)};
-                        dst[wp++] = IrOp{IR_CMP_RR64, RAX, RCX, 0u, 0u, 0ull};
-                        dst[wp++] = IrOp{IR_JCC, CC_LE, 0u, 0u, 0u, uint64_t(tgt)};
-                        dst[j_skip] = IrOp{IR_JCC, CC_L, 0u, 0u, 0u, uint64_t(wp)};
                     }
                 }
-            }
-            if (s_final_default_pos >= 0) {
-                dst[wp++] = IrOp{IR_JMP, 0u, 0u, 0u, 0u, uint64_t(uint32_t(s_final_default_pos))};
+            } else {
+                for (uint32_t c = 0u; c < pd.num_chunks; c++) {
+                    device const ParChunkResult& cr = a.d_par_chunks[pd.chunk_base + c];
+                    uint32_t cbase = s_chunk_base[c];
+                    for (uint32_t i = 0u; i < cr.num_cases; i++) {
+                        SwitchCaseRec sc_rec = cr.cases[i];
+                        if (sc_rec.is_default) continue;
+                        uint32_t tgt = cbase + sc_rec.target_pos;
+                        if (!sc_rec.is_range) {
+                            bool fits_i32 = (sc_rec.val >= -2147483648ll && sc_rec.val <= 2147483647ll);
+                            if (fits_i32) {
+                                dst[wp++] = IrOp{is64 ? IR_CMP_RI64 : IR_CMP_RI32, RAX, 0u, 0u, 0u, uint64_t(int64_t(int32_t(sc_rec.val)))};
+                            } else if (is64) {
+                                dst[wp++] = IrOp{IR_MOV_RI64, RCX, 0u, 0u, 0u, uint64_t(sc_rec.val)};
+                                dst[wp++] = IrOp{IR_CMP_RR64, RAX, RCX, 0u, 0u, 0ull};
+                            } else {
+                                dst[wp++] = IrOp{IR_MOV_RI32, RCX, 0u, 0u, 0u, uint64_t(uint32_t(int32_t(sc_rec.val)))};
+                                dst[wp++] = IrOp{IR_CMP_RR32, RAX, RCX, 0u, 0u, 0ull};
+                            }
+                            dst[wp++] = IrOp{IR_JCC, CC_E, 0u, 0u, 0u, uint64_t(tgt)};
+                        } else {
+                            dst[wp++] = IrOp{IR_MOV_RI64, RCX, 0u, 0u, 0u, uint64_t(sc_rec.val)};
+                            dst[wp++] = IrOp{IR_CMP_RR64, RAX, RCX, 0u, 0u, 0ull};
+                            uint32_t j_skip = wp++;
+                            dst[wp++] = IrOp{IR_MOV_RI64, RCX, 0u, 0u, 0u, uint64_t(sc_rec.hi_val)};
+                            dst[wp++] = IrOp{IR_CMP_RR64, RAX, RCX, 0u, 0u, 0ull};
+                            dst[wp++] = IrOp{IR_JCC, CC_LE, 0u, 0u, 0u, uint64_t(tgt)};
+                            dst[j_skip] = IrOp{IR_JCC, CC_L, 0u, 0u, 0u, uint64_t(wp)};
+                        }
+                    }
+                }
+                if (s_final_default_pos >= 0) {
+                    dst[wp++] = IrOp{IR_JMP, 0u, 0u, 0u, 0u, uint64_t(uint32_t(s_final_default_pos))};
+                }
             }
         }
 
@@ -772,7 +835,7 @@ kernel void k_par_stitch(
             }
         }
 
-        a.d_meta[jid] = IrFuncMeta{s_final_ir_off, s_final_len, 0u, {0u, 0u, 0u}, 0};
+        a.d_meta[jid] = IrFuncMeta{s_final_ir_off, s_final_len, 0u, 0u, 0};
         a.d_jobs[jid].error_code = 0;
     }
 }

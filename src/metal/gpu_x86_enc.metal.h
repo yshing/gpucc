@@ -292,6 +292,25 @@ struct X64Asm {
         patch32(disp_at, (uint32_t)rel);
     }
     inline bool is_branch_unresolved(uint32_t) const { return false; }
+    inline void mark_last_no_promote() {}
+    inline void jt_br() {
+        // lea rcx, [rip + 9] ; lea rcx, [rcx + rax*4] ; add rcx, rax ; jmp rcx (16 bytes total)
+        emit8(0x48); emit8(0x8D); emit8(0x0D); emit32(9u);
+        emit8(0x48); emit8(0x8D); emit8(0x0C); emit8(0x81);
+        emit8(0x48); emit8(0x01); emit8(0xC1);
+        emit8(0xFF); emit8(0xE1);
+    }
+    inline uint32_t emit_jt_slot(uint32_t def_tgt) {
+        uint32_t d = jmp_rel32(0);
+        patch_branch(d, def_tgt);
+        return d;
+    }
+    inline void patch_jt_slot(uint32_t jt_base, uint32_t idx, uint32_t tgt) {
+        patch_branch(jt_base + idx * 5u, tgt);
+    }
+    inline uint32_t jt_end_pos(uint32_t jt_base, uint32_t span) const {
+        return (jt_base - 1u) + span * 5u;
+    }
     inline void call_sym(uint32_t sym_id) { emit8(0xE8); add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM); emit32(0u); }
     inline void call_r64(uint8_t r) { rex(false, 0u, 0u, r); emit8(0xFF); modrm(3u, 2u, r); }
 

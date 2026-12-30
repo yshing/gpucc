@@ -46,7 +46,7 @@ kernel void k_arch_d_arm64_parse_to_ir(
         uint32_t ir_off = atomicAdd(a.d_ir_bump, est_ir);
         if (ir_off + est_ir > a.ir_arena_cap) {
             fj.error_code = -99;
-            a.d_meta[jid] = IrFuncMeta{0u, 0u, 0u, {0u, 0u, 0u}, 0};
+            a.d_meta[jid] = IrFuncMeta{0u, 0u, 0u, 0u, 0};
             continue;
         }
 
@@ -67,7 +67,7 @@ kernel void k_arch_d_arm64_parse_to_ir(
         fm.ir_off = ir_off;
         fm.ir_len = fc.a.overflow ? 0u : fc.a.pos;
         fm.used_callee_mask = 0u;
-        fm.pad[0] = fm.pad[1] = fm.pad[2] = 0u;
+        fm.pad = 0u;
         fm.callee_save_base = 0;
         a.d_meta[jid] = fm;
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
@@ -127,7 +127,7 @@ kernel void k_arch_d_arm64_parse_skeletons(
         fm.ir_off = ir_off;
         fm.ir_len = fc.a.overflow ? 0u : fc.a.pos;
         fm.used_callee_mask = 0u;
-        fm.pad[0] = fm.pad[1] = fm.pad[2] = 0u;
+        fm.pad = 0u;
         fm.callee_save_base = 0;
         a.d_meta[jid] = fm;
     }
@@ -209,7 +209,7 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
         uint32_t ir_off = atomicAdd(a.d_ir_bump, est_ir);
         if (ir_off + est_ir > a.ir_arena_cap) {
             fj.error_code = -99;
-            a.d_meta[jid] = IrFuncMeta{0u, 0u, 0u, {0u, 0u, 0u}, 0};
+            a.d_meta[jid] = IrFuncMeta{0u, 0u, 0u, 0u, 0};
             continue;
         }
 
@@ -230,7 +230,7 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
         fm.ir_off = ir_off;
         fm.ir_len = fc.a.overflow ? 0u : fc.a.pos;
         fm.used_callee_mask = 0u;
-        fm.pad[0] = fm.pad[1] = fm.pad[2] = 0u;
+        fm.pad = 0u;
         fm.callee_save_base = 0;
         a.d_meta[jid] = fm;
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
@@ -265,7 +265,7 @@ kernel void k_arch_d_arm64_parse_fallback(
     uint32_t ir_off = atomicAdd(a.d_ir_bump, est_ir);
     if (ir_off + est_ir > a.ir_arena_cap) {
         fj.error_code = -99;
-        a.d_meta[jid] = IrFuncMeta{0u, 0u, 0u, {0u, 0u, 0u}, 0};
+        a.d_meta[jid] = IrFuncMeta{0u, 0u, 0u, 0u, 0};
         return;
     }
 
@@ -286,7 +286,7 @@ kernel void k_arch_d_arm64_parse_fallback(
     fm.ir_off = ir_off;
     fm.ir_len = fc.a.overflow ? 0u : fc.a.pos;
     fm.used_callee_mask = 0u;
-    fm.pad[0] = fm.pad[1] = fm.pad[2] = 0u;
+    fm.pad = 0u;
     fm.callee_save_base = 0;
     a.d_meta[jid] = fm;
     fj.error_code = fc.a.overflow ? -98 : fc.err_code;
@@ -317,7 +317,7 @@ kernel void k_arch_d_opt_regalloc(
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= a.num_jobs) break;
         uint32_t jid = a.d_sorted_job_idx ? a.d_sorted_job_idx[slot] : slot;
-        opt_regalloc_warp(jid, lane, ws, a.d_jobs, a.d_envs, a.d_ir_arena, a.d_meta);
+        opt_regalloc_warp<true>(jid, lane, ws, a.d_jobs, a.d_envs, a.d_ir_arena, a.d_meta);
     }
 }
 
