@@ -107,6 +107,8 @@ kernel void k_arch_c_func_codegen(
 
         FuncCompiler fc;
         fc.cur = make_cursor(a.d_ts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+        fc.wave_ts = a.d_ts;
+        fc.pch_ts  = nullptr;
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64Asm{a.d_code_arena + code_off, 0u, est_code, a.d_reloc_arena + rel_off, 0u, est_rel, false};
         fc.sc = my_sc;

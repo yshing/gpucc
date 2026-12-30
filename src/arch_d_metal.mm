@@ -505,6 +505,7 @@ struct ParFuncDesc {
 
 struct ParPlanArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_jobs;
     uint64_t d_sorted_job_idx;
     uint64_t d_par_funcs;
@@ -534,6 +535,7 @@ struct ParStitchArgs {
 
 struct ArchDParseSkelArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_envs;
     uint64_t d_jobs;
     uint64_t d_scratches;
@@ -547,6 +549,7 @@ struct ArchDParseSkelArgs {
 
 struct ArchDParseChunksRestArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_envs;
     uint64_t d_jobs;
     uint64_t d_sorted_job_idx;
@@ -581,6 +584,7 @@ struct ReachSeedArgs {
 
 struct ReachExpandArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_flat_raw;
     uint64_t d_envs;
     uint64_t d_sym_to_job;
@@ -633,6 +637,7 @@ struct PostIrPruneArgs {
 
 struct ClassifyInlinesArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_envs;
     uint64_t d_jobs;
     uint64_t d_bfs_queue;
@@ -643,6 +648,7 @@ struct ClassifyInlinesArgs {
 
 struct ArchDParseFallbackArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_envs;
     uint64_t d_jobs;
     uint64_t d_fallback_jids;
@@ -652,6 +658,28 @@ struct ArchDParseFallbackArgs {
     uint64_t d_meta;
     uint32_t n_fb;
     uint32_t ir_arena_cap;
+};
+
+struct TagPchEnvOffsetsArgs {
+    uint64_t d_pch_envs;
+    uint64_t d_pch_raw_jobs;
+    uint64_t d_pch_fcnt;
+    uint32_t num_pchs;
+    uint32_t pch_max_jobs;
+};
+
+struct ClonePchEnvsArgs {
+    uint64_t d_pch_envs;
+    uint64_t d_pch_raw_jobs;
+    uint64_t d_pch_fcnt;
+    uint64_t d_tu_pch_id;
+    uint64_t d_envs;
+    uint64_t d_raw_jobs;
+    uint64_t d_tu_func_counts;
+    uint32_t pch_max_jobs;
+    uint32_t max_jobs_per_tu;
+    uint32_t num_tus;
+    uint32_t _pad;
 };
 
 // Kernel argument structs (MUST match src/metal/arch_d.metal & gpu_decl_kernels.metal.h & gpu_elf.metal.h)
@@ -823,6 +851,7 @@ struct CompactFuncJobsArgs {
 
 struct ArchDParseToIrArgs {
     uint64_t d_ts;
+    uint64_t d_pch_ts;
     uint64_t d_envs;
     uint64_t d_jobs;
     uint64_t d_sorted_job_idx;
@@ -1006,21 +1035,453 @@ static inline double now_ms() {
 
 void gpu_arch_d_release_pool() {}
 
+static void run_decl_pipeline_metal(
+    const char* lib_name,
+    const TokenStreamSoA& ts,
+    void* d_ts,
+    TuDesc* d_tus,
+    void* d_envs,
+    void* d_raw_jobs,
+    void* d_fcnt,
+    uint32_t num_tus,
+    uint32_t max_jobs_per_tu,
+    void* d_all_hot_caches,
+    uint32_t sm_count,
+    bool decl_prof,
+    double& out_3a_ms, double& out_3bs_ms, double& out_3bf_ms, double& out_3bi_ms,
+    uint32_t& out_ndf, uint32_t& out_nds, uint32_t& out_ndi,
+    void*& out_decl_scratches)
+{
+    uint32_t max_def_funcs   = std::min(2097152u, std::max(65536u, std::max(ts.total_tokens / 8u, num_tus * 12288u)));
+    uint32_t max_def_structs = std::min(524288u,  std::max(32768u, num_tus * 2048u));
+    uint32_t max_def_inits   = std::min(131072u,  std::max(16384u, num_tus * 512u));
+    uint32_t slow_cap        = std::max(max_def_funcs, max_def_structs);
+    uint32_t decl_workers    = std::max(num_tus, 128u);
+    constexpr uint32_t STRUCT_FBUF_CAP = 512u;
+
+    void* d_decl_scratches = nullptr;
+    void* d_def_funcs      = nullptr;
+    void* d_def_structs    = nullptr;
+    void* d_def_inits      = nullptr;
+    void* d_slow_idx       = nullptr;
+    void* d_struct_fbufs   = nullptr;
+    void* d_decl_ctrl      = nullptr;
+    METAL_CHECK(metal_malloc(&d_decl_scratches, (size_t)decl_workers * sizeof(mtl_d::DeclScratch)));
+    METAL_CHECK(metal_malloc(&d_def_funcs,      (size_t)max_def_funcs * sizeof(mtl_d::DeferredFuncDecl)));
+    METAL_CHECK(metal_malloc(&d_def_structs,    (size_t)max_def_structs * sizeof(mtl_d::DeferredStructDef)));
+    METAL_CHECK(metal_malloc(&d_def_inits,      (size_t)max_def_inits * sizeof(mtl_d::DeferredGlobalInit)));
+    METAL_CHECK(metal_malloc(&d_slow_idx,       (size_t)slow_cap * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc(&d_struct_fbufs,   (size_t)128u * STRUCT_FBUF_CAP * sizeof(mtl_d::FieldRec)));
+    METAL_CHECK(metal_malloc(&d_decl_ctrl,      16u * sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_decl_ctrl, 0,    16u * sizeof(uint32_t)));
+
+    double t3a_0 = now_ms();
+    {
+        mtl_d::DeclPassArgs da{};
+        da.d_ts = (uint64_t)d_ts;
+        da.d_tus = (uint64_t)d_tus;
+        da.d_envs = (uint64_t)d_envs;
+        da.d_raw_jobs = (uint64_t)d_raw_jobs;
+        da.d_tu_func_counts = (uint64_t)d_fcnt;
+        da.d_decl_scratches = (uint64_t)d_decl_scratches;
+        da.d_def_funcs = (uint64_t)d_def_funcs;
+        da.d_def_func_cnt = (uint64_t)d_decl_ctrl + 0ull;
+        da.d_def_structs = (uint64_t)d_def_structs;
+        da.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
+        da.d_def_inits = (uint64_t)d_def_inits;
+        da.d_def_init_cnt = (uint64_t)d_decl_ctrl + 8ull;
+        da.num_tus = num_tus;
+        da.max_jobs_per_tu = max_jobs_per_tu;
+        da.max_def_funcs = max_def_funcs;
+        da.max_def_structs = max_def_structs;
+        da.max_def_inits = max_def_inits;
+        da._pad = 0u;
+        METAL_CHECK(metal_launch(lib_name, "k_decl_pass", num_tus, 1, da));
+    }
+    METAL_CHECK(metal_sync());
+    out_3a_ms = now_ms() - t3a_0;
+
+    uint32_t h_dctrl[16] = {};
+    METAL_CHECK(metal_memcpy(h_dctrl, d_decl_ctrl, sizeof(h_dctrl), metalMemcpyDeviceToHost));
+    if (h_dctrl[0] > max_def_funcs || h_dctrl[1] > max_def_structs || h_dctrl[2] > max_def_inits) {
+        fprintf(stderr, "[GPUCC WARN] Deferred decl overflow: funcs=%u/%u structs=%u/%u inits=%u/%u\n",
+                h_dctrl[0], max_def_funcs, h_dctrl[1], max_def_structs, h_dctrl[2], max_def_inits);
+    }
+    uint32_t n_def_funcs   = std::min(h_dctrl[0], max_def_funcs);
+    uint32_t n_def_structs = std::min(h_dctrl[1], max_def_structs);
+    uint32_t n_def_inits   = std::min(h_dctrl[2], max_def_inits);
+    uint32_t p3b_w = std::min(128u, std::max(32u, sm_count * 4u));
+
+    double tbs0 = now_ms();
+    if (n_def_structs > 0u) {
+        uint32_t s_chunks = std::max(1u, (n_def_structs + 31u) >> 5);
+        uint32_t s_grid = std::min(s_chunks, 256u);
+        mtl_d::DeclDeferredStructsFastArgs sfa{};
+        sfa.d_ts = (uint64_t)d_ts;
+        sfa.d_def_structs = (uint64_t)d_def_structs;
+        sfa.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
+        sfa.d_envs = (uint64_t)d_envs;
+        sfa.d_slow_structs = (uint64_t)d_slow_idx;
+        sfa.d_slow_cnt = (uint64_t)d_decl_ctrl + 12ull;
+        sfa.max_def_structs = max_def_structs;
+        METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_fast", s_grid, 32, sfa));
+        METAL_CHECK(metal_sync());
+
+        uint32_t n_slow_s = 0u;
+        METAL_CHECK(metal_memcpy(&n_slow_s, (uint8_t*)d_decl_ctrl + 12u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        n_slow_s = std::min(n_slow_s, max_def_structs);
+
+        uint32_t zero_u = 0u;
+        if (n_slow_s > 0u) {
+            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 16u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
+            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 20u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
+            mtl_d::DeclDeferredStructsSlowArgs ssa{};
+            ssa.d_ts = (uint64_t)d_ts;
+            ssa.d_def_structs = (uint64_t)d_def_structs;
+            ssa.d_slow_structs = (uint64_t)d_slow_idx;
+            ssa.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
+            ssa.d_next_struct = (uint64_t)d_decl_ctrl + 16ull;
+            ssa.d_unparsed_cnt = (uint64_t)d_decl_ctrl + 20ull;
+            ssa.d_envs = (uint64_t)d_envs;
+            ssa.d_decl_scratches = (uint64_t)d_decl_scratches;
+            ssa.d_fbufs = (uint64_t)d_struct_fbufs;
+            ssa.n_work = n_slow_s;
+            ssa.max_def_structs = max_def_structs;
+            ssa.scan_all = 0u;
+            ssa.fbuf_cap = STRUCT_FBUF_CAP;
+            METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_slow", std::min(p3b_w, n_slow_s), 1, ssa));
+            METAL_CHECK(metal_sync());
+        }
+
+        for (int outer = 0; outer < 4; outer++) {
+            uint32_t pending = 0u;
+            for (int pass = 0; pass < 16; pass++) {
+                METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 24u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
+                mtl_d::DeclDeferredStructsLayoutArgs la{};
+                la.d_def_structs = (uint64_t)d_def_structs;
+                la.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
+                la.d_pending_cnt = (uint64_t)d_decl_ctrl + 24ull;
+                la.d_envs = (uint64_t)d_envs;
+                la.max_def_structs = max_def_structs;
+                la.force_complete = (outer == 3 && pass == 15) ? 1u : 0u;
+                uint32_t lg = std::max(1u, (n_def_structs + 63u) / 64u);
+                METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_layout", std::min(lg, 256u), 64, la));
+                METAL_CHECK(metal_sync());
+                METAL_CHECK(metal_memcpy(&pending, (uint8_t*)d_decl_ctrl + 24u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+                if (pending == 0u) break;
+            }
+            uint32_t unparsed = 0u;
+            METAL_CHECK(metal_memcpy(&unparsed, (uint8_t*)d_decl_ctrl + 20u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+            if (unparsed == 0u) break;
+
+            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 16u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
+            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 20u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
+            mtl_d::DeclDeferredStructsSlowArgs ssa{};
+            ssa.d_ts = (uint64_t)d_ts;
+            ssa.d_def_structs = (uint64_t)d_def_structs;
+            ssa.d_slow_structs = (uint64_t)d_slow_idx;
+            ssa.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
+            ssa.d_next_struct = (uint64_t)d_decl_ctrl + 16ull;
+            ssa.d_unparsed_cnt = (uint64_t)d_decl_ctrl + 20ull;
+            ssa.d_envs = (uint64_t)d_envs;
+            ssa.d_decl_scratches = (uint64_t)d_decl_scratches;
+            ssa.d_fbufs = (uint64_t)d_struct_fbufs;
+            ssa.n_work = n_def_structs;
+            ssa.max_def_structs = max_def_structs;
+            ssa.scan_all = 1u;
+            ssa.fbuf_cap = STRUCT_FBUF_CAP;
+            METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_slow", std::min(p3b_w, n_def_structs), 1, ssa));
+            METAL_CHECK(metal_sync());
+        }
+    }
+    out_3bs_ms = now_ms() - tbs0;
+
+    double tbf0 = now_ms();
+    if (n_def_funcs > 0u) {
+        uint32_t f_chunks = std::max(1u, (n_def_funcs + 31u) >> 5);
+        uint32_t f_grid = std::min(f_chunks, 256u);
+        mtl_d::DeclDeferredFuncsFastArgs ffa{};
+        ffa.d_ts = (uint64_t)d_ts;
+        ffa.d_def_funcs = (uint64_t)d_def_funcs;
+        ffa.d_def_func_cnt = (uint64_t)d_decl_ctrl + 0ull;
+        ffa.d_envs = (uint64_t)d_envs;
+        ffa.d_raw_jobs = (uint64_t)d_raw_jobs;
+        ffa.d_slow_funcs = (uint64_t)d_slow_idx;
+        ffa.d_slow_cnt = (uint64_t)d_decl_ctrl + 28ull;
+        ffa.max_def_funcs = max_def_funcs;
+        ffa.max_jobs_per_tu = max_jobs_per_tu;
+        METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_funcs_fast", f_grid, 32, ffa));
+        METAL_CHECK(metal_sync());
+
+        uint32_t n_slow_f = 0u;
+        METAL_CHECK(metal_memcpy(&n_slow_f, (uint8_t*)d_decl_ctrl + 28u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        n_slow_f = std::min(n_slow_f, max_def_funcs);
+        if (n_slow_f > 0u) {
+            uint32_t zero_u = 0u;
+            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 32u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
+            mtl_d::DeclDeferredFuncsSlowArgs fsa{};
+            fsa.d_ts = (uint64_t)d_ts;
+            fsa.d_def_funcs = (uint64_t)d_def_funcs;
+            fsa.d_slow_funcs = (uint64_t)d_slow_idx;
+            fsa.d_next_func = (uint64_t)d_decl_ctrl + 32ull;
+            fsa.d_envs = (uint64_t)d_envs;
+            fsa.d_raw_jobs = (uint64_t)d_raw_jobs;
+            fsa.d_decl_scratches = (uint64_t)d_decl_scratches;
+            fsa.n_slow = n_slow_f;
+            fsa.max_def_funcs = max_def_funcs;
+            fsa.max_jobs_per_tu = max_jobs_per_tu;
+            METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_funcs_slow", std::min(p3b_w, n_slow_f), 1, fsa));
+            METAL_CHECK(metal_sync());
+        }
+    }
+    out_3bf_ms = now_ms() - tbf0;
+
+    double tbi0 = now_ms();
+    if (n_def_inits > 0u) {
+        mtl_d::DeclDeferredInitsArgs ia{};
+        ia.d_ts = (uint64_t)d_ts;
+        ia.d_def_inits = (uint64_t)d_def_inits;
+        ia.d_def_init_cnt = (uint64_t)d_decl_ctrl + 8ull;
+        ia.d_envs = (uint64_t)d_envs;
+        ia.max_def_inits = max_def_inits;
+        METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_inits", n_def_inits, 32, ia));
+        METAL_CHECK(metal_sync());
+    }
+    out_3bi_ms = now_ms() - tbi0;
+    out_ndf = n_def_funcs; out_nds = n_def_structs; out_ndi = n_def_inits;
+
+    if (decl_prof) {
+        fprintf(stderr, "[DECL-PROF] 3A=%.2fms 3B-S=%.2fms(%u) 3B-F=%.2fms(%u) 3B-I=%.2fms(%u)\n",
+                out_3a_ms, out_3bs_ms, n_def_structs, out_3bf_ms, n_def_funcs, out_3bi_ms, n_def_inits);
+    }
+
+    (void)d_all_hot_caches;
+    metal_free(d_def_funcs);
+    metal_free(d_def_structs);
+    metal_free(d_def_inits);
+    metal_free(d_slow_idx);
+    metal_free(d_struct_fbufs);
+    metal_free(d_decl_ctrl);
+    out_decl_scratches = d_decl_scratches;
+}
+
+void gpu_build_multi_pch(
+    const GpuVfs& vfs,
+    const std::vector<int32_t>& synth_pch_fids,
+    uint32_t compile_flags,
+    GpuPchContext& out_pch,
+    double& out_ms)
+{
+    out_ms = 0.0;
+    uint32_t K = (uint32_t)synth_pch_fids.size();
+    if (K == 0u) return;
+    auto t0 = now_ms();
+
+    bool is_arm64 = (compile_flags & CF_TARGET_ARM64_DARWIN) != 0u;
+    const char* lib_name = is_arm64 ? "arch_d_arm64" : "arch_d";
+    METAL_CHECK(metal_preload_library(lib_name));
+
+    std::vector<TuDesc> h_ptus(K);
+    for (uint32_t k = 0; k < K; k++) {
+        std::memset(&h_ptus[k], 0, sizeof(TuDesc));
+        h_ptus[k].tu_id = k;
+        h_ptus[k].vfs_file_id = synth_pch_fids[k];
+    }
+    TuDesc* d_ptus = nullptr;
+    METAL_CHECK(metal_malloc((void**)&d_ptus, sizeof(TuDesc) * K));
+    METAL_CHECK(metal_memcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, metalMemcpyHostToDevice));
+
+    double fe_ms = 0.0;
+    gpu_run_frontend_pchs(vfs, d_ptus, K, out_pch.pch_ts, fe_ms);
+
+    uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
+    bool small_pch = (avg_pch_toks < 60000u);
+    bool wide_pch  = (!small_pch && K >= 8u);
+    const uint32_t P_TYPES  = small_pch ? 8192u  : (wide_pch ? 32768u : 49152u);
+    const uint32_t P_FIELDS = small_pch ? 16384u : (wide_pch ? 65536u : 98304u);
+    const uint32_t P_PARAMS = small_pch ? 16384u : (wide_pch ? 65536u : 98304u);
+    const uint32_t P_SYMS   = small_pch ? 8192u  : (wide_pch ? 36864u : 49152u);
+    const uint32_t P_RODATA = small_pch ? (64u * 1024u) : (256u * 1024u);
+    const uint32_t P_DATA   = small_pch ? (64u * 1024u) : (256u * 1024u);
+    const uint32_t P_DRELOC = small_pch ? 2048u  : 8192u;
+    const uint32_t P_SYNTH  = small_pch ? (16u * 1024u) : (64u * 1024u);
+    const uint32_t P_ASMTXT = small_pch ? (16u * 1024u) : (64u * 1024u);
+    const uint32_t P_JOBS   = small_pch ? 4096u  : (wide_pch ? 20480u : 24576u);
+    const uint32_t P_CSECS  = 64u;
+    const uint32_t P_CDATA  = 4096u;
+
+    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+    size_t off_types   = 0;
+    size_t off_fields  = align256(off_types   + sizeof(mtl_d::TypeRec) * K * P_TYPES);
+    size_t off_params  = align256(off_fields  + sizeof(mtl_d::FieldRec) * K * P_FIELDS);
+    size_t off_rodata  = align256(off_params  + sizeof(mtl_d::FuncParamRec) * K * P_PARAMS);
+    size_t off_drelocs = align256(off_rodata  + (size_t)K * P_RODATA);
+    size_t off_synth   = align256(off_drelocs + sizeof(mtl_d::RelocRec) * K * P_DRELOC);
+    size_t off_csecs   = align256(off_synth   + (size_t)K * P_SYNTH);
+    size_t off_cdata   = align256(off_csecs   + sizeof(mtl_d::CustomSecRec) * K * P_CSECS);
+    size_t off_asmtxt  = align256(off_cdata   + sizeof(mtl_d::CustomDataItem) * K * P_CDATA);
+    size_t off_envs    = align256(off_asmtxt  + (size_t)K * P_ASMTXT);
+    size_t off_jobs    = align256(off_envs    + sizeof(mtl_d::TuEnv) * K);
+    size_t off_shash   = align256(off_jobs    + sizeof(FuncJob) * K * P_JOBS);
+    size_t off_thash   = align256(off_shash   + sizeof(int32_t) * K * mtl_d::TU_SYM_HASH_CAP);
+    size_t end_ff      = align256(off_thash   + sizeof(int32_t) * K * mtl_d::TU_SYM_HASH_CAP);
+    size_t off_data    = end_ff;
+    size_t off_syms    = align256(off_data    + (size_t)K * P_DATA);
+    size_t off_fcnt    = align256(off_syms    + sizeof(mtl_d::SymRec) * K * P_SYMS);
+    size_t total_slab  = align256(off_fcnt    + sizeof(uint32_t) * K);
+
+    uint8_t* d_slab = nullptr;
+    METAL_CHECK(metal_malloc((void**)&d_slab, total_slab));
+    out_pch.d_slab_types   = d_slab + off_types;
+    out_pch.d_slab_fields  = d_slab + off_fields;
+    out_pch.d_slab_params  = d_slab + off_params;
+    out_pch.d_slab_rodata  = d_slab + off_rodata;
+    out_pch.d_slab_drelocs = d_slab + off_drelocs;
+    out_pch.d_slab_synth   = d_slab + off_synth;
+    out_pch.d_slab_csecs   = d_slab + off_csecs;
+    out_pch.d_slab_cdata   = d_slab + off_cdata;
+    out_pch.d_slab_asmtxt  = d_slab + off_asmtxt;
+    out_pch.d_pch_envs     = d_slab + off_envs;
+    out_pch.d_pch_raw_jobs = d_slab + off_jobs;
+    out_pch.d_slab_shash   = d_slab + off_shash;
+    out_pch.d_slab_thash   = d_slab + off_thash;
+    out_pch.d_slab_data    = d_slab + off_data;
+    out_pch.d_slab_syms    = d_slab + off_syms;
+    out_pch.d_pch_fcnt     = (uint32_t*)(d_slab + off_fcnt);
+
+    METAL_CHECK(metal_memset(d_slab + off_shash, 0xFF, end_ff - off_shash));
+    METAL_CHECK(metal_memset(d_slab + off_data,  0x00, total_slab - off_data));
+    METAL_CHECK(metal_memset(out_pch.d_slab_csecs, 0x00, sizeof(mtl_d::CustomSecRec) * K * P_CSECS));
+    METAL_CHECK(metal_memset(out_pch.d_slab_cdata, 0x00, sizeof(mtl_d::CustomDataItem) * K * P_CDATA));
+
+    void* d_hot = nullptr;
+    METAL_CHECK(metal_malloc(&d_hot, (size_t)K * sizeof(mtl_d::DeclHotCache)));
+    METAL_CHECK(metal_memset(d_hot, 0x00, (size_t)K * sizeof(mtl_d::DeclHotCache)));
+
+    void* d_pch_ts = nullptr;
+    METAL_CHECK(metal_malloc(&d_pch_ts, sizeof(TokenStreamSoA)));
+    METAL_CHECK(metal_memcpy(d_pch_ts, &out_pch.pch_ts, sizeof(TokenStreamSoA), metalMemcpyHostToDevice));
+
+    std::vector<mtl_d::TuEnv> hp(K);
+    for (uint32_t k = 0; k < K; k++) {
+        mtl_d::TuEnv& e = hp[k];
+        std::memset(&e, 0, sizeof(e));
+        e.types           = (uint64_t)out_pch.d_slab_types   + (uint64_t)k * P_TYPES * sizeof(mtl_d::TypeRec);
+        e.max_types       = P_TYPES;
+        e.fields          = (uint64_t)out_pch.d_slab_fields  + (uint64_t)k * P_FIELDS * sizeof(mtl_d::FieldRec);
+        e.max_fields      = P_FIELDS;
+        e.params          = (uint64_t)out_pch.d_slab_params  + (uint64_t)k * P_PARAMS * sizeof(mtl_d::FuncParamRec);
+        e.max_params      = P_PARAMS;
+        e.syms            = (uint64_t)out_pch.d_slab_syms    + (uint64_t)k * P_SYMS * sizeof(mtl_d::SymRec);
+        e.max_syms        = P_SYMS;
+        e.sym_hash        = (uint64_t)out_pch.d_slab_shash   + (uint64_t)k * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t);
+        e.tag_hash        = (uint64_t)out_pch.d_slab_thash   + (uint64_t)k * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t);
+        e.rodata          = (uint64_t)out_pch.d_slab_rodata  + (uint64_t)k * P_RODATA;
+        e.rodata_cap      = P_RODATA;
+        e.data            = (uint64_t)out_pch.d_slab_data    + (uint64_t)k * P_DATA;
+        e.data_cap        = P_DATA;
+        e.data_relocs     = (uint64_t)out_pch.d_slab_drelocs + (uint64_t)k * P_DRELOC * sizeof(mtl_d::RelocRec);
+        e.max_data_relocs = P_DRELOC;
+        e.synth_names     = (uint64_t)out_pch.d_slab_synth   + (uint64_t)k * P_SYNTH;
+        e.synth_cap       = P_SYNTH;
+        e.custom_secs     = (uint64_t)out_pch.d_slab_csecs   + (uint64_t)k * P_CSECS * sizeof(mtl_d::CustomSecRec);
+        e.max_custom_secs = P_CSECS;
+        e.cdata_items     = (uint64_t)out_pch.d_slab_cdata   + (uint64_t)k * P_CDATA * sizeof(mtl_d::CustomDataItem);
+        e.max_cdata_items = P_CDATA;
+        e.asm_text        = (uint64_t)out_pch.d_slab_asmtxt  + (uint64_t)k * P_ASMTXT;
+        e.asm_text_cap    = P_ASMTXT;
+        e.hot_cache       = (uint64_t)d_hot                  + (uint64_t)k * sizeof(mtl_d::DeclHotCache);
+        e.single_threaded = 1u;
+        e.compile_flags   = compile_flags;
+        e.wave_src        = (uint64_t)out_pch.pch_ts.d_src;
+        e.pch_src         = (uint64_t)out_pch.pch_ts.d_src;
+    }
+    METAL_CHECK(metal_memcpy(out_pch.d_pch_envs, hp.data(), sizeof(mtl_d::TuEnv) * K, metalMemcpyHostToDevice));
+
+    uint32_t sm_count = (uint32_t)metal_dev_info_get().sm_count;
+    double m3a = 0.0, m3bs = 0.0, m3bf = 0.0, m3bi = 0.0;
+    uint32_t ndf = 0, nds = 0, ndi = 0;
+    void* d_dscr = nullptr;
+    run_decl_pipeline_metal(lib_name, out_pch.pch_ts, d_pch_ts, d_ptus, out_pch.d_pch_envs,
+                            out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS, d_hot,
+                            sm_count, (getenv("GPUCC_DECL_PROFILE") != nullptr),
+                            m3a, m3bs, m3bf, m3bi, ndf, nds, ndi, d_dscr);
+    metal_free(d_dscr);
+    metal_free(d_hot);
+    metal_free(d_pch_ts);
+
+    mtl_d::TagPchEnvOffsetsArgs ta{};
+    ta.d_pch_envs     = (uint64_t)out_pch.d_pch_envs;
+    ta.d_pch_raw_jobs = (uint64_t)out_pch.d_pch_raw_jobs;
+    ta.d_pch_fcnt     = (uint64_t)out_pch.d_pch_fcnt;
+    ta.num_pchs       = K;
+    ta.pch_max_jobs   = P_JOBS;
+    METAL_CHECK(metal_launch(lib_name, "k_tag_pch_env_offsets", K, 256, ta));
+    METAL_CHECK(metal_sync());
+
+    std::vector<mtl_d::TuEnv> hp_post(K);
+    METAL_CHECK(metal_memcpy(hp_post.data(), out_pch.d_pch_envs, sizeof(mtl_d::TuEnv) * K, metalMemcpyDeviceToHost));
+    uint32_t max_syms = 0u;
+    for (uint32_t k = 0; k < K; k++) {
+        if (hp_post[k].num_syms > max_syms) max_syms = hp_post[k].num_syms;
+    }
+    out_pch.h_pch_src.clear();
+    metal_free(d_ptus);
+
+    out_pch.num_pchs     = K;
+    out_pch.pch_max_jobs = P_JOBS;
+    out_pch.max_pch_syms = max_syms;
+    out_ms = now_ms() - t0;
+    if (getenv("GPUCC_TRACE")) {
+        fprintf(stderr, "[TRACE-PCH] Built %u PCHs in %.2fms (fe=%.2fms, decl=%.2fms, pch_toks=%u, pch_src=%.2fMB, max_syms=%u)\n",
+                K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.total_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
+        fflush(stderr);
+    }
+}
+
+void gpu_release_multi_pch(GpuPchContext& p) {
+    if (p.pch_ts.d_src) metal_free(p.pch_ts.d_src);
+    if (p.pch_ts.d_kind) {
+        metal_free(p.pch_ts.d_kind); metal_free(p.pch_ts.d_off); metal_free(p.pch_ts.d_len); metal_free(p.pch_ts.d_val);
+        metal_free(p.pch_ts.d_flags); metal_free(p.pch_ts.d_match); metal_free(p.pch_ts.d_depth); metal_free(p.pch_ts.d_line);
+    }
+    if (p.d_slab_types) metal_free(p.d_slab_types);
+    p.d_pch_envs = nullptr; p.d_pch_raw_jobs = nullptr; p.d_pch_fcnt = nullptr;
+    p.d_slab_types = nullptr; p.d_slab_fields = nullptr; p.d_slab_params = nullptr; p.d_slab_syms = nullptr;
+    p.d_slab_shash = nullptr; p.d_slab_thash = nullptr; p.d_slab_rodata = nullptr; p.d_slab_data = nullptr;
+    p.d_slab_drelocs = nullptr; p.d_slab_synth = nullptr; p.d_slab_csecs = nullptr; p.d_slab_cdata = nullptr;
+    p.d_slab_asmtxt = nullptr;
+    p.h_pch_src.clear();
+    p.pch_ts = {};
+    p.num_pchs = 0u;
+    p.pch_max_jobs = 0u;
+    p.max_pch_syms = 0u;
+}
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
     CompiledObjResult& out,
     uint32_t compile_flags,
-    const GpuPchContext* /*pch*/,
-    const int8_t* /*d_tu_pch_id*/)
+    const GpuPchContext* pch,
+    const int8_t* d_tu_pch_id)
 {
     bool is_arm64 = (compile_flags & CF_TARGET_ARM64_DARWIN) != 0u;
     const char* lib_name = is_arm64 ? "arch_d_arm64" : "arch_d";
     METAL_CHECK(metal_preload_library(lib_name));
 
+    bool use_pch = (pch != nullptr && pch->num_pchs > 0u && d_tu_pch_id != nullptr);
+    TokenStreamSoA pch_ts{};
+    void* d_pch_ts = nullptr;
+    if (use_pch) {
+        pch_ts = pch->pch_ts;
+        METAL_CHECK(metal_malloc(&d_pch_ts, sizeof(TokenStreamSoA)));
+        METAL_CHECK(metal_memcpy(d_pch_ts, &pch_ts, sizeof(TokenStreamSoA), metalMemcpyHostToDevice));
+    }
+
     uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1u);
-    bool heavy_tu = (avg_tok > 120000u) || (num_tus <= 8u && ts.total_tokens > 200000u) || ((compile_flags & CF_KERNEL_MODEL) != 0u);
+    bool heavy_tu = (avg_tok > 120000u) || (use_pch && pch->max_pch_syms > 6000u) || (num_tus <= 8u && ts.total_tokens > 200000u) || ((compile_flags & CF_KERNEL_MODEL) != 0u);
     bool single_giant = (num_tus <= 8u && ts.total_tokens > 200000u);
     const uint32_t MAX_TYPES_TU  = heavy_tu ? 65536u  : 16384u;
     const uint32_t MAX_FIELDS_TU = heavy_tu ? 131072u : 32768u;
@@ -1033,7 +1494,7 @@ void gpu_run_backend_arch_d(
     const uint32_t MAX_CSECS_TU   = 64u;
     const uint32_t MAX_CDATA_TU   = 4096u;
     const uint32_t MAX_ASM_TXT_TU = (heavy_tu || (compile_flags & CF_KERNEL_MODEL)) ? (512u * 1024u) : (128u * 1024u);
-    const uint32_t MAX_JOBS_TU    = heavy_tu ? 16384u : 8192u;
+    const uint32_t MAX_JOBS_TU    = heavy_tu ? 24576u : 8192u;
 
     void* d_all_types   = nullptr;
     void* d_all_fields  = nullptr;
@@ -1069,9 +1530,11 @@ void gpu_run_backend_arch_d(
     METAL_CHECK(metal_malloc(&d_envs,           (size_t)num_tus * sizeof(mtl_d::TuEnv)));
     METAL_CHECK(metal_malloc(&d_ts,             sizeof(TokenStreamSoA)));
 
-    METAL_CHECK(metal_memset(d_all_shash,      0xFF, (size_t)num_tus * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t)));
-    METAL_CHECK(metal_memset(d_all_thash,      0xFF, (size_t)num_tus * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t)));
-    METAL_CHECK(metal_memset(d_all_data,       0x00, (size_t)num_tus * MAX_DATA_TU));
+    if (!use_pch) {
+        METAL_CHECK(metal_memset(d_all_shash,  0xFF, (size_t)num_tus * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t)));
+        METAL_CHECK(metal_memset(d_all_thash,  0xFF, (size_t)num_tus * mtl_d::TU_SYM_HASH_CAP * sizeof(int32_t)));
+        METAL_CHECK(metal_memset(d_all_data,   0x00, (size_t)num_tus * MAX_DATA_TU));
+    }
     METAL_CHECK(metal_memset(d_all_csecs,      0x00, (size_t)num_tus * MAX_CSECS_TU * sizeof(mtl_d::CustomSecRec)));
     METAL_CHECK(metal_memset(d_all_cdata,      0x00, (size_t)num_tus * MAX_CDATA_TU * sizeof(mtl_d::CustomDataItem)));
     METAL_CHECK(metal_memset(d_all_hot_caches, 0x00, (size_t)num_tus * sizeof(mtl_d::DeclHotCache)));
@@ -1108,226 +1571,46 @@ void gpu_run_backend_arch_d(
         e.hot_cache       = (uint64_t)d_all_hot_caches + (uint64_t)t * sizeof(mtl_d::DeclHotCache);
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
+        e.wave_src        = (uint64_t)ts.d_src;
+        e.pch_src         = use_pch ? (uint64_t)pch_ts.d_src : 0ull;
     }
     METAL_CHECK(metal_memcpy(d_envs, h_envs.data(), sizeof(mtl_d::TuEnv) * num_tus, metalMemcpyHostToDevice));
 
-    uint32_t max_def_funcs   = std::min(2097152u, std::max(65536u, std::max(ts.total_tokens / 8u, num_tus * 12288u)));
-    uint32_t max_def_structs = std::min(524288u,  std::max(32768u, num_tus * 2048u));
-    uint32_t max_def_inits   = std::min(131072u,  std::max(16384u, num_tus * 512u));
-    uint32_t slow_cap        = std::max(max_def_funcs, max_def_structs);
-    uint32_t decl_workers    = std::max(num_tus, 128u);
-    constexpr uint32_t STRUCT_FBUF_CAP = 512u;
+    void* d_raw_jobs = nullptr;
+    void* d_fcnt     = nullptr;
+    void* d_foff     = nullptr;
+    METAL_CHECK(metal_malloc(&d_raw_jobs, (size_t)num_tus * MAX_JOBS_TU * sizeof(FuncJob)));
+    METAL_CHECK(metal_malloc(&d_fcnt,     (num_tus + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc(&d_foff,     (num_tus + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_fcnt, 0,   (num_tus + 1u) * sizeof(uint32_t)));
 
-    void* d_raw_jobs       = nullptr;
-    void* d_fcnt           = nullptr;
-    void* d_foff           = nullptr;
-    void* d_decl_scratches = nullptr;
-    void* d_def_funcs      = nullptr;
-    void* d_def_structs    = nullptr;
-    void* d_def_inits      = nullptr;
-    void* d_slow_idx       = nullptr;
-    void* d_struct_fbufs   = nullptr;
-    void* d_decl_ctrl      = nullptr;
-    METAL_CHECK(metal_malloc(&d_raw_jobs,       (size_t)num_tus * MAX_JOBS_TU * sizeof(FuncJob)));
-    METAL_CHECK(metal_malloc(&d_fcnt,           (num_tus + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc(&d_foff,           (num_tus + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc(&d_decl_scratches, (size_t)decl_workers * sizeof(mtl_d::DeclScratch)));
-    METAL_CHECK(metal_malloc(&d_def_funcs,      (size_t)max_def_funcs * sizeof(mtl_d::DeferredFuncDecl)));
-    METAL_CHECK(metal_malloc(&d_def_structs,    (size_t)max_def_structs * sizeof(mtl_d::DeferredStructDef)));
-    METAL_CHECK(metal_malloc(&d_def_inits,      (size_t)max_def_inits * sizeof(mtl_d::DeferredGlobalInit)));
-    METAL_CHECK(metal_malloc(&d_slow_idx,       (size_t)slow_cap * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc(&d_struct_fbufs,   (size_t)128u * STRUCT_FBUF_CAP * sizeof(mtl_d::FieldRec)));
-    METAL_CHECK(metal_malloc(&d_decl_ctrl,      16u * sizeof(uint32_t)));
-    METAL_CHECK(metal_memset(d_fcnt,      0,    (num_tus + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_memset(d_decl_ctrl, 0,    16u * sizeof(uint32_t)));
-
-    // D0: TU Declaration Pass (Phase 3A + Parallel Phase 3B!)
     double t0 = now_ms();
-    const bool decl_prof = (getenv("GPUCC_DECL_PROFILE") != nullptr);
-    double t3a_0 = t0, t3a_ms = 0.0, t3bs_ms = 0.0, t3bf_ms = 0.0, t3bi_ms = 0.0;
-    {
-        mtl_d::DeclPassArgs da{};
-        da.d_ts = (uint64_t)d_ts;
-        da.d_tus = (uint64_t)d_tus;
-        da.d_envs = (uint64_t)d_envs;
-        da.d_raw_jobs = (uint64_t)d_raw_jobs;
-        da.d_tu_func_counts = (uint64_t)d_fcnt;
-        da.d_decl_scratches = (uint64_t)d_decl_scratches;
-        da.d_def_funcs = (uint64_t)d_def_funcs;
-        da.d_def_func_cnt = (uint64_t)d_decl_ctrl + 0ull;
-        da.d_def_structs = (uint64_t)d_def_structs;
-        da.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
-        da.d_def_inits = (uint64_t)d_def_inits;
-        da.d_def_init_cnt = (uint64_t)d_decl_ctrl + 8ull;
-        da.num_tus = num_tus;
-        da.max_jobs_per_tu = MAX_JOBS_TU;
-        da.max_def_funcs = max_def_funcs;
-        da.max_def_structs = max_def_structs;
-        da.max_def_inits = max_def_inits;
-        da._pad = 0u;
-        METAL_CHECK(metal_launch(lib_name, "k_decl_pass", num_tus, 1, da));
+    if (use_pch) {
+        mtl_d::ClonePchEnvsArgs cpa{};
+        cpa.d_pch_envs       = (uint64_t)pch->d_pch_envs;
+        cpa.d_pch_raw_jobs   = (uint64_t)pch->d_pch_raw_jobs;
+        cpa.d_pch_fcnt       = (uint64_t)pch->d_pch_fcnt;
+        cpa.d_tu_pch_id      = (uint64_t)d_tu_pch_id;
+        cpa.d_envs           = (uint64_t)d_envs;
+        cpa.d_raw_jobs       = (uint64_t)d_raw_jobs;
+        cpa.d_tu_func_counts = (uint64_t)d_fcnt;
+        cpa.pch_max_jobs     = pch->pch_max_jobs;
+        cpa.max_jobs_per_tu  = MAX_JOBS_TU;
+        cpa.num_tus          = num_tus;
+        cpa._pad             = 0u;
+        METAL_CHECK(metal_launch(lib_name, "k_clone_pch_envs", num_tus, 256, cpa));
+        METAL_CHECK(metal_sync());
     }
-    METAL_CHECK(metal_sync());
-    t3a_ms = now_ms() - t3a_0;
-
-    uint32_t h_dctrl[16] = {};
-    METAL_CHECK(metal_memcpy(h_dctrl, d_decl_ctrl, sizeof(h_dctrl), metalMemcpyDeviceToHost));
-    if (h_dctrl[0] > max_def_funcs || h_dctrl[1] > max_def_structs || h_dctrl[2] > max_def_inits) {
-        fprintf(stderr, "[GPUCC WARN] Deferred decl overflow: funcs=%u/%u structs=%u/%u inits=%u/%u\n",
-                h_dctrl[0], max_def_funcs, h_dctrl[1], max_def_structs, h_dctrl[2], max_def_inits);
-    }
-    uint32_t n_def_funcs   = std::min(h_dctrl[0], max_def_funcs);
-    uint32_t n_def_structs = std::min(h_dctrl[1], max_def_structs);
-    uint32_t n_def_inits   = std::min(h_dctrl[2], max_def_inits);
 
     uint32_t sm_count = (uint32_t)metal_dev_info_get().sm_count;
-    uint32_t p3b_w = std::min(128u, std::max(32u, sm_count * 4u));
-
-    // Phase 3B-Struct: Parallel struct parsing + convergence layout
-    double tbs0 = now_ms();
-    if (n_def_structs > 0u) {
-        uint32_t s_chunks = std::max(1u, (n_def_structs + 31u) >> 5);
-        uint32_t s_grid = std::min(s_chunks, 256u);
-        mtl_d::DeclDeferredStructsFastArgs sfa{};
-        sfa.d_ts = (uint64_t)d_ts;
-        sfa.d_def_structs = (uint64_t)d_def_structs;
-        sfa.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
-        sfa.d_envs = (uint64_t)d_envs;
-        sfa.d_slow_structs = (uint64_t)d_slow_idx;
-        sfa.d_slow_cnt = (uint64_t)d_decl_ctrl + 12ull; // [3]
-        sfa.max_def_structs = max_def_structs;
-        METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_fast", s_grid, 32, sfa));
-        METAL_CHECK(metal_sync());
-
-        uint32_t n_slow_s = 0u;
-        METAL_CHECK(metal_memcpy(&n_slow_s, (uint8_t*)d_decl_ctrl + 12u, sizeof(uint32_t), metalMemcpyDeviceToHost));
-        n_slow_s = std::min(n_slow_s, max_def_structs);
-
-        uint32_t zero_u = 0u;
-        if (n_slow_s > 0u) {
-            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 16u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
-            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 20u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
-            mtl_d::DeclDeferredStructsSlowArgs ssa{};
-            ssa.d_ts = (uint64_t)d_ts;
-            ssa.d_def_structs = (uint64_t)d_def_structs;
-            ssa.d_slow_structs = (uint64_t)d_slow_idx;
-            ssa.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
-            ssa.d_next_struct = (uint64_t)d_decl_ctrl + 16ull; // [4]
-            ssa.d_unparsed_cnt = (uint64_t)d_decl_ctrl + 20ull; // [5]
-            ssa.d_envs = (uint64_t)d_envs;
-            ssa.d_decl_scratches = (uint64_t)d_decl_scratches;
-            ssa.d_fbufs = (uint64_t)d_struct_fbufs;
-            ssa.n_work = n_slow_s;
-            ssa.max_def_structs = max_def_structs;
-            ssa.scan_all = 0u;
-            ssa.fbuf_cap = STRUCT_FBUF_CAP;
-            METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_slow", std::min(p3b_w, n_slow_s), 1, ssa));
-            METAL_CHECK(metal_sync());
-        }
-
-        // Layout convergence loop (up to 4 outer rounds if unparsed structs wait on sizeof(other))
-        for (int outer = 0; outer < 4; outer++) {
-            uint32_t pending = 0u;
-            for (int pass = 0; pass < 16; pass++) {
-                METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 24u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
-                mtl_d::DeclDeferredStructsLayoutArgs la{};
-                la.d_def_structs = (uint64_t)d_def_structs;
-                la.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
-                la.d_pending_cnt = (uint64_t)d_decl_ctrl + 24ull; // [6]
-                la.d_envs = (uint64_t)d_envs;
-                la.max_def_structs = max_def_structs;
-                la.force_complete = (outer == 3 && pass == 15) ? 1u : 0u;
-                uint32_t lg = std::max(1u, (n_def_structs + 63u) / 64u);
-                METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_layout", std::min(lg, 256u), 64, la));
-                METAL_CHECK(metal_sync());
-                METAL_CHECK(metal_memcpy(&pending, (uint8_t*)d_decl_ctrl + 24u, sizeof(uint32_t), metalMemcpyDeviceToHost));
-                if (pending == 0u) break;
-            }
-            uint32_t unparsed = 0u;
-            METAL_CHECK(metal_memcpy(&unparsed, (uint8_t*)d_decl_ctrl + 20u, sizeof(uint32_t), metalMemcpyDeviceToHost));
-            if (unparsed == 0u) break;
-
-            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 16u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
-            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 20u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
-            mtl_d::DeclDeferredStructsSlowArgs ssa{};
-            ssa.d_ts = (uint64_t)d_ts;
-            ssa.d_def_structs = (uint64_t)d_def_structs;
-            ssa.d_slow_structs = (uint64_t)d_slow_idx;
-            ssa.d_def_struct_cnt = (uint64_t)d_decl_ctrl + 4ull;
-            ssa.d_next_struct = (uint64_t)d_decl_ctrl + 16ull;
-            ssa.d_unparsed_cnt = (uint64_t)d_decl_ctrl + 20ull;
-            ssa.d_envs = (uint64_t)d_envs;
-            ssa.d_decl_scratches = (uint64_t)d_decl_scratches;
-            ssa.d_fbufs = (uint64_t)d_struct_fbufs;
-            ssa.n_work = n_def_structs;
-            ssa.max_def_structs = max_def_structs;
-            ssa.scan_all = 1u;
-            ssa.fbuf_cap = STRUCT_FBUF_CAP;
-            METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_structs_slow", std::min(p3b_w, n_def_structs), 1, ssa));
-            METAL_CHECK(metal_sync());
-        }
-    }
-    t3bs_ms = now_ms() - tbs0;
-
-    // Phase 3B-Func: Parallel function signature parsing
-    double tbf0 = now_ms();
-    if (n_def_funcs > 0u) {
-        uint32_t f_chunks = std::max(1u, (n_def_funcs + 31u) >> 5);
-        uint32_t f_grid = std::min(f_chunks, 256u);
-        mtl_d::DeclDeferredFuncsFastArgs ffa{};
-        ffa.d_ts = (uint64_t)d_ts;
-        ffa.d_def_funcs = (uint64_t)d_def_funcs;
-        ffa.d_def_func_cnt = (uint64_t)d_decl_ctrl + 0ull;
-        ffa.d_envs = (uint64_t)d_envs;
-        ffa.d_raw_jobs = (uint64_t)d_raw_jobs;
-        ffa.d_slow_funcs = (uint64_t)d_slow_idx;
-        ffa.d_slow_cnt = (uint64_t)d_decl_ctrl + 28ull; // [7]
-        ffa.max_def_funcs = max_def_funcs;
-        ffa.max_jobs_per_tu = MAX_JOBS_TU;
-        METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_funcs_fast", f_grid, 32, ffa));
-        METAL_CHECK(metal_sync());
-
-        uint32_t n_slow_f = 0u;
-        METAL_CHECK(metal_memcpy(&n_slow_f, (uint8_t*)d_decl_ctrl + 28u, sizeof(uint32_t), metalMemcpyDeviceToHost));
-        n_slow_f = std::min(n_slow_f, max_def_funcs);
-        if (n_slow_f > 0u) {
-            uint32_t zero_u = 0u;
-            METAL_CHECK(metal_memcpy((uint8_t*)d_decl_ctrl + 32u, &zero_u, sizeof(uint32_t), metalMemcpyHostToDevice));
-            mtl_d::DeclDeferredFuncsSlowArgs fsa{};
-            fsa.d_ts = (uint64_t)d_ts;
-            fsa.d_def_funcs = (uint64_t)d_def_funcs;
-            fsa.d_slow_funcs = (uint64_t)d_slow_idx;
-            fsa.d_next_func = (uint64_t)d_decl_ctrl + 32ull; // [8]
-            fsa.d_envs = (uint64_t)d_envs;
-            fsa.d_raw_jobs = (uint64_t)d_raw_jobs;
-            fsa.d_decl_scratches = (uint64_t)d_decl_scratches;
-            fsa.n_slow = n_slow_f;
-            fsa.max_def_funcs = max_def_funcs;
-            fsa.max_jobs_per_tu = MAX_JOBS_TU;
-            METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_funcs_slow", std::min(p3b_w, n_slow_f), 1, fsa));
-            METAL_CHECK(metal_sync());
-        }
-    }
-    t3bf_ms = now_ms() - tbf0;
-
-    // Phase 3B-Init: Parallel SIMDgroup global initializer pass
-    double tbi0 = now_ms();
-    if (n_def_inits > 0u) {
-        mtl_d::DeclDeferredInitsArgs ia{};
-        ia.d_ts = (uint64_t)d_ts;
-        ia.d_def_inits = (uint64_t)d_def_inits;
-        ia.d_def_init_cnt = (uint64_t)d_decl_ctrl + 8ull;
-        ia.d_envs = (uint64_t)d_envs;
-        ia.max_def_inits = max_def_inits;
-        METAL_CHECK(metal_launch(lib_name, "k_decl_deferred_inits", n_def_inits, 32, ia));
-        METAL_CHECK(metal_sync());
-    }
-    t3bi_ms = now_ms() - tbi0;
-
-    if (decl_prof) {
-        fprintf(stderr, "[DECL-PROF] 3A=%.2fms 3B-S=%.2fms(%u) 3B-F=%.2fms(%u) 3B-I=%.2fms(%u)\n",
-                t3a_ms, t3bs_ms, n_def_structs, t3bf_ms, n_def_funcs, t3bi_ms, n_def_inits);
-    }
+    const bool decl_prof = (getenv("GPUCC_DECL_PROFILE") != nullptr);
+    double t3a_ms = 0.0, t3bs_ms = 0.0, t3bf_ms = 0.0, t3bi_ms = 0.0;
+    uint32_t n_def_funcs = 0, n_def_structs = 0, n_def_inits = 0;
+    void* d_decl_scratches = nullptr;
+    run_decl_pipeline_metal(lib_name, ts, d_ts, d_tus, d_envs, d_raw_jobs, d_fcnt, num_tus, MAX_JOBS_TU,
+                            d_all_hot_caches, sm_count, decl_prof,
+                            t3a_ms, t3bs_ms, t3bf_ms, t3bi_ms, n_def_funcs, n_def_structs, n_def_inits,
+                            d_decl_scratches);
 
     metal_exclusive_sum_u32((const uint32_t*)d_fcnt, (uint32_t*)d_foff, num_tus + 1u);
     uint32_t total_funcs = 0;
@@ -1336,12 +1619,6 @@ void gpu_run_backend_arch_d(
     prof.total_funcs = total_funcs;
 
     metal_free(d_all_hot_caches);
-    metal_free(d_def_funcs);
-    metal_free(d_def_structs);
-    metal_free(d_def_inits);
-    metal_free(d_slow_idx);
-    metal_free(d_struct_fbufs);
-    metal_free(d_decl_ctrl);
 
     void* d_jobs = nullptr;
     void* d_keys_in = nullptr;
@@ -1409,6 +1686,7 @@ void gpu_run_backend_arch_d(
             uint32_t fcnt = q_tail - q_head;
             mtl_d::ReachExpandArgs rea{};
             rea.d_ts = (uint64_t)d_ts;
+            rea.d_pch_ts = (uint64_t)d_pch_ts;
             rea.d_flat_raw = (uint64_t)d_jobs;
             rea.d_envs = (uint64_t)d_envs;
             rea.d_sym_to_job = (uint64_t)d_sym_to_job;
@@ -1427,6 +1705,7 @@ void gpu_run_backend_arch_d(
         if (q_tail > 0u) {
             mtl_d::ClassifyInlinesArgs cia{};
             cia.d_ts = (uint64_t)d_ts;
+            cia.d_pch_ts = (uint64_t)d_pch_ts;
             cia.d_envs = (uint64_t)d_envs;
             cia.d_jobs = (uint64_t)d_jobs;
             cia.d_bfs_queue = (uint64_t)d_bfs_queue;
@@ -1556,6 +1835,7 @@ void gpu_run_backend_arch_d(
         // D1a: Plan splits over largest functions
         mtl_d::ParPlanArgs pla{};
         pla.d_ts = (uint64_t)d_ts;
+        pla.d_pch_ts = (uint64_t)d_pch_ts;
         pla.d_jobs = (uint64_t)d_jobs;
         pla.d_sorted_job_idx = (uint64_t)d_vals_out;
         pla.d_par_funcs = (uint64_t)d_par_funcs;
@@ -1579,6 +1859,7 @@ void gpu_run_backend_arch_d(
             // D1b: Compile skeletons in parallel
             mtl_d::ArchDParseSkelArgs sa{};
             sa.d_ts = (uint64_t)d_ts;
+            sa.d_pch_ts = (uint64_t)d_pch_ts;
             sa.d_envs = (uint64_t)d_envs;
             sa.d_jobs = (uint64_t)d_jobs;
             sa.d_scratches = (uint64_t)d_scratches;
@@ -1594,6 +1875,7 @@ void gpu_run_backend_arch_d(
             // D1c: Steal parallel chunks first, then all remaining unsplit functions
             mtl_d::ArchDParseChunksRestArgs cra{};
             cra.d_ts = (uint64_t)d_ts;
+            cra.d_pch_ts = (uint64_t)d_pch_ts;
             cra.d_envs = (uint64_t)d_envs;
             cra.d_jobs = (uint64_t)d_jobs;
             cra.d_sorted_job_idx = (uint64_t)d_vals_out;
@@ -1637,6 +1919,7 @@ void gpu_run_backend_arch_d(
             if (n_fb > 0u) {
                 mtl_d::ArchDParseFallbackArgs fba{};
                 fba.d_ts = (uint64_t)d_ts;
+                fba.d_pch_ts = (uint64_t)d_pch_ts;
                 fba.d_envs = (uint64_t)d_envs;
                 fba.d_jobs = (uint64_t)d_jobs;
                 fba.d_fallback_jids = (uint64_t)d_fallback_jids;
@@ -1668,6 +1951,7 @@ void gpu_run_backend_arch_d(
     if (!ran_par && total_funcs > 0u) {
         mtl_d::ArchDParseToIrArgs pa{};
         pa.d_ts = (uint64_t)d_ts;
+        pa.d_pch_ts = (uint64_t)d_pch_ts;
         pa.d_envs = (uint64_t)d_envs;
         pa.d_jobs = (uint64_t)d_jobs;
         pa.d_sorted_job_idx = (uint64_t)d_vals_out;
@@ -2011,6 +2295,17 @@ void gpu_run_backend_arch_d(
             if (ts.src_size > 0u) {
                 METAL_CHECK(metal_memcpy(h_src.data(), ts.d_src, ts.src_size, metalMemcpyDeviceToHost));
             }
+            std::vector<char> h_pch_src_local;
+            const std::vector<char>* h_pch_src_ptr = nullptr;
+            if (use_pch && pch_ts.src_size > 0u) {
+                if (!pch->h_pch_src.empty()) {
+                    h_pch_src_ptr = &pch->h_pch_src;
+                } else {
+                    h_pch_src_local.resize(pch_ts.src_size);
+                    METAL_CHECK(metal_memcpy(h_pch_src_local.data(), pch_ts.d_src, pch_ts.src_size, metalMemcpyDeviceToHost));
+                    h_pch_src_ptr = &h_pch_src_local;
+                }
+            }
 
             host_asm::MiniGasWavePack pack;
             auto push_str = [&](const char* p, uint32_t l) -> uint32_t {
@@ -2024,8 +2319,11 @@ void gpu_run_backend_arch_d(
                 uint32_t off = (s.asm_name_len > 0u) ? s.asm_name_off : s.name_off;
                 uint32_t len = (s.asm_name_len > 0u) ? s.asm_name_len : s.name_len;
                 if (off & 0x80000000u) {
-                    uint32_t so = off & 0x7FFFFFFFu;
+                    uint32_t so = off & 0x3FFFFFFFu;
                     if (so + len <= synth.size()) { out_p = synth.data() + so; out_l = len; return; }
+                } else if (off & 0x40000000u) {
+                    uint32_t so = off & 0x3FFFFFFFu;
+                    if (h_pch_src_ptr && so + len <= h_pch_src_ptr->size()) { out_p = h_pch_src_ptr->data() + so; out_l = len; return; }
                 } else {
                     if (off + len <= h_src.size()) { out_p = h_src.data() + off; out_l = len; return; }
                 }
@@ -2033,8 +2331,11 @@ void gpu_run_backend_arch_d(
             };
             auto get_tu_ptr = [&](const std::vector<char>& synth, uint32_t off, uint32_t len, const char*& out_p) -> bool {
                 if (off & 0x80000000u) {
-                    uint32_t so = off & 0x7FFFFFFFu;
+                    uint32_t so = off & 0x3FFFFFFFu;
                     if (so + len <= synth.size()) { out_p = synth.data() + so; return true; }
+                } else if (off & 0x40000000u) {
+                    uint32_t so = off & 0x3FFFFFFFu;
+                    if (h_pch_src_ptr && so + len <= h_pch_src_ptr->size()) { out_p = h_pch_src_ptr->data() + so; return true; }
                 } else {
                     if (off + len <= h_src.size()) { out_p = h_src.data() + off; return true; }
                 }
@@ -2297,6 +2598,6 @@ void gpu_run_backend_arch_d(
     metal_free(d_all_syms); metal_free(d_all_shash); metal_free(d_all_thash);
     metal_free(d_all_rodata); metal_free(d_all_data); metal_free(d_all_drelocs); metal_free(d_all_synth);
     metal_free(d_all_csecs); metal_free(d_all_cdata); metal_free(d_all_asm_txt);
-    metal_free(d_envs); metal_free(d_ts); metal_free(d_jobs);
+    metal_free(d_envs); metal_free(d_ts); if (d_pch_ts) metal_free(d_pch_ts); metal_free(d_jobs);
     metal_free(d_code_arena); metal_free(d_reloc_arena); metal_free(d_bumps);
 }

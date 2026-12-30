@@ -16,6 +16,7 @@ using FuncCompilerIrArm64 = FuncCompilerT<X64IrRec, true>;
 
 struct ArchDParseToIrArgs {
     device const TokenStreamSoA* d_ts;
+    device const TokenStreamSoA* d_pch_ts;
     device TuEnv*          d_envs;
     device FuncJob*        d_jobs;
     device const uint32_t* d_sorted_job_idx;
@@ -51,7 +52,11 @@ kernel void k_arch_d_arm64_parse_to_ir(
         }
 
         FuncCompilerIrArm64 fc;
-        fc.cur = make_cursor(a.d_ts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+        device const TokenStreamSoA* pch_p = (a.d_pch_ts && a.d_pch_ts->d_src) ? a.d_pch_ts : nullptr;
+        device const TokenStreamSoA* fts = ((fj.func_flags & 256u) != 0u && pch_p) ? pch_p : a.d_ts;
+        fc.cur = make_cursor(fts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+        fc.wave_ts = a.d_ts;
+        fc.pch_ts  = pch_p;
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
@@ -76,6 +81,7 @@ kernel void k_arch_d_arm64_parse_to_ir(
 
 struct ArchDParseSkelArgs {
     device const TokenStreamSoA* d_ts;
+    device const TokenStreamSoA* d_pch_ts;
     device TuEnv*                d_envs;
     device FuncJob*              d_jobs;
     device FuncScratch*          d_scratches;
@@ -108,7 +114,11 @@ kernel void k_arch_d_arm64_parse_skeletons(
     }
 
     FuncCompilerIrArm64 fc;
-    fc.cur = make_cursor(a.d_ts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+    device const TokenStreamSoA* pch_p = (a.d_pch_ts && a.d_pch_ts->d_src) ? a.d_pch_ts : nullptr;
+    device const TokenStreamSoA* fts = ((fj.func_flags & 256u) != 0u && pch_p) ? pch_p : a.d_ts;
+    fc.cur = make_cursor(fts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+    fc.wave_ts = a.d_ts;
+    fc.pch_ts  = pch_p;
     fc.env = &a.d_envs[fj.tu_id];
     fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
     fc.sc = my_sc;
@@ -136,6 +146,7 @@ kernel void k_arch_d_arm64_parse_skeletons(
 
 struct ArchDParseChunksRestArgs {
     device const TokenStreamSoA* d_ts;
+    device const TokenStreamSoA* d_pch_ts;
     device TuEnv*                d_envs;
     device FuncJob*              d_jobs;
     device const uint32_t*       d_sorted_job_idx;
@@ -186,7 +197,11 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
         cr.ir_off = ir_off;
 
         FuncCompilerIrArm64 fc;
-        fc.cur = make_cursor(a.d_ts, cr.tok_start, cr.tok_end, &my_sc->dscr);
+        device const TokenStreamSoA* pch_p = (a.d_pch_ts && a.d_pch_ts->d_src) ? a.d_pch_ts : nullptr;
+        device const TokenStreamSoA* fts = ((fj.func_flags & 256u) != 0u && pch_p) ? pch_p : a.d_ts;
+        fc.cur = make_cursor(fts, cr.tok_start, cr.tok_end, &my_sc->dscr);
+        fc.wave_ts = a.d_ts;
+        fc.pch_ts  = pch_p;
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
@@ -214,7 +229,11 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
         }
 
         FuncCompilerIrArm64 fc;
-        fc.cur = make_cursor(a.d_ts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+        device const TokenStreamSoA* pch_p = (a.d_pch_ts && a.d_pch_ts->d_src) ? a.d_pch_ts : nullptr;
+        device const TokenStreamSoA* fts = ((fj.func_flags & 256u) != 0u && pch_p) ? pch_p : a.d_ts;
+        fc.cur = make_cursor(fts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+        fc.wave_ts = a.d_ts;
+        fc.pch_ts  = pch_p;
         fc.env = &a.d_envs[fj.tu_id];
         fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
         fc.sc = my_sc;
@@ -239,6 +258,7 @@ kernel void k_arch_d_arm64_parse_chunks_and_rest(
 
 struct ArchDParseFallbackArgs {
     device const TokenStreamSoA* d_ts;
+    device const TokenStreamSoA* d_pch_ts;
     device TuEnv*                d_envs;
     device FuncJob*              d_jobs;
     device const uint32_t*       d_fallback_jids;
@@ -270,7 +290,11 @@ kernel void k_arch_d_arm64_parse_fallback(
     }
 
     FuncCompilerIrArm64 fc;
-    fc.cur = make_cursor(a.d_ts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+    device const TokenStreamSoA* pch_p = (a.d_pch_ts && a.d_pch_ts->d_src) ? a.d_pch_ts : nullptr;
+    device const TokenStreamSoA* fts = ((fj.func_flags & 256u) != 0u && pch_p) ? pch_p : a.d_ts;
+    fc.cur = make_cursor(fts, fj.body_start, fj.body_end + 1u, &my_sc->dscr);
+    fc.wave_ts = a.d_ts;
+    fc.pch_ts  = pch_p;
     fc.env = &a.d_envs[fj.tu_id];
     fc.a = X64IrRec{a.d_ir_arena + ir_off, 0u, est_ir, 0u, false, 0u, false};
     fc.sc = my_sc;

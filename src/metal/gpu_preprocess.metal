@@ -3658,6 +3658,8 @@ struct PpPass1Args {
     device const uint32_t*     d_num_defs;
     device const uint32_t*     d_predef_ids;
     device const uint32_t*     d_num_predefs;
+    device const PpTuMem*      d_pch_tumems;
+    device const int8_t*       d_tu_pch_id;
     uint32_t                   num_tus;
     uint32_t                   max_defs;
 };
@@ -3672,6 +3674,51 @@ kernel void k_pp_tu_skeleton(
 
     if (tu >= a.num_tus) return;
     device PpTuMem& tm = a.d_tumems[tu];
+
+    int8_t pid = (a.d_tu_pch_id != nullptr && a.d_pch_tumems != nullptr) ? a.d_tu_pch_id[tu] : int8_t(-1);
+    if (pid >= 0) {
+        device const PpTuMem& psrc = a.d_pch_tumems[(uint32_t)pid];
+        for (uint32_t i = tid; i < PP_HASH_CAP; i += 128u) {
+            uint16_t hv = psrc.hash_head[i];
+            s_hash_head[i] = hv;
+            tm.hash_head[i] = hv;
+        }
+        for (uint32_t i = tid; i < PP_BLOOM_WORDS; i += 128u) {
+            uint32_t bv = psrc.bloom[i];
+            s_bloom[i] = bv;
+            tm.bloom[i] = bv;
+        }
+        uint32_t cow = (psrc.once_words < tm.once_words) ? psrc.once_words : tm.once_words;
+        for (uint32_t i = tid; i < cow; i += 128u) tm.once_bits[i] = psrc.once_bits[i];
+        for (uint32_t i = cow + tid; i < tm.once_words; i += 128u) tm.once_bits[i] = 0u;
+        uint32_t cnv = (psrc.num_vers < tm.max_vers) ? psrc.num_vers : tm.max_vers;
+        for (uint32_t i = tid; i < cnv; i += 128u) tm.vers[i] = psrc.vers[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid != 0u) return;
+
+        device PpWorkerScratch& ws = a.d_ws[tu];
+        tm.num_vers = cnv;
+        tm.gap_pos = 0u;
+        tm.num_chunks = 0u;
+        tm.epoch = psrc.epoch;
+        tm.counter = 0u;
+        tm.err_code = 0;
+
+        uint32_t nd = *a.d_num_defs;
+        if (nd > a.max_defs) nd = a.max_defs;
+        PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
+
+        GpuVfs local_vfs = a.vfs;
+        int32_t cfid = a.d_tus[tu].vfs_file_id;
+        if (cfid >= 0 && (uint32_t)cfid < local_vfs.num_files) {
+            pp_process_file_stream(tm, pool, s_bloom, s_hash_head, local_vfs, a.d_dirs, a.d_file_index, tu, cfid, ws);
+        } else {
+            tm.err_code = 1;
+        }
+        if (tm.err_code != 0) a.d_tus[tu].error_code = tm.err_code;
+        return;
+    }
 
     for (uint32_t i = tid; i < PP_HASH_CAP; i += 128u) {
         s_hash_head[i] = PP_HASH_EMPTY;
@@ -3719,6 +3766,36 @@ kernel void k_pp_tu_skeleton(
     }
 
     if (tm.err_code != 0) a.d_tus[tu].error_code = tm.err_code;
+}
+
+struct PpSavePchArgs {
+    device const PpTuMem* d_src_tumems;
+    device PpTuMem*       d_pch_tumems;
+    uint32_t              num_pchs;
+    uint32_t              _pad;
+};
+
+kernel void k_pp_save_pch_tumems(
+    constant PpSavePchArgs& a [[buffer(0)]],
+    uint k [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (k >= a.num_pchs) return;
+    device const PpTuMem& src = a.d_src_tumems[k];
+    device PpTuMem& dst = a.d_pch_tumems[k];
+
+    for (uint32_t i = tid; i < PP_HASH_CAP; i += 128u) dst.hash_head[i] = src.hash_head[i];
+    for (uint32_t i = tid; i < PP_BLOOM_WORDS; i += 128u) dst.bloom[i] = src.bloom[i];
+    uint32_t cow = (src.once_words < dst.once_words) ? src.once_words : dst.once_words;
+    for (uint32_t i = tid; i < cow; i += 128u) dst.once_bits[i] = src.once_bits[i];
+    for (uint32_t i = cow + tid; i < dst.once_words; i += 128u) dst.once_bits[i] = 0u;
+    uint32_t cnv = (src.num_vers < dst.max_vers) ? src.num_vers : dst.max_vers;
+    for (uint32_t i = tid; i < cnv; i += 128u) dst.vers[i] = src.vers[i];
+    if (tid == 0u) {
+        dst.num_vers = cnv;
+        dst.epoch    = src.epoch;
+        dst.err_code = src.err_code;
+    }
 }
 
 // ============================================================

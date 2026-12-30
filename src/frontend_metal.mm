@@ -341,9 +341,281 @@ struct PpPass1Args {
     const uint32_t*     d_num_defs;
     const uint32_t*     d_predef_ids;
     const uint32_t*     d_num_predefs;
+    const PpTuMem*      d_pch_tumems;
+    const int8_t*       d_tu_pch_id;
     uint32_t            num_tus;
     uint32_t            max_defs;
 };
+
+struct PpSavePchArgs {
+    const PpTuMem* d_src_tumems;
+    PpTuMem*       d_pch_tumems;
+    uint32_t       num_pchs;
+    uint32_t       _pad;
+};
+
+struct MetalPpCache {
+    bool          pass0_valid    = false;
+    const char*   vfs_data_ptr   = nullptr;
+    uint32_t      vfs_data_size  = 0u;
+    uint32_t      vfs_num_files  = 0u;
+    uint32_t      total_raw_dirs = 0u;
+    uint32_t      total_dirs     = 0u;
+    uint32_t      max_defs       = 0u;
+    VfsDirEntry*  d_dirs         = nullptr;
+    VfsFileIndex* d_file_index   = nullptr;
+    VfsMacroDef*  d_defs         = nullptr;
+    PpParamSpan*  d_vparams      = nullptr;
+    char*         d_vmd_text     = nullptr;
+    uint32_t*     d_predef_ids   = nullptr;
+    uint32_t*     d_pool_cnt     = nullptr;
+    uint8_t*      d_v_st         = nullptr;
+
+    uint32_t      num_pch_states = 0u;
+    uint32_t      pch_once_words = 0u;
+    uint32_t      pch_max_vers   = 0u;
+    PpMacroVer*   d_pch_vers     = nullptr;
+    uint16_t*     d_pch_hash     = nullptr;
+    uint32_t*     d_pch_bloom    = nullptr;
+    uint32_t*     d_pch_once     = nullptr;
+    PpTuMem*      d_pch_tumems   = nullptr;
+
+    void clear_pchs() {
+        if (d_pch_vers)   { metal_free(d_pch_vers);   d_pch_vers   = nullptr; }
+        if (d_pch_hash)   { metal_free(d_pch_hash);   d_pch_hash   = nullptr; }
+        if (d_pch_bloom)  { metal_free(d_pch_bloom);  d_pch_bloom  = nullptr; }
+        if (d_pch_once)   { metal_free(d_pch_once);   d_pch_once   = nullptr; }
+        if (d_pch_tumems) { metal_free(d_pch_tumems); d_pch_tumems = nullptr; }
+        num_pch_states = 0u;
+        pch_once_words = 0u;
+        pch_max_vers   = 0u;
+    }
+
+    void invalidate() {
+        clear_pchs();
+        if (d_dirs)       { metal_free(d_dirs);       d_dirs       = nullptr; }
+        if (d_file_index) { metal_free(d_file_index); d_file_index = nullptr; }
+        if (d_defs)       { metal_free(d_defs);       d_defs       = nullptr; }
+        if (d_vparams)    { metal_free(d_vparams);    d_vparams    = nullptr; }
+        if (d_vmd_text)   { metal_free(d_vmd_text);   d_vmd_text   = nullptr; }
+        if (d_predef_ids) { metal_free(d_predef_ids); d_predef_ids = nullptr; }
+        if (d_pool_cnt)   { metal_free(d_pool_cnt);   d_pool_cnt   = nullptr; }
+        if (d_v_st)       { metal_free(d_v_st);       d_v_st       = nullptr; }
+        pass0_valid    = false;
+        vfs_data_ptr   = nullptr;
+        vfs_data_size  = 0u;
+        vfs_num_files  = 0u;
+        total_raw_dirs = 0u;
+        total_dirs     = 0u;
+        max_defs       = 0u;
+    }
+};
+
+static MetalPpCache g_pp_cache;
+
+static void ensure_metal_pp_pass0(const GpuVfs& vfs, double& p0_ms) {
+    if (g_pp_cache.pass0_valid &&
+        g_pp_cache.vfs_data_ptr  == vfs.d_data &&
+        g_pp_cache.vfs_data_size == vfs.data_size &&
+        g_pp_cache.vfs_num_files == vfs.num_files) {
+        p0_ms = 0.0;
+        return;
+    }
+    g_pp_cache.invalidate();
+
+    const uint32_t vfs_n = vfs.data_size;
+    const uint32_t vfs_chunks = std::max(1u, (vfs_n + VFS_DFA_CHUNK - 1u) / VFS_DFA_CHUNK);
+    const uint32_t vfs_bgrid = (vfs_chunks + 63u) / 64u;
+
+    uint64_t* d_v_trans   = nullptr;
+    uint64_t* d_v_dfapre  = nullptr;
+    uint32_t* d_v_nl      = nullptr;
+    uint32_t* d_v_nlpre   = nullptr;
+    uint32_t* d_v_dcnt    = nullptr;
+    uint32_t* d_v_doff    = nullptr;
+    uint8_t*  d_v_st      = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_v_trans,  (size_t)vfs_chunks * sizeof(uint64_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_dfapre, (size_t)vfs_chunks * sizeof(uint64_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_nl,     (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_nlpre,  (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_dcnt,   (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_doff,   (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_st,     (size_t)vfs_chunks));
+    METAL_CHECK(metal_memset(d_v_nl + vfs_chunks, 0, sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_v_dcnt + vfs_chunks, 0, sizeof(uint32_t)));
+
+    double tp0 = now_ms();
+    VfsDfaReduceArgs vda{vfs.d_data, d_v_trans, d_v_nl, vfs_n, vfs_chunks};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dfa_reduce", vfs_bgrid, 64u, vda));
+    metal_exclusive_scan_dfa(d_v_trans, d_v_dfapre, vfs_chunks);
+    metal_exclusive_sum_u32(d_v_nl, d_v_nlpre, vfs_chunks + 1u);
+
+    VfsDirCountArgs vca{vfs.d_data, d_v_dfapre, d_v_dcnt, d_v_st, vfs_n, vfs_chunks};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dir_count", vfs_bgrid, 64u, vca));
+    metal_exclusive_sum_u32(d_v_dcnt, d_v_doff, vfs_chunks + 1u);
+
+    uint32_t total_raw_dirs = 0u;
+    METAL_CHECK(metal_memcpy(&total_raw_dirs, d_v_doff + vfs_chunks, sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+    VfsDirEntry* d_raw_dirs = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_raw_dirs, (size_t)std::max(1u, total_raw_dirs) * sizeof(VfsDirEntry)));
+    if (total_raw_dirs > 0u) {
+        uint32_t egrid = (vfs_chunks + 127u) / 128u;
+        VfsDirEmitArgs vea{vfs.d_data, d_v_nlpre, d_v_st, d_v_dcnt, d_v_doff, d_raw_dirs, vfs_n, vfs_chunks};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dir_emit", egrid, 128u, vea));
+    }
+
+    const uint32_t nfiles = std::max(1u, vfs.num_files);
+    uint32_t* d_f_raw_lo  = nullptr;
+    uint32_t* d_f_dir_cnt = nullptr;
+    uint32_t* d_f_dir_off = nullptr;
+    uint32_t* d_f_base_nl = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_f_raw_lo,  (size_t)nfiles * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_f_dir_cnt, (size_t)(nfiles + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_f_dir_off, (size_t)(nfiles + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_f_base_nl, (size_t)nfiles * sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_f_dir_cnt + vfs.num_files, 0, sizeof(uint32_t)));
+
+    if (vfs.num_files > 0u) {
+        uint32_t fgrid = (vfs.num_files + 63u) / 64u;
+        VfsBuildFileIndexArgs bia{vfs.d_data, vfs.d_files, d_v_nlpre, d_raw_dirs, d_f_raw_lo, d_f_dir_cnt, d_f_base_nl, vfs.num_files, total_raw_dirs};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_build_file_index", fgrid, 64u, bia));
+    }
+    metal_exclusive_sum_u32(d_f_dir_cnt, d_f_dir_off, vfs.num_files + 1u);
+
+    uint32_t total_dirs = 0u;
+    METAL_CHECK(metal_memcpy(&total_dirs, d_f_dir_off + vfs.num_files, sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+    VfsDirEntry*  d_dirs          = nullptr;
+    uint32_t*     d_dir_gap_start = nullptr;
+    int32_t*      d_dir_fid       = nullptr;
+    VfsFileIndex* d_file_index    = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_dirs,          (size_t)std::max(1u, total_dirs) * sizeof(VfsDirEntry)));
+    METAL_CHECK(metal_malloc_typed(&d_dir_gap_start, (size_t)std::max(1u, total_dirs) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_dir_fid,       (size_t)std::max(1u, total_dirs) * sizeof(int32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_file_index,    (size_t)nfiles * sizeof(VfsFileIndex)));
+
+    const uint32_t MAX_DEFS     = std::max(65536u, total_dirs + 4096u);
+    const uint32_t MAX_VPARAMS  = 65536u;
+    const uint32_t MAX_VMD_TEXT = std::max(8u * 1024u * 1024u, vfs.data_size + 2u * 1024u * 1024u);
+    VfsMacroDef* d_defs       = nullptr;
+    PpParamSpan* d_vparams    = nullptr;
+    char*        d_vmd_text   = nullptr;
+    uint32_t*    d_gbloom     = nullptr;
+    uint32_t*    d_predef_ids = nullptr;
+    uint32_t*    d_pool_cnt   = nullptr; // [0]=num_defs [1]=num_params [2]=text_used [3]=num_predefs [4]=num_large_gaps [5]=num_giants
+    uint32_t*    d_large_gaps = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_defs,       (size_t)MAX_DEFS * sizeof(VfsMacroDef)));
+    METAL_CHECK(metal_malloc_typed(&d_vparams,    (size_t)MAX_VPARAMS * sizeof(PpParamSpan)));
+    METAL_CHECK(metal_malloc_typed(&d_vmd_text,   (size_t)MAX_VMD_TEXT));
+    METAL_CHECK(metal_malloc_typed(&d_gbloom,     (size_t)PP_GBLOOM_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_predef_ids, (size_t)PP_MAX_PREDEFS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_pool_cnt,   8u * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_large_gaps, (size_t)PP_MAX_LARGE_GAPS * sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_gbloom,   0, (size_t)PP_GBLOOM_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_pool_cnt, 0, 8u * sizeof(uint32_t)));
+
+    if (vfs.num_files > 0u) {
+        uint32_t fgrid = (vfs.num_files + 63u) / 64u;
+        VfsFinalizeFileDirsArgs ffa{vfs.d_files, d_raw_dirs, d_f_raw_lo, d_f_dir_cnt, d_f_dir_off, d_f_base_nl, d_dirs, d_dir_gap_start, d_dir_fid, d_file_index, vfs.num_files, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_finalize_file_dirs", fgrid, 64u, ffa));
+    }
+    if (total_dirs > 0u) {
+        uint32_t dgrid = (total_dirs + 127u) / 128u;
+        VfsPredecodeArgs pda{vfs, d_dirs, d_dir_fid, d_defs, d_pool_cnt + 0, d_vparams, d_pool_cnt + 1, d_vmd_text, d_pool_cnt + 2, d_gbloom, total_dirs, MAX_DEFS, MAX_VPARAMS, MAX_VMD_TEXT};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_predecode_dirs", dgrid, 128u, pda));
+    }
+    if (vfs.d_predefs && vfs.predefs_len > 0u) {
+        VfsParsePredefsArgs ppa{vfs.d_predefs, d_defs, d_pool_cnt + 0, d_vparams, d_pool_cnt + 1, d_vmd_text, d_pool_cnt + 2, d_gbloom, d_predef_ids, d_pool_cnt + 3, vfs.predefs_len, MAX_DEFS, MAX_VPARAMS, MAX_VMD_TEXT, PP_MAX_PREDEFS, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_parse_predefs", 1u, 1u, ppa));
+    }
+    if (total_dirs > 0u) {
+        uint32_t ggrid = (total_dirs + 127u) / 128u;
+        VfsClassifyGapsArgs gca{vfs.d_data, d_dir_gap_start, d_v_st, d_dirs, d_large_gaps, d_pool_cnt + 4, total_dirs, PP_MAX_LARGE_GAPS};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_gaps", ggrid, 128u, gca));
+        METAL_CHECK(metal_sync());
+        uint32_t h_cnt[6] = {};
+        METAL_CHECK(metal_memcpy(h_cnt, d_pool_cnt, sizeof(h_cnt), metalMemcpyDeviceToHost));
+        uint32_t num_defs = std::min(h_cnt[0], MAX_DEFS);
+        uint32_t num_large = std::min(h_cnt[4], PP_MAX_LARGE_GAPS);
+        if (num_defs > 0u) {
+            uint32_t cgrid = (num_defs + 127u) / 128u;
+            VfsClassifyMacrosArgs cma{d_defs, d_pool_cnt + 0, d_vmd_text, d_gbloom, MAX_DEFS, 0u};
+            METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_macros", cgrid, 128u, cma));
+        }
+        if (num_large > 0u) {
+            VfsClassifyGapsArgs gca_lg{vfs.d_data, d_dir_gap_start, d_v_st, d_dirs, d_large_gaps, d_pool_cnt + 4, total_dirs, PP_MAX_LARGE_GAPS};
+            METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_gaps_large", num_large, 64u, gca_lg));
+        }
+        METAL_CHECK(metal_sync());
+    } else {
+        METAL_CHECK(metal_sync());
+    }
+    p0_ms = now_ms() - tp0;
+
+    METAL_CHECK(metal_free(d_v_trans));
+    METAL_CHECK(metal_free(d_v_dfapre));
+    METAL_CHECK(metal_free(d_v_nl));
+    METAL_CHECK(metal_free(d_v_nlpre));
+    METAL_CHECK(metal_free(d_v_dcnt));
+    METAL_CHECK(metal_free(d_v_doff));
+    METAL_CHECK(metal_free(d_raw_dirs));
+    METAL_CHECK(metal_free(d_f_raw_lo));
+    METAL_CHECK(metal_free(d_f_dir_cnt));
+    METAL_CHECK(metal_free(d_f_dir_off));
+    METAL_CHECK(metal_free(d_f_base_nl));
+    METAL_CHECK(metal_free(d_dir_gap_start));
+    METAL_CHECK(metal_free(d_dir_fid));
+    METAL_CHECK(metal_free(d_large_gaps));
+    METAL_CHECK(metal_free(d_gbloom));
+
+    g_pp_cache.pass0_valid    = true;
+    g_pp_cache.vfs_data_ptr   = vfs.d_data;
+    g_pp_cache.vfs_data_size  = vfs.data_size;
+    g_pp_cache.vfs_num_files  = vfs.num_files;
+    g_pp_cache.total_raw_dirs = total_raw_dirs;
+    g_pp_cache.total_dirs     = total_dirs;
+    g_pp_cache.max_defs       = MAX_DEFS;
+    g_pp_cache.d_dirs         = d_dirs;
+    g_pp_cache.d_file_index   = d_file_index;
+    g_pp_cache.d_defs         = d_defs;
+    g_pp_cache.d_vparams      = d_vparams;
+    g_pp_cache.d_vmd_text     = d_vmd_text;
+    g_pp_cache.d_predef_ids   = d_predef_ids;
+    g_pp_cache.d_pool_cnt     = d_pool_cnt;
+    g_pp_cache.d_v_st         = d_v_st;
+}
+
+static void save_metal_pch_tumems(
+    const PpTuMem* d_src_tumems, uint32_t num_pchs, uint32_t once_words, uint32_t max_vers)
+{
+    g_pp_cache.clear_pchs();
+    if (num_pchs == 0u) return;
+    METAL_CHECK(metal_malloc_typed(&g_pp_cache.d_pch_vers,   (size_t)num_pchs * max_vers * sizeof(PpMacroVer)));
+    METAL_CHECK(metal_malloc_typed(&g_pp_cache.d_pch_hash,   (size_t)num_pchs * PP_HASH_CAP * sizeof(uint16_t)));
+    METAL_CHECK(metal_malloc_typed(&g_pp_cache.d_pch_bloom,  (size_t)num_pchs * PP_BLOOM_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&g_pp_cache.d_pch_once,   (size_t)num_pchs * once_words * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&g_pp_cache.d_pch_tumems, (size_t)num_pchs * sizeof(PpTuMem)));
+
+    std::vector<PpTuMem> hp(num_pchs);
+    for (uint32_t k = 0; k < num_pchs; k++) {
+        PpTuMem& m = hp[k];
+        memset(&m, 0, sizeof(m));
+        m.vers       = g_pp_cache.d_pch_vers  + (size_t)k * max_vers;
+        m.max_vers   = max_vers;
+        m.hash_head  = g_pp_cache.d_pch_hash  + (size_t)k * PP_HASH_CAP;
+        m.bloom      = g_pp_cache.d_pch_bloom + (size_t)k * PP_BLOOM_WORDS;
+        m.once_bits  = g_pp_cache.d_pch_once  + (size_t)k * once_words;
+        m.once_words = once_words;
+    }
+    METAL_CHECK(metal_memcpy(g_pp_cache.d_pch_tumems, hp.data(), (size_t)num_pchs * sizeof(PpTuMem), metalMemcpyHostToDevice));
+    PpSavePchArgs sa{d_src_tumems, g_pp_cache.d_pch_tumems, num_pchs, 0u};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_save_pch_tumems", num_pchs, 128u, sa));
+    METAL_CHECK(metal_sync());
+    g_pp_cache.num_pch_states = num_pchs;
+    g_pp_cache.pch_once_words = once_words;
+    g_pp_cache.pch_max_vers   = max_vers;
+}
 
 struct PpPass2Args {
     GpuVfs             vfs;
@@ -480,7 +752,8 @@ struct IdxLinkArgs {
 // ============================================================
 static void run_metal_preprocessor(
     const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
-    TokenStreamSoA& ts, double& out_ms)
+    TokenStreamSoA& ts, double& out_ms,
+    bool save_as_pchs = false, const int8_t* d_tu_pch_id = nullptr)
 {
     MetalEvent e0, e1;
     METAL_CHECK(metal_event_record(&e0));
@@ -541,155 +814,20 @@ static void run_metal_preprocessor(
     }
     METAL_CHECK(metal_memcpy(d_tumems, h_tm.data(), (size_t)num_tus * sizeof(PpTuMem), metalMemcpyHostToDevice));
 
-    // --------------------------------------------------------
-    // Pass 0: Parallel VFS DFA + Directive Index + O(1) Skip Links + Shared Macro Pool + Classify
-    // --------------------------------------------------------
-    const uint32_t vfs_n = vfs.data_size;
-    const uint32_t vfs_chunks = std::max(1u, (vfs_n + VFS_DFA_CHUNK - 1u) / VFS_DFA_CHUNK);
-    const uint32_t vfs_bgrid = (vfs_chunks + 63u) / 64u;
-
-    uint64_t* d_v_trans   = nullptr;
-    uint64_t* d_v_dfapre  = nullptr;
-    uint32_t* d_v_nl      = nullptr;
-    uint32_t* d_v_nlpre   = nullptr;
-    uint32_t* d_v_dcnt    = nullptr;
-    uint32_t* d_v_doff    = nullptr;
-    uint8_t*  d_v_st      = nullptr;
-    METAL_CHECK(metal_malloc_typed(&d_v_trans,  (size_t)vfs_chunks * sizeof(uint64_t)));
-    METAL_CHECK(metal_malloc_typed(&d_v_dfapre, (size_t)vfs_chunks * sizeof(uint64_t)));
-    METAL_CHECK(metal_malloc_typed(&d_v_nl,     (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_v_nlpre,  (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_v_dcnt,   (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_v_doff,   (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_v_st,     (size_t)vfs_chunks));
-    METAL_CHECK(metal_memset(d_v_nl + vfs_chunks, 0, sizeof(uint32_t)));
-    METAL_CHECK(metal_memset(d_v_dcnt + vfs_chunks, 0, sizeof(uint32_t)));
-
-    double tp0 = now_ms();
-    VfsDfaReduceArgs vda{vfs.d_data, d_v_trans, d_v_nl, vfs_n, vfs_chunks};
-    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dfa_reduce", vfs_bgrid, 64u, vda));
-    metal_exclusive_scan_dfa(d_v_trans, d_v_dfapre, vfs_chunks);
-    metal_exclusive_sum_u32(d_v_nl, d_v_nlpre, vfs_chunks + 1u);
-
-    VfsDirCountArgs vca{vfs.d_data, d_v_dfapre, d_v_dcnt, d_v_st, vfs_n, vfs_chunks};
-    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dir_count", vfs_bgrid, 64u, vca));
-    metal_exclusive_sum_u32(d_v_dcnt, d_v_doff, vfs_chunks + 1u);
-
-    uint32_t total_raw_dirs = 0u;
-    METAL_CHECK(metal_memcpy(&total_raw_dirs, d_v_doff + vfs_chunks, sizeof(uint32_t), metalMemcpyDeviceToHost));
-
-    VfsDirEntry* d_raw_dirs = nullptr;
-    METAL_CHECK(metal_malloc_typed(&d_raw_dirs, (size_t)std::max(1u, total_raw_dirs) * sizeof(VfsDirEntry)));
-    if (total_raw_dirs > 0u) {
-        uint32_t egrid = (vfs_chunks + 127u) / 128u;
-        VfsDirEmitArgs vea{vfs.d_data, d_v_nlpre, d_v_st, d_v_dcnt, d_v_doff, d_raw_dirs, vfs_n, vfs_chunks};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dir_emit", egrid, 128u, vea));
-    }
-
-    const uint32_t nfiles = std::max(1u, vfs.num_files);
-    uint32_t* d_f_raw_lo  = nullptr;
-    uint32_t* d_f_dir_cnt = nullptr;
-    uint32_t* d_f_dir_off = nullptr;
-    uint32_t* d_f_base_nl = nullptr;
-    METAL_CHECK(metal_malloc_typed(&d_f_raw_lo,  (size_t)nfiles * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_f_dir_cnt, (size_t)(nfiles + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_f_dir_off, (size_t)(nfiles + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_f_base_nl, (size_t)nfiles * sizeof(uint32_t)));
-    METAL_CHECK(metal_memset(d_f_dir_cnt + vfs.num_files, 0, sizeof(uint32_t)));
-
-    if (vfs.num_files > 0u) {
-        uint32_t fgrid = (vfs.num_files + 63u) / 64u;
-        VfsBuildFileIndexArgs bia{vfs.d_data, vfs.d_files, d_v_nlpre, d_raw_dirs, d_f_raw_lo, d_f_dir_cnt, d_f_base_nl, vfs.num_files, total_raw_dirs};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_build_file_index", fgrid, 64u, bia));
-    }
-    metal_exclusive_sum_u32(d_f_dir_cnt, d_f_dir_off, vfs.num_files + 1u);
-
-    uint32_t total_dirs = 0u;
-    METAL_CHECK(metal_memcpy(&total_dirs, d_f_dir_off + vfs.num_files, sizeof(uint32_t), metalMemcpyDeviceToHost));
-
-    VfsDirEntry*  d_dirs          = nullptr;
-    uint32_t*     d_dir_gap_start = nullptr;
-    int32_t*      d_dir_fid       = nullptr;
-    VfsFileIndex* d_file_index    = nullptr;
-    METAL_CHECK(metal_malloc_typed(&d_dirs,          (size_t)std::max(1u, total_dirs) * sizeof(VfsDirEntry)));
-    METAL_CHECK(metal_malloc_typed(&d_dir_gap_start, (size_t)std::max(1u, total_dirs) * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_dir_fid,       (size_t)std::max(1u, total_dirs) * sizeof(int32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_file_index,    (size_t)nfiles * sizeof(VfsFileIndex)));
-
-    // Shared immutable VfsMacroDef pool (allocated ONCE for entire process/VFS!)
-    const uint32_t MAX_DEFS     = std::max(65536u, total_dirs + 4096u);
-    const uint32_t MAX_VPARAMS  = 65536u;
-    const uint32_t MAX_VMD_TEXT = std::max(8u * 1024u * 1024u, vfs.data_size + 2u * 1024u * 1024u);
-    VfsMacroDef* d_defs       = nullptr;
-    PpParamSpan* d_vparams    = nullptr;
-    char*        d_vmd_text   = nullptr;
-    uint32_t*    d_gbloom     = nullptr;
-    uint32_t*    d_predef_ids = nullptr;
-    uint32_t*    d_pool_cnt   = nullptr; // [0]=num_defs [1]=num_params [2]=text_used [3]=num_predefs [4]=num_large_gaps [5]=num_giants
-    uint32_t*    d_large_gaps = nullptr;
-    METAL_CHECK(metal_malloc_typed(&d_defs,       (size_t)MAX_DEFS * sizeof(VfsMacroDef)));
-    METAL_CHECK(metal_malloc_typed(&d_vparams,    (size_t)MAX_VPARAMS * sizeof(PpParamSpan)));
-    METAL_CHECK(metal_malloc_typed(&d_vmd_text,   (size_t)MAX_VMD_TEXT));
-    METAL_CHECK(metal_malloc_typed(&d_gbloom,     (size_t)PP_GBLOOM_WORDS * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_predef_ids, (size_t)PP_MAX_PREDEFS * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_pool_cnt,   8u * sizeof(uint32_t)));
-    METAL_CHECK(metal_malloc_typed(&d_large_gaps, (size_t)PP_MAX_LARGE_GAPS * sizeof(uint32_t)));
-    METAL_CHECK(metal_memset(d_gbloom,   0, (size_t)PP_GBLOOM_WORDS * sizeof(uint32_t)));
-    METAL_CHECK(metal_memset(d_pool_cnt, 0, 8u * sizeof(uint32_t)));
-
-    if (vfs.num_files > 0u) {
-        uint32_t fgrid = (vfs.num_files + 63u) / 64u;
-        VfsFinalizeFileDirsArgs ffa{vfs.d_files, d_raw_dirs, d_f_raw_lo, d_f_dir_cnt, d_f_dir_off, d_f_base_nl, d_dirs, d_dir_gap_start, d_dir_fid, d_file_index, vfs.num_files, 0u};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_finalize_file_dirs", fgrid, 64u, ffa));
-    }
-    if (total_dirs > 0u) {
-        uint32_t dgrid = (total_dirs + 127u) / 128u;
-        VfsPredecodeArgs pda{vfs, d_dirs, d_dir_fid, d_defs, d_pool_cnt + 0, d_vparams, d_pool_cnt + 1, d_vmd_text, d_pool_cnt + 2, d_gbloom, total_dirs, MAX_DEFS, MAX_VPARAMS, MAX_VMD_TEXT};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_predecode_dirs", dgrid, 128u, pda));
-    }
-    if (vfs.d_predefs && vfs.predefs_len > 0u) {
-        VfsParsePredefsArgs ppa{vfs.d_predefs, d_defs, d_pool_cnt + 0, d_vparams, d_pool_cnt + 1, d_vmd_text, d_pool_cnt + 2, d_gbloom, d_predef_ids, d_pool_cnt + 3, vfs.predefs_len, MAX_DEFS, MAX_VPARAMS, MAX_VMD_TEXT, PP_MAX_PREDEFS, 0u};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_parse_predefs", 1u, 1u, ppa));
-    }
-    if (total_dirs > 0u) {
-        uint32_t ggrid = (total_dirs + 127u) / 128u;
-        VfsClassifyGapsArgs gca{vfs.d_data, d_dir_gap_start, d_v_st, d_dirs, d_large_gaps, d_pool_cnt + 4, total_dirs, PP_MAX_LARGE_GAPS};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_gaps", ggrid, 128u, gca));
-        METAL_CHECK(metal_sync());
-        uint32_t h_cnt[6] = {};
-        METAL_CHECK(metal_memcpy(h_cnt, d_pool_cnt, sizeof(h_cnt), metalMemcpyDeviceToHost));
-        uint32_t num_defs = std::min(h_cnt[0], MAX_DEFS);
-        uint32_t num_large = std::min(h_cnt[4], PP_MAX_LARGE_GAPS);
-        if (num_defs > 0u) {
-            uint32_t cgrid = (num_defs + 127u) / 128u;
-            VfsClassifyMacrosArgs cma{d_defs, d_pool_cnt + 0, d_vmd_text, d_gbloom, MAX_DEFS, 0u};
-            METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_macros", cgrid, 128u, cma));
-        }
-        if (num_large > 0u) {
-            VfsClassifyGapsArgs gca_lg{vfs.d_data, d_dir_gap_start, d_v_st, d_dirs, d_large_gaps, d_pool_cnt + 4, total_dirs, PP_MAX_LARGE_GAPS};
-            METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_gaps_large", num_large, 64u, gca_lg));
-        }
-        METAL_CHECK(metal_sync());
-    } else {
-        METAL_CHECK(metal_sync());
-    }
-    double p0_ms = now_ms() - tp0;
-
-    METAL_CHECK(metal_free(d_v_trans));
-    METAL_CHECK(metal_free(d_v_dfapre));
-    METAL_CHECK(metal_free(d_v_nl));
-    METAL_CHECK(metal_free(d_v_nlpre));
-    METAL_CHECK(metal_free(d_v_dcnt));
-    METAL_CHECK(metal_free(d_v_doff));
-    METAL_CHECK(metal_free(d_raw_dirs));
-    METAL_CHECK(metal_free(d_f_raw_lo));
-    METAL_CHECK(metal_free(d_f_dir_cnt));
-    METAL_CHECK(metal_free(d_f_dir_off));
-    METAL_CHECK(metal_free(d_f_base_nl));
-    METAL_CHECK(metal_free(d_dir_gap_start));
-    METAL_CHECK(metal_free(d_dir_fid));
-    METAL_CHECK(metal_free(d_large_gaps));
-    METAL_CHECK(metal_free(d_gbloom));
+    // Pass 0 (cached across PCH build and all waves for the active VFS!)
+    double p0_ms = 0.0;
+    ensure_metal_pp_pass0(vfs, p0_ms);
+    const uint32_t     total_raw_dirs = g_pp_cache.total_raw_dirs;
+    const uint32_t     total_dirs     = g_pp_cache.total_dirs;
+    const uint32_t     MAX_DEFS       = g_pp_cache.max_defs;
+    const VfsDirEntry* d_dirs         = g_pp_cache.d_dirs;
+    const VfsFileIndex* d_file_index  = g_pp_cache.d_file_index;
+    const VfsMacroDef* d_defs         = g_pp_cache.d_defs;
+    const PpParamSpan* d_vparams      = g_pp_cache.d_vparams;
+    const char*        d_vmd_text     = g_pp_cache.d_vmd_text;
+    const uint32_t*    d_predef_ids   = g_pp_cache.d_predef_ids;
+    uint32_t*          d_pool_cnt     = g_pp_cache.d_pool_cnt;
+    const uint8_t*     d_v_st         = g_pp_cache.d_v_st;
 
     // Allocate worker scratches for Pass 1 & Pass 2 (160 workers = 4 TGs/core x 8KB s_bloom = 32KB/core!)
     const uint32_t num_workers = std::max(num_tus, std::min(160u, (uint32_t)gpu_dev_info().sm_count * 4u));
@@ -724,18 +862,20 @@ static void run_metal_preprocessor(
     }
     METAL_CHECK(metal_memcpy(d_ws, h_ws.data(), (size_t)num_workers * sizeof(PpWorkerScratch), metalMemcpyHostToDevice));
 
-    // Pass 1: Zero-scan O(1) directive-jumping per-TU skeleton (128 threads/TG, 24KB on-chip SRAM!)
+    // Pass 1: Zero-scan O(1) directive-jumping per-TU skeleton (clones Multi-PCH state when available!)
     double tp1 = now_ms();
+    const PpTuMem* active_pch_tm = (!save_as_pchs && g_pp_cache.num_pch_states > 0u && d_tu_pch_id != nullptr)
+                                   ? g_pp_cache.d_pch_tumems : nullptr;
     PpPass1Args p1a{vfs, d_tus, d_tumems, d_ws, d_dirs, d_file_index,
                     d_defs, d_vparams, d_vmd_text, d_pool_cnt + 0, d_predef_ids, d_pool_cnt + 3,
+                    active_pch_tm, active_pch_tm ? d_tu_pch_id : nullptr,
                     num_tus, MAX_DEFS};
     METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", num_tus, 128u, p1a));
     METAL_CHECK(metal_sync());
+    if (save_as_pchs && num_tus > 0u) {
+        save_metal_pch_tumems(d_tumems, num_tus, ONCE_WORDS, MAX_VERS);
+    }
     double p1_ms = now_ms() - tp1;
-
-    METAL_CHECK(metal_free(d_dirs));
-    METAL_CHECK(metal_free(d_file_index));
-    METAL_CHECK(metal_free(d_predef_ids));
 
     // Read per-TU raw chunk counts & macro/error diagnostics
     METAL_CHECK(metal_memcpy(h_tm.data(), d_tumems, (size_t)num_tus * sizeof(PpTuMem), metalMemcpyDeviceToHost));
@@ -785,6 +925,7 @@ static void run_metal_preprocessor(
         METAL_CHECK(metal_memset(d_split_cnt + num_raw_chunks, 0, sizeof(uint32_t)));
 
         uint32_t sgrid = (num_raw_chunks + 63u) / 64u;
+        METAL_CHECK(metal_memset(d_pool_cnt + 5, 0, sizeof(uint32_t)));
         PpSplitArgs sa{vfs.d_data, d_v_st, d_raw_chunks, d_split_cnt, d_split_off, nullptr,
                        d_giant_rids, d_raw_giant_ix, d_pool_cnt + 5, d_giant_splits, num_raw_chunks, PP_MAX_GIANT_CHUNKS};
         METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_split_count", sgrid, 64u, sa));
@@ -824,7 +965,6 @@ static void run_metal_preprocessor(
         METAL_CHECK(metal_malloc_typed(&d_tu_coff, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
         METAL_CHECK(metal_memset(d_tu_coff, 0, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
     }
-    METAL_CHECK(metal_free(d_v_st));
     METAL_CHECK(metal_free(d_raw_chunks));
     METAL_CHECK(metal_free(d_raw_tu_coff));
 
@@ -911,14 +1051,11 @@ static void run_metal_preprocessor(
     }
 
     if (tr) {
-        fprintf(stderr, "[TRACE-PP-SPLIT] raw_dirs=%u total_dirs=%u raw_chunks=%u split_chunks=%u | P0=%.2fms P1=%.2fms P1.5=%.2fms P2=%.2fms P3=%.2fms\n",
-                total_raw_dirs, total_dirs, num_raw_chunks, total_chunks, p0_ms, p1_ms, p15_ms, p2_ms, p3_ms);
+        fprintf(stderr, "[TRACE-PP-SPLIT] raw_dirs=%u total_dirs=%u raw_chunks=%u split_chunks=%u | P0=%.2fms P1=%.2fms P1.5=%.2fms P2=%.2fms P3=%.2fms%s\n",
+                total_raw_dirs, total_dirs, num_raw_chunks, total_chunks, p0_ms, p1_ms, p15_ms, p2_ms, p3_ms,
+                save_as_pchs ? " [SAVE-PCH]" : (active_pch_tm ? " [USE-PCH]" : ""));
     }
 
-    METAL_CHECK(metal_free(d_pool_cnt));
-    METAL_CHECK(metal_free(d_vmd_text));
-    METAL_CHECK(metal_free(d_vparams));
-    METAL_CHECK(metal_free(d_defs));
     METAL_CHECK(metal_free(d_flat_chunks));
     METAL_CHECK(metal_free(d_tu_coff));
     METAL_CHECK(metal_free(d_ws));
@@ -1161,11 +1298,11 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* /*d_tu_pch_id*/)
+    const int8_t* d_tu_pch_id)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
-    if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
-    run_metal_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms);
+    if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u pch=%d)\n", num_tus, d_tu_pch_id ? 1 : 0); fflush(stderr); }
+    run_metal_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     prof.total_pp_bytes = ts.src_size;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
     run_metal_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
@@ -1182,15 +1319,105 @@ void gpu_run_frontend_pchs(
     double& out_ms)
 {
     CompileProfile p{};
-    gpu_run_frontend(vfs, d_pch_tus, num_pchs, pch_ts, p, nullptr);
+    run_metal_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, p.gpu_preprocess_ms, true, nullptr);
+    run_metal_lexer(pch_ts, d_pch_tus, num_pchs, p.gpu_lex_dfa_ms, p.gpu_lex_tok_ms);
+    run_metal_structural_indexer(pch_ts, d_pch_tus, num_pchs, p.gpu_struct_idx_ms);
+    pch_ts.total_tokens = pch_ts.total_tokens;
     out_ms = p.gpu_preprocess_ms + p.gpu_lex_dfa_ms + p.gpu_lex_tok_ms + p.gpu_struct_idx_ms;
 }
 
 void gpu_pp_refresh_pch_states(
-    const GpuVfs&, const std::vector<int32_t>&, double& out_ms)
+    const GpuVfs& vfs, const std::vector<int32_t>& synth_pch_fids, double& out_ms)
 {
     out_ms = 0.0;
+    uint32_t K = (uint32_t)synth_pch_fids.size();
+    if (K == 0u) return;
+    double t0 = now_ms();
+    double p0_ms = 0.0;
+    ensure_metal_pp_pass0(vfs, p0_ms);
+
+    std::vector<TuDesc> h_ptus(K);
+    for (uint32_t k = 0; k < K; k++) {
+        memset(&h_ptus[k], 0, sizeof(TuDesc));
+        h_ptus[k].tu_id = k;
+        h_ptus[k].vfs_file_id = synth_pch_fids[k];
+    }
+    TuDesc* d_ptus = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_ptus, (size_t)K * sizeof(TuDesc)));
+    METAL_CHECK(metal_memcpy(d_ptus, h_ptus.data(), (size_t)K * sizeof(TuDesc), metalMemcpyHostToDevice));
+
+    const uint32_t MAX_VERS   = 65534u;
+    const uint32_t GAP_CAP    = 1024u * 1024u;
+    const uint32_t MAX_CHUNKS = 16384u;
+    const uint32_t ONCE_WORDS = (vfs.num_files + 31u) / 32u + 16u;
+    const uint32_t LINE_CAP   = 262144u;
+    const uint32_t TMP_CAP    = 262144u;
+
+    PpMacroVer* d_vers = nullptr; uint16_t* d_hash = nullptr; uint32_t* d_bloom = nullptr; uint32_t* d_once = nullptr;
+    char* d_gap = nullptr; PpChunk* d_chunks = nullptr; PpIncFrame* d_inc = nullptr; PpIfFrame* d_if = nullptr;
+    char* d_line = nullptr; char* d_tmp = nullptr; PpTuMem* d_tumems = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_vers,   (size_t)K * MAX_VERS * sizeof(PpMacroVer)));
+    METAL_CHECK(metal_malloc_typed(&d_hash,   (size_t)K * PP_HASH_CAP * sizeof(uint16_t)));
+    METAL_CHECK(metal_malloc_typed(&d_bloom,  (size_t)K * PP_BLOOM_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_once,   (size_t)K * ONCE_WORDS * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_gap,    (size_t)K * GAP_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_chunks, (size_t)K * MAX_CHUNKS * sizeof(PpChunk)));
+    METAL_CHECK(metal_malloc_typed(&d_inc,    (size_t)K * PP_MAX_INC_DEPTH * sizeof(PpIncFrame)));
+    METAL_CHECK(metal_malloc_typed(&d_if,     (size_t)K * PP_MAX_IF_DEPTH * sizeof(PpIfFrame)));
+    METAL_CHECK(metal_malloc_typed(&d_line,   (size_t)K * LINE_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_tmp,    (size_t)K * TMP_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_tumems, (size_t)K * sizeof(PpTuMem)));
+
+    std::vector<PpTuMem> h_tm(K);
+    for (uint32_t k = 0; k < K; k++) {
+        PpTuMem& m = h_tm[k];
+        memset(&m, 0, sizeof(m));
+        m.vers = d_vers + (size_t)k * MAX_VERS; m.max_vers = MAX_VERS;
+        m.hash_head = d_hash + (size_t)k * PP_HASH_CAP;
+        m.bloom = d_bloom + (size_t)k * PP_BLOOM_WORDS;
+        m.once_bits = d_once + (size_t)k * ONCE_WORDS; m.once_words = ONCE_WORDS;
+        m.gap_buf = d_gap + (size_t)k * GAP_CAP; m.gap_cap = GAP_CAP;
+        m.chunks = d_chunks + (size_t)k * MAX_CHUNKS; m.max_chunks = MAX_CHUNKS;
+        m.inc_stk = d_inc + (size_t)k * PP_MAX_INC_DEPTH;
+        m.if_stk = d_if + (size_t)k * PP_MAX_IF_DEPTH;
+        m.line_buf = d_line + (size_t)k * LINE_CAP; m.line_cap = LINE_CAP;
+        m.tmp_buf = d_tmp + (size_t)k * TMP_CAP; m.tmp_cap = TMP_CAP;
+    }
+    METAL_CHECK(metal_memcpy(d_tumems, h_tm.data(), (size_t)K * sizeof(PpTuMem), metalMemcpyHostToDevice));
+
+    char* d_w_work = nullptr; char* d_w_out = nullptr; char* d_w_clean = nullptr;
+    PpExpFrame* d_w_fr = nullptr; PpPendingCall* d_w_calls = nullptr; PpWorkerScratch* d_ws = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_w_work,  (size_t)K * 512u * 1024u));
+    METAL_CHECK(metal_malloc_typed(&d_w_out,   (size_t)K * 512u * 1024u));
+    METAL_CHECK(metal_malloc_typed(&d_w_clean, (size_t)K * 128u * 1024u));
+    METAL_CHECK(metal_malloc_typed(&d_w_fr,    (size_t)K * PP_MAX_EXP_FRAMES * sizeof(PpExpFrame)));
+    METAL_CHECK(metal_malloc_typed(&d_w_calls, (size_t)K * 16u * sizeof(PpPendingCall)));
+    METAL_CHECK(metal_malloc_typed(&d_ws,      (size_t)K * sizeof(PpWorkerScratch)));
+    std::vector<PpWorkerScratch> h_ws(K);
+    for (uint32_t k = 0; k < K; k++) {
+        h_ws[k].work_buf  = d_w_work  + (size_t)k * 512u * 1024u; h_ws[k].work_cap  = 512u * 1024u;
+        h_ws[k].out_buf   = d_w_out   + (size_t)k * 512u * 1024u; h_ws[k].out_cap   = 512u * 1024u;
+        h_ws[k].clean_buf = d_w_clean + (size_t)k * 128u * 1024u; h_ws[k].clean_cap = 128u * 1024u;
+        h_ws[k].frames    = d_w_fr    + (size_t)k * PP_MAX_EXP_FRAMES;
+        h_ws[k].calls     = d_w_calls + (size_t)k * 16u;
+        h_ws[k].counter   = k * 100000u;
+    }
+    METAL_CHECK(metal_memcpy(d_ws, h_ws.data(), (size_t)K * sizeof(PpWorkerScratch), metalMemcpyHostToDevice));
+
+    PpPass1Args p1a{vfs, d_ptus, d_tumems, d_ws, g_pp_cache.d_dirs, g_pp_cache.d_file_index,
+                    g_pp_cache.d_defs, g_pp_cache.d_vparams, g_pp_cache.d_vmd_text,
+                    g_pp_cache.d_pool_cnt + 0, g_pp_cache.d_predef_ids, g_pp_cache.d_pool_cnt + 3,
+                    nullptr, nullptr, K, g_pp_cache.max_defs};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", K, 128u, p1a));
+    METAL_CHECK(metal_sync());
+    save_metal_pch_tumems(d_tumems, K, ONCE_WORDS, MAX_VERS);
+
+    metal_free(d_ws); metal_free(d_w_calls); metal_free(d_w_fr); metal_free(d_w_clean); metal_free(d_w_out); metal_free(d_w_work);
+    metal_free(d_tumems); metal_free(d_tmp); metal_free(d_line); metal_free(d_if); metal_free(d_inc);
+    metal_free(d_chunks); metal_free(d_gap); metal_free(d_once); metal_free(d_bloom); metal_free(d_hash); metal_free(d_vers);
+    metal_free(d_ptus);
+    out_ms = now_ms() - t0;
 }
 
-void gpu_frontend_invalidate_pp_cache() {}
-void gpu_frontend_release_cache() {}
+void gpu_frontend_invalidate_pp_cache() { g_pp_cache.invalidate(); }
+void gpu_frontend_release_cache()       { g_pp_cache.invalidate(); }

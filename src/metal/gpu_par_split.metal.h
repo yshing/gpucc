@@ -161,6 +161,7 @@ inline bool par_advance_stmt(
 
 struct ParPlanArgs {
     device const TokenStreamSoA* d_ts;
+    device const TokenStreamSoA* d_pch_ts;
     device const FuncJob*        d_jobs;
     device const uint32_t*       d_sorted_job_idx;
     device ParFuncDesc*          d_par_funcs;
@@ -190,8 +191,10 @@ kernel void k_par_plan_splits(
     FuncJob fj = a.d_jobs[jid];
     if (fj.tok_len < a.par_min_toks) return;
 
-    device const uint8_t*  kinds = a.d_ts->d_kind;
-    device const uint32_t* match = a.d_ts->d_match;
+    device const TokenStreamSoA* fts = ((fj.func_flags & 256u) != 0u && a.d_pch_ts && a.d_pch_ts->d_kind)
+                                       ? a.d_pch_ts : a.d_ts;
+    device const uint8_t*  kinds = fts->d_kind;
+    device const uint32_t* match = fts->d_match;
     uint32_t bs = fj.body_start;
     uint32_t be = fj.body_end;
     if (!match || bs + 2u >= be || kinds[bs] != TK_LBRACE || kinds[be] != TK_RBRACE) return;
@@ -797,12 +800,13 @@ kernel void k_par_stitch(
         }
 
         // Unified goto resolution across skeleton + all chunks
+        device const TuEnv& st_env = a.d_envs[a.d_jobs[jid].tu_id];
         auto find_lbl = [&](GotoPatch gp) -> uint32_t {
-            device const char* gstr = a.d_src + gp.off;
+            device const char* gstr = tu_str_ptr(st_env, a.d_src, gp.off);
             for (uint32_t l = 0u; l < pd.skel_num_labels; l++) {
                 LabelRec lr = pd.skel_labels[l];
                 if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
-                    dev_streq(a.d_src + lr.off, lr.len, gstr, gp.len)) {
+                    dev_streq(tu_str_ptr(st_env, a.d_src, lr.off), lr.len, gstr, gp.len)) {
                     return shift_skel(lr.code_pos);
                 }
             }
@@ -812,7 +816,7 @@ kernel void k_par_stitch(
                 for (uint32_t l = 0u; l < cr.num_labels; l++) {
                     LabelRec lr = cr.labels[l];
                     if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
-                        dev_streq(a.d_src + lr.off, lr.len, gstr, gp.len)) {
+                        dev_streq(tu_str_ptr(st_env, a.d_src, lr.off), lr.len, gstr, gp.len)) {
                         return cbase + lr.code_pos;
                     }
                 }

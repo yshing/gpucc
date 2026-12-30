@@ -35,7 +35,7 @@ kernel void k_decl_pass(
     if (tid != 0u || bid >= a.num_tus) return;
     uint32_t tu = bid;
     device FuncJob* my_jobs = a.d_raw_jobs + (size_t)tu * a.max_jobs_per_tu;
-    uint32_t n_jobs = 0u;
+    uint32_t n_jobs = a.d_tu_func_counts[tu];
     run_tu_decl_pass_dev(
         *a.d_ts, a.d_tus[tu], a.d_envs[tu], my_jobs, a.max_jobs_per_tu, n_jobs,
         &a.d_decl_scratches[tu],
@@ -878,5 +878,161 @@ kernel void k_compact_func_jobs_d(
         a.d_flat_jobs[gidx] = fj;
         a.d_sort_keys[gidx] = fj.tok_len;
         a.d_sort_vals[gidx] = gidx;
+    }
+}
+
+// ------------------------------------------------------------
+// Multi-PCH Environment Tagging & Coalesced Cloning Kernels
+// ------------------------------------------------------------
+struct TagPchEnvOffsetsArgs {
+    device TuEnv*          d_pch_envs;
+    device FuncJob*        d_pch_raw_jobs;
+    device const uint32_t* d_pch_fcnt;
+    uint32_t               num_pchs;
+    uint32_t               pch_max_jobs;
+};
+
+kernel void k_tag_pch_env_offsets(
+    constant TagPchEnvOffsetsArgs& a [[buffer(0)]],
+    uint k   [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    if (k >= a.num_pchs) return;
+    device TuEnv& env = a.d_pch_envs[k];
+
+    uint32_t ns = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
+    for (uint32_t i = tid; i < ns; i += bsz) {
+        if (env.syms[i].name_len > 0u && !(env.syms[i].name_off & 0x80000000u))         env.syms[i].name_off     |= 0x40000000u;
+        if (env.syms[i].asm_name_len > 0u && !(env.syms[i].asm_name_off & 0x80000000u)) env.syms[i].asm_name_off |= 0x40000000u;
+        if (env.syms[i].alias_len > 0u && !(env.syms[i].alias_off & 0x80000000u))       env.syms[i].alias_off    |= 0x40000000u;
+    }
+    uint32_t nf = (env.num_fields <= env.max_fields) ? env.num_fields : env.max_fields;
+    for (uint32_t i = tid; i < nf; i += bsz) {
+        if (env.fields[i].name_len > 0u && !(env.fields[i].name_off & 0x80000000u)) env.fields[i].name_off |= 0x40000000u;
+    }
+    uint32_t np = (env.num_params <= env.max_params) ? env.num_params : env.max_params;
+    for (uint32_t i = tid; i < np; i += bsz) {
+        if (env.params[i].name_len > 0u && !(env.params[i].name_off & 0x80000000u)) env.params[i].name_off |= 0x40000000u;
+    }
+    uint32_t nc = (env.num_custom_secs <= env.max_custom_secs) ? env.num_custom_secs : env.max_custom_secs;
+    for (uint32_t i = tid; i < nc; i += bsz) {
+        if (env.custom_secs[i].name_len > 0u && !(env.custom_secs[i].name_off & 0x80000000u)) env.custom_secs[i].name_off |= 0x40000000u;
+    }
+    uint32_t nj = a.d_pch_fcnt[k];
+    device FuncJob* jobs = a.d_pch_raw_jobs + (size_t)k * a.pch_max_jobs;
+    for (uint32_t i = tid; i < nj; i += bsz) {
+        jobs[i].func_flags |= 256u; // FJ_IN_PCH_TS
+    }
+    if (tid == 0u) {
+        env.sym_hash_ro = 0u;
+    }
+}
+
+struct ClonePchEnvsArgs {
+    device const TuEnv*    d_pch_envs;
+    device const FuncJob*  d_pch_raw_jobs;
+    device const uint32_t* d_pch_fcnt;
+    device const int8_t*   d_tu_pch_id;
+    device TuEnv*          d_envs;
+    device FuncJob*        d_raw_jobs;
+    device uint32_t*       d_tu_func_counts;
+    uint32_t               pch_max_jobs;
+    uint32_t               max_jobs_per_tu;
+    uint32_t               num_tus;
+    uint32_t               _pad;
+};
+
+static inline void block_zero_u8(device uint8_t* dst, size_t off, size_t end, uint32_t tid, uint32_t bsz) {
+    for (size_t p = off + tid; p < end; p += bsz) dst[p] = 0u;
+}
+
+kernel void k_clone_pch_envs(
+    constant ClonePchEnvsArgs& a [[buffer(0)]],
+    uint tu  [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bsz [[threads_per_threadgroup]])
+{
+    if (tu >= a.num_tus) return;
+    int8_t pid = a.d_tu_pch_id[tu];
+    device TuEnv& dst = a.d_envs[tu];
+
+    if (pid < 0) {
+        for (uint32_t i = tid; i < TU_SYM_HASH_CAP; i += bsz) {
+            dst.sym_hash[i] = -1;
+            dst.tag_hash[i] = -1;
+        }
+        block_zero_u8((device uint8_t*)dst.syms, 0u, (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
+        block_zero_u8(dst.data, 0u, (size_t)dst.data_cap, tid, bsz);
+        if (tid == 0u) a.d_tu_func_counts[tu] = 0u;
+        return;
+    }
+
+    device const TuEnv& src = a.d_pch_envs[(uint32_t)pid];
+    uint32_t nt = (src.num_types  < dst.max_types)  ? src.num_types  : dst.max_types;
+    uint32_t nf = (src.num_fields < dst.max_fields) ? src.num_fields : dst.max_fields;
+    uint32_t np = (src.num_params < dst.max_params) ? src.num_params : dst.max_params;
+    uint32_t ns = (src.num_syms   < dst.max_syms)   ? src.num_syms   : dst.max_syms;
+    for (uint32_t i = tid; i < nt; i += bsz) dst.types[i]  = src.types[i];
+    for (uint32_t i = tid; i < nf; i += bsz) dst.fields[i] = src.fields[i];
+    for (uint32_t i = tid; i < np; i += bsz) dst.params[i] = src.params[i];
+    for (uint32_t i = tid; i < ns; i += bsz) dst.syms[i]   = src.syms[i];
+    block_zero_u8((device uint8_t*)dst.syms, (size_t)ns * sizeof(SymRec), (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
+
+    for (uint32_t i = tid; i < TU_SYM_HASH_CAP; i += bsz) {
+        dst.sym_hash[i] = src.sym_hash[i];
+        dst.tag_hash[i] = src.tag_hash[i];
+    }
+
+    uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
+    for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
+    uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
+    for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
+    block_zero_u8(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
+    uint32_t ndr = (src.num_data_relocs <= dst.max_data_relocs) ? src.num_data_relocs : dst.max_data_relocs;
+    for (uint32_t i = tid; i < ndr; i += bsz) dst.data_relocs[i] = src.data_relocs[i];
+    uint32_t ssz = (src.synth_used <= dst.synth_cap) ? src.synth_used : dst.synth_cap;
+    for (uint32_t i = tid; i < ssz; i += bsz) dst.synth_names[i] = src.synth_names[i];
+    uint32_t ncs = (src.num_custom_secs <= dst.max_custom_secs) ? src.num_custom_secs : dst.max_custom_secs;
+    for (uint32_t i = tid; i < ncs; i += bsz) dst.custom_secs[i] = src.custom_secs[i];
+    uint32_t ncd = (src.num_cdata_items <= dst.max_cdata_items) ? src.num_cdata_items : dst.max_cdata_items;
+    for (uint32_t i = tid; i < ncd; i += bsz) dst.cdata_items[i] = src.cdata_items[i];
+    uint32_t asz = (src.asm_text_used <= dst.asm_text_cap) ? src.asm_text_used : dst.asm_text_cap;
+    for (uint32_t i = tid; i < asz; i += bsz) dst.asm_text[i] = src.asm_text[i];
+
+    uint32_t nj = a.d_pch_fcnt[(uint32_t)pid];
+    if (nj > a.max_jobs_per_tu) nj = a.max_jobs_per_tu;
+    device const FuncJob* sj = a.d_pch_raw_jobs + (size_t)((uint32_t)pid) * a.pch_max_jobs;
+    device FuncJob*       dj = a.d_raw_jobs     + (size_t)tu * a.max_jobs_per_tu;
+    for (uint32_t i = tid; i < nj; i += bsz) {
+        FuncJob fj = sj[i];
+        fj.tu_id = tu;
+        dj[i] = fj;
+    }
+
+    if (tid == 0u) {
+        dst.num_types       = nt;
+        dst.num_fields      = nf;
+        dst.num_params      = np;
+        dst.num_syms        = ns;
+        dst.rodata_size     = rsz;
+        dst.data_size       = dsz;
+        dst.bss_size        = src.bss_size;
+        dst.num_data_relocs = ndr;
+        dst.synth_used      = ssz;
+        dst.num_custom_secs = ncs;
+        dst.num_cdata_items = ncd;
+        dst.asm_text_used   = asz;
+        dst.num_top_asms    = src.num_top_asms;
+        for (uint32_t i = 0u; i < src.num_top_asms && i < 64u; i++) {
+            dst.top_asm_offs[i] = src.top_asm_offs[i];
+            dst.top_asm_lens[i] = src.top_asm_lens[i];
+        }
+        dst.has_real_asm = src.has_real_asm;
+        dst.pack_align   = src.pack_align;
+        dst.pack_sp      = src.pack_sp;
+        for (uint32_t i = 0u; i < 8u; i++) dst.pack_stk[i] = src.pack_stk[i];
+        dst.sym_hash_ro  = 0u;
+        a.d_tu_func_counts[tu] = nj;
     }
 }

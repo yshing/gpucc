@@ -135,7 +135,7 @@ struct LocalTypedefTable {
         if (entries) {
             for (int i = (int)count - 1; i >= 0; i--) {
                 if (entries[i].hash == h && entries[i].len == len &&
-                    dev_streq(src + entries[i].off, entries[i].len, nm, len)) {
+                    dev_streq(env ? tu_str_ptr(*env, src, entries[i].off) : (src + entries[i].off), entries[i].len, nm, len)) {
                     return (int32_t)entries[i].type_id;
                 }
             }
@@ -149,7 +149,7 @@ struct LocalTypedefTable {
         while (idx >= 0 && guard++ < 512) {
             LocalVar lv = locals[idx];
             if (lv.name_hash == h && lv.name_len == len &&
-                dev_streq(src + lv.name_off, lv.name_len, nm, len)) {
+                dev_streq(env ? tu_str_ptr(*env, src, lv.name_off) : (src + lv.name_off), lv.name_len, nm, len)) {
                 return (int32_t)idx;
             }
             idx = lv.prev_local;
@@ -1559,7 +1559,7 @@ GPUCC_NOINLINE uint32_t parse_enum_spec(thread TokCursor& cur, device TuEnv& env
         else {
             TypeRec tr = {}; tr.kind = TY_ENUM; tr.is_complete = 1u; tr.size = 4u; tr.align = 4u;
             tid = tu_alloc_type(env, tr);
-            SymRec sr = {}; sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
+            SymRec sr = {}; sr.name_hash = th; sr.name_off = tu_tag_src_off(env, cur.src, to); sr.name_len = tl;
             sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = 1u;
             tu_add_sym(env, env.tag_hash, sr);
         }
@@ -1580,7 +1580,7 @@ GPUCC_NOINLINE uint32_t parse_enum_spec(thread TokCursor& cur, device TuEnv& env
                 }
                 int32_t ex = tu_find_sym(env, cur.src, env.sym_hash, eh, cur.src + eo, el);
                 if (ex < 0) {
-                    SymRec sr = {}; sr.name_hash = eh; sr.name_off = eo; sr.name_len = el;
+                    SymRec sr = {}; sr.name_hash = eh; sr.name_off = tu_tag_src_off(env, cur.src, eo); sr.name_len = el;
                     sr.type_id = TID_I32; sr.kind = SYM_ENUMVAL; sr.is_defined = 1u; sr.val = next_val;
                     tu_add_sym(env, env.sym_hash, sr);
                 } else {
@@ -1876,7 +1876,7 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                             TypeRec itr = {}; itr.kind = fu ? TY_UNION : TY_STRUCT;
                             itr.is_complete = 0u; itr.align = 1u; itr.size = 0u;
                             itid = tu_alloc_type(env, itr);
-                            SymRec isr = {}; isr.name_hash = ith; isr.name_off = ito; isr.name_len = itl;
+                            SymRec isr = {}; isr.name_hash = ith; isr.name_off = tu_tag_src_off(env, ts.d_src, ito); isr.name_len = itl;
                             isr.type_id = itid; isr.kind = SYM_TAG; isr.is_defined = 0u;
                             tu_add_sym(env, env.tag_hash, isr);
                         }
@@ -2127,7 +2127,7 @@ GPUCC_NOINLINE bool parse_struct_body_fields_dev(
                 FieldRec fr = {};
                 if (fnt != UINT32_MAX) {
                     fr.name_hash = bc.vals[fnt];
-                    fr.name_off  = bc.offs[fnt];
+                    fr.name_off  = tu_tag_src_off(env, ts.d_src, bc.offs[fnt]);
                     fr.name_len  = bc.lens[fnt];
                 } else if (bw == 0u && (env.types[ft].kind == TY_STRUCT || env.types[ft].kind == TY_UNION)) {
                     fr.is_anon = 1u;
@@ -2350,7 +2350,7 @@ GPUCC_NOINLINE uint32_t decl_parse_type_spec_iter(
                     tr.kind = is_u ? TY_UNION : TY_STRUCT;
                     tr.is_complete = 0u; tr.align = 1u; tr.size = 0u;
                     stid = tu_alloc_type(env, tr);
-                    SymRec sr = {}; sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
+                    SymRec sr = {}; sr.name_hash = th; sr.name_off = tu_tag_src_off(env, cur.src, to); sr.name_len = tl;
                     sr.type_id = stid; sr.kind = SYM_TAG; sr.is_defined = 0u;
                     tu_add_sym(env, env.tag_hash, sr);
                 }
@@ -2593,7 +2593,7 @@ GPUCC_NOINLINE uint32_t decl_parse_declarator_iter(
                             pr.type_id = ptid;
                             if (pntok != UINT32_MAX) {
                                 pr.name_hash = cur.vals[pntok];
-                                pr.name_off  = cur.offs[pntok];
+                                pr.name_off  = tu_tag_src_off(env, cur.src, cur.offs[pntok]);
                                 pr.name_len  = cur.lens[pntok];
                             }
                             cur.dscr->param_stack[pmark + (uint32_t)np] = pr;
@@ -3896,7 +3896,7 @@ GPUCC_NOINLINE void run_tu_decl_pass_dev(
     if (env.num_types < TID_FIRST_CUSTOM) tu_init_builtin_types(env);
     if (dscr) dscr->param_sp = 0u;
     TokCursor cur = make_cursor(&ts, td.tok_start, td.tok_start + td.tok_count, dscr);
-    uint32_t n_jobs = 0u;
+    uint32_t n_jobs = out_num_jobs;
     uint32_t retry_pos = UINT32_MAX;
     int retry_cnt = 0;
     uint32_t def_chunk_base = 0u;

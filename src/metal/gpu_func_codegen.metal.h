@@ -449,6 +449,8 @@ constant constexpr uint8_t FC_A64_PHYS = 0x40u;
 template <typename EmitT, bool IsArm64Darwin = false>
 struct FuncCompilerT {
     TokCursor           cur;
+    device const TokenStreamSoA* wave_ts;
+    device const TokenStreamSoA* pch_ts;
     device TuEnv*       env;
     EmitT               a;
     device FuncScratch* sc;
@@ -609,13 +611,18 @@ struct FuncCompilerT {
         num_ltypedefs = sc->ltypedef_base[scope_depth];
     }
 
+    inline uint32_t tag_cur_off(uint32_t off) const {
+        if (pch_ts && cur.ts == pch_ts && !(off & 0xC0000000u)) return off | 0x40000000u;
+        return off;
+    }
+
     inline void add_local(uint64_t h, uint32_t noff, uint32_t nlen, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0) {
         if (num_locals >= FC_MAX_LOCALS) return;
         uint32_t b = (uint32_t)(h & 255u);
         int16_t prev = sc->local_hash[b];
         LocalVar lv;
         lv.name_hash = h;
-        lv.name_off = noff;
+        lv.name_off = tag_cur_off(noff);
         lv.name_len = nlen;
         lv.type_id = tid;
         lv.rbp_off = rbp_off;
@@ -635,7 +642,7 @@ struct FuncCompilerT {
         while (idx >= 0 && guard++ < 512) {
             LocalVar lv = sc->locals[idx];
             if (lv.name_hash == h && lv.name_len == len &&
-                dev_streq(cur.src + lv.name_off, lv.name_len, nm, len)) {
+                dev_streq(tu_str_ptr(*env, cur.src, lv.name_off), lv.name_len, nm, len)) {
                 return (int32_t)idx;
             }
             idx = lv.prev_local;
@@ -645,7 +652,7 @@ struct FuncCompilerT {
 
     inline void add_local_typedef(uint64_t h, uint32_t noff, uint32_t nlen, uint32_t tid) {
         if (num_ltypedefs < FC_MAX_LTYPEDEFS) {
-            sc->ltypedefs[num_ltypedefs++] = LocalTypedefEntry{h, noff, nlen, tid};
+            sc->ltypedefs[num_ltypedefs++] = LocalTypedefEntry{h, tag_cur_off(noff), nlen, tid};
         }
     }
 
@@ -2136,7 +2143,7 @@ struct FuncCompilerT {
             (nlen == 12u && dev_streq_cstr(nm, 12u, "__FUNCTION__")) ||
             (nlen == 19u && dev_streq_cstr(nm, 19u, "__PRETTY_FUNCTION__"))) {
             SymRec fs = env->syms[func_sym_id];
-            uint32_t ro = add_dev_cstr_rodata(cur.src + fs.name_off, fs.name_len);
+            uint32_t ro = add_dev_cstr_rodata(tu_str_ptr(*env, cur.src, fs.name_off), fs.name_len);
             if (!sizeof_depth) a.lea_rip_reloc(RAX, ro, 0, REL_RODATA);
             uint32_t arr_tid = tu_make_array(*env, TID_I8, fs.name_len + 1u, true);
             out_ev = ExprVal{sizeof_depth ? arr_tid : TID_CHARPTR, 0u, 0u, 0u, 0u};
@@ -2236,7 +2243,7 @@ struct FuncCompilerT {
         ft.kind = TY_FUNC; ft.is_complete = 1u; ft.base = TID_I32; ft.is_variadic = 1u;
         uint32_t ftid = tu_alloc_type(*env, ft);
         SymRec nsr = {};
-        nsr.name_hash = h; nsr.name_off = noff; nsr.name_len = nlen;
+        nsr.name_hash = h; nsr.name_off = tag_cur_off(noff); nsr.name_len = nlen;
         nsr.type_id = ftid; nsr.kind = SYM_FUNC; nsr.linkage = LINK_EXTERN; nsr.section = SEC_UNDEF;
         int32_t nsid = tu_add_sym(*env, env->sym_hash, nsr);
         if (!sizeof_depth && nsid >= 0) emit_sym_addr(RAX, (uint32_t)nsid);
@@ -2295,7 +2302,7 @@ struct FuncCompilerT {
                     for (uint32_t g = 0u; g < num_gotos; g++) {
                         GotoPatch gp = sc->gotos[g];
                         if (gp.inline_id == cur_inline_id && gp.hash == lr_h && gp.len == lr_l &&
-                            dev_streq(cur.src + lr_o, lr_l, cur.src + gp.off, gp.len)) {
+                            dev_streq(cur.src + lr_o, lr_l, tu_str_ptr(*env, cur.src, gp.off), gp.len)) {
                             has_fwd_goto = true;
                             break;
                         }
@@ -2303,10 +2310,11 @@ struct FuncCompilerT {
                     if (has_fwd_goto) clear_all_known_const_locals();
                     else invalidate_mutated_locals(cur.pos, cur.end);
                     stmt_returned = false;
+                    uint32_t lo_t = tag_cur_off(cur.tok_off());
                     if (num_labels < FC_MAX_LABELS) {
-                        sc->labels[num_labels++] = LabelRec{cur.tok_val(), cur.tok_off(), cur.tok_len(), a.pos, cur_inline_id};
+                        sc->labels[num_labels++] = LabelRec{cur.tok_val(), lo_t, cur.tok_len(), a.pos, cur_inline_id};
                     }
-                    a.clabel(cur.tok_off(), cur.tok_len(), cur_inline_id);
+                    a.clabel(lo_t, cur.tok_len(), cur_inline_id);
                     cur.pos += 2u;
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     break;
@@ -2545,7 +2553,7 @@ struct FuncCompilerT {
                     if (cur.kind() == TK_IDENT) {
                         uint32_t j = a.jmp_rel32();
                         if (num_gotos < FC_MAX_GOTOS) {
-                            sc->gotos[num_gotos++] = GotoPatch{cur.tok_val(), cur.tok_off(), cur.tok_len(), j, cur_inline_id};
+                            sc->gotos[num_gotos++] = GotoPatch{cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), j, cur_inline_id};
                         }
                         cur.pos++;
                     }
@@ -3229,7 +3237,7 @@ struct FuncCompilerT {
                     } else if (lf & SF_EXTERN) {
                         // Ensure sym exists in global env
                         if (tu_find_sym(*env, cur.src, env->sym_hash, nh, cur.src + no, nl) < 0) {
-                            SymRec sr = {}; sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
+                            SymRec sr = {}; sr.name_hash = nh; sr.name_off = tag_cur_off(no); sr.name_len = nl;
                             sr.type_id = dtid; sr.kind = (env->types[dtid].kind == TY_FUNC) ? SYM_FUNC : SYM_VAR;
                             sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
                             tu_add_sym(*env, env->sym_hash, sr);
@@ -5724,7 +5732,7 @@ struct FuncCompilerT {
             if (cur.match(TK_LBRACK)) {
                 if (cur.kind() == TK_IDENT) {
                     op.name_hash = cur.tok_val();
-                    op.name_off = cur.tok_off();
+                    op.name_off = tag_cur_off(cur.tok_off());
                     op.name_len = cur.tok_len();
                     cur.pos++;
                 }
@@ -5770,7 +5778,7 @@ struct FuncCompilerT {
                     uint64_t nh = fnv1a_hash(as.inst + ns, nl);
                     for (int k = 0; k < as.n_outputs; k++) {
                         if (as.ops[k].name_len == nl && as.ops[k].name_hash == nh &&
-                            dev_streq(cur.src + as.ops[k].name_off, as.ops[k].name_len, as.inst + ns, nl)) {
+                            dev_streq(tu_str_ptr(*env, cur.src, as.ops[k].name_off), as.ops[k].name_len, as.inst + ns, nl)) {
                             op.tied_to = (int8_t)k; break;
                         }
                     }
@@ -6001,7 +6009,7 @@ struct FuncCompilerT {
                 uint64_t nh = fnv1a_hash(as.tpl + ns, nl);
                 for (int k = 0; k < as.n_ops; k++) {
                     if (as.ops[k].name_len == nl && as.ops[k].name_hash == nh &&
-                        dev_streq(cur.src + as.ops[k].name_off, as.ops[k].name_len, as.tpl + ns, nl)) {
+                        dev_streq(tu_str_ptr(*env, cur.src, as.ops[k].name_off), as.ops[k].name_len, as.tpl + ns, nl)) {
                         op_idx = k; break;
                     }
                 }
@@ -6027,7 +6035,7 @@ struct FuncCompilerT {
                 asm_put_i64(as.inst, ipos, icap, (int64_t)func_sym_id);
                 if (cur_inline_id > 0u) { asm_put_cstr(as.inst, ipos, icap, "_i"); asm_put_i64(as.inst, ipos, icap, (int64_t)cur_inline_id); }
                 if (ipos < icap) as.inst[ipos++] = '_';
-                asm_put_dev(as.inst, ipos, icap, cur.src + op.lbl_off, op.lbl_len);
+                asm_put_dev(as.inst, ipos, icap, tu_str_ptr(*env, cur.src, op.lbl_off), op.lbl_len);
             } else if (op.kind == 0u) {
                 asm_put_reg(as.inst, ipos, icap, op.reg, (mod == 'V') ? 'q' : mod, op.size_bytes, mod == 'V');
             } else if (op.kind == 1u) {
@@ -6231,8 +6239,8 @@ struct FuncCompilerT {
                                 if (cur.kind() == TK_IDENT) {
                                     device AsmOp& op = as.ops[as.n_ops++];
                                     op = AsmOp{}; op.kind = 6u;
-                                    op.name_hash = cur.tok_val(); op.name_off = cur.tok_off(); op.name_len = cur.tok_len();
-                                    op.lbl_off = cur.tok_off(); op.lbl_len = cur.tok_len();
+                                    op.name_hash = cur.tok_val(); op.name_off = tag_cur_off(cur.tok_off()); op.name_len = cur.tok_len();
+                                    op.lbl_off = tag_cur_off(cur.tok_off()); op.lbl_len = cur.tok_len();
                                     op.fixed_reg = -1; op.tied_to = -1; cur.pos++;
                                 }
                                 if (!cur.match(TK_COMMA)) break;
@@ -6409,10 +6417,11 @@ struct FuncCompilerT {
             fn_local_base = num_locals;
             cur_inline_id = ++inline_seq;
             sret_rbp_off = 0;
-            inf.pad0 = (uint32_t)runtime_cf_depth;
+            inf.pad0 = (uint32_t)runtime_cf_depth | ((pch_ts != nullptr && cur.ts == pch_ts) ? 256u : 0u);
             runtime_cf_depth = 0u;
-            cur.pos = inf.callee_bs;
-            cur.end = inf.callee_be + 1u;
+            device const TokenStreamSoA* cts = ((inf.callee_bs & 0x80000000u) != 0u && pch_ts != nullptr)
+                                               ? pch_ts : (wave_ts != nullptr ? wave_ts : cur.ts);
+            cur = make_cursor(cts, inf.callee_bs & 0x7FFFFFFFu, inf.callee_be + 1u, cur.dscr);
             stmt_returned = false;
             vm_push(FuncVmFrame{VM_INLINE_CALL, 2u, 0u, fr.flag, slot_idx, 0u, 0u, 0u, 0, 0, {}});
             vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -6439,9 +6448,10 @@ struct FuncCompilerT {
         cur_inline_id = inf.saved_inline_id;
         sret_rbp_off = inf.saved_sret;
         pop_scope(false);
-        cur.pos = inf.saved_pos;
-        cur.end = inf.saved_end;
-        runtime_cf_depth = (uint8_t)inf.pad0;
+        device const TokenStreamSoA* rts = ((inf.pad0 & 256u) != 0u && pch_ts != nullptr)
+                                           ? pch_ts : (wave_ts != nullptr ? wave_ts : cur.ts);
+        cur = make_cursor(rts, inf.saved_pos, inf.saved_end, cur.dscr);
+        runtime_cf_depth = (uint8_t)(inf.pad0 & 0xFFu);
         stmt_returned = false;
         if (inline_depth > 0u) inline_depth--;
         val_push(ExprVal{inf.callee_rtid, 0u, 0u, 0u, 0u});
@@ -6721,7 +6731,7 @@ struct FuncCompilerT {
             for (uint32_t l = 0u; l < num_labels; l++) {
                 LabelRec lr = sc->labels[l];
                 if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
-                    dev_streq(cur.src + lr.off, lr.len, cur.src + gp.off, gp.len)) {
+                    dev_streq(tu_str_ptr(*env, cur.src, lr.off), lr.len, tu_str_ptr(*env, cur.src, gp.off), gp.len)) {
                     a.patch_branch(gp.jmp_disp_at, lr.code_pos);
                     break;
                 }
@@ -6873,7 +6883,7 @@ struct FuncCompilerT {
             for (uint32_t l = 0u; l < num_labels; l++) {
                 LabelRec lr = sc->labels[l];
                 if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
-                    dev_streq(cur.src + lr.off, lr.len, cur.src + gp.off, gp.len)) {
+                    dev_streq(tu_str_ptr(*env, cur.src, lr.off), lr.len, tu_str_ptr(*env, cur.src, gp.off), gp.len)) {
                     a.patch_branch(gp.jmp_disp_at, lr.code_pos);
                     break;
                 }

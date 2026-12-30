@@ -266,12 +266,27 @@ static int run_compile(const CliOpts& opt) {
     CompileProfile prof{};
     prof.total_tus = (uint32_t)opt.inputs.size();
 
+    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    uint32_t max_pchs = 0u;
+    if (enable_pch) {
+        size_t n_in = opt.inputs.size();
+        if (n_in >= 400)      max_pchs = 20u;
+        else if (n_in >= 128) max_pchs = 8u;
+        else                  max_pchs = 4u;
+        if (const char* env_pchs = getenv("GPUCC_MAX_PCHS")) {
+            int v = atoi(env_pchs);
+            if (v >= 0 && v <= 32) max_pchs = (uint32_t)v;
+        }
+        if (max_pchs == 0u) enable_pch = false;
+    }
+
     auto t0 = std::chrono::high_resolution_clock::now();
     HostVfsBuilder vfs_b;
+    MultiPchPlan pch_plan;
     std::vector<int32_t> tu_fids = vfs_b.build_host(
         opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
         opt.force_includes, opt.nostdinc, compile_flags, opt.is_c11,
-        nullptr, 0u, nullptr);
+        enable_pch ? &pch_plan : nullptr, max_pchs, nullptr);
     if (had_prev_sysroot) setenv("GPUCC_SYSROOT", prev_sysroot.c_str(), 1);
     else unsetenv("GPUCC_SYSROOT");
     if (tu_fids.empty() && !opt.inputs.empty()) return 1;
@@ -281,6 +296,14 @@ static int run_compile(const CliOpts& opt) {
     prof.host_vfs_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
     uint32_t num_tus = (uint32_t)tu_fids.size();
+
+    GpuPchContext local_pch_ctx;
+    const GpuPchContext* active_pch = nullptr;
+    double pch_build_ms = 0.0;
+    if (enable_pch && !pch_plan.synth_fids.empty()) {
+        gpu_build_multi_pch(vfs, pch_plan.synth_fids, compile_flags, local_pch_ctx, pch_build_ms);
+        if (local_pch_ctx.num_pchs > 0u) active_pch = &local_pch_ctx;
+    }
 
     // Ensure output directory exists once before wave loop
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
@@ -305,6 +328,11 @@ static int run_compile(const CliOpts& opt) {
         wave_sz = 128u;
     }
 
+    int8_t* d_tu_pch_id = nullptr;
+    if (active_pch) {
+        METAL_CHECK(metal_malloc((void**)&d_tu_pch_id, std::min(wave_sz, num_tus)));
+    }
+
     for (uint32_t w_start = 0; w_start < num_tus; w_start += wave_sz) {
         uint32_t w_count = std::min(wave_sz, num_tus - w_start);
         std::vector<TuDesc> h_tus(w_count);
@@ -317,16 +345,25 @@ static int run_compile(const CliOpts& opt) {
         METAL_CHECK(metal_malloc((void**)&d_tus, sizeof(TuDesc) * w_count));
         METAL_CHECK(metal_memcpy(d_tus, h_tus.data(), sizeof(TuDesc) * w_count, metalMemcpyHostToDevice));
 
+        if (d_tu_pch_id) {
+            std::vector<int8_t> h_pch_ids(w_count, -1);
+            for (uint32_t i = 0; i < w_count; i++) {
+                size_t gidx = (size_t)w_start + i;
+                if (gidx < pch_plan.tu_pch_id.size()) h_pch_ids[i] = pch_plan.tu_pch_id[gidx];
+            }
+            METAL_CHECK(metal_memcpy(d_tu_pch_id, h_pch_ids.data(), w_count, metalMemcpyHostToDevice));
+        }
+
         CompileProfile wprof{};
         TokenStreamSoA ts{};
-        gpu_run_frontend(vfs, d_tus, w_count, ts, wprof);
+        gpu_run_frontend(vfs, d_tus, w_count, ts, wprof, d_tu_pch_id);
 
         CompiledObjResult wres{};
-        if (is_arm64_darwin)                     gpu_run_backend_arch_d(ts, d_tus, w_count, wprof, wres, compile_flags, nullptr, nullptr);
+        if (is_arm64_darwin)                     gpu_run_backend_arch_d(ts, d_tus, w_count, wprof, wres, compile_flags, active_pch, d_tu_pch_id);
         else if (opt.arch == ARCH_A_TU_THREAD)   gpu_run_backend_arch_a(ts, d_tus, w_count, wprof, wres);
         else if (opt.arch == ARCH_B_TU_WARP)     gpu_run_backend_arch_b(ts, d_tus, w_count, wprof, wres);
         else if (opt.arch == ARCH_C_FUNC_DIRECT) gpu_run_backend_arch_c(ts, d_tus, w_count, wprof, wres, compile_flags);
-        else                                     gpu_run_backend_arch_d(ts, d_tus, w_count, wprof, wres, compile_flags, nullptr, nullptr);
+        else                                     gpu_run_backend_arch_d(ts, d_tus, w_count, wprof, wres, compile_flags, active_pch, d_tu_pch_id);
 
         prof.total_funcs           += wprof.total_funcs;
         prof.total_tokens          += wprof.total_tokens;
@@ -378,6 +415,10 @@ static int run_compile(const CliOpts& opt) {
         if (ts.d_line) metal_free(ts.d_line);
     }
 
+    uint32_t npchs = active_pch ? active_pch->num_pchs : 0u;
+    if (d_tu_pch_id) metal_free(d_tu_pch_id);
+    if (local_pch_ctx.num_pchs > 0u) gpu_release_multi_pch(local_pch_ctx);
+    gpu_frontend_invalidate_pp_cache();
     HostVfsBuilder::free_gpu(vfs);
 
     double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - wall_t0).count();
@@ -388,15 +429,27 @@ static int run_compile(const CliOpts& opt) {
                             (opt.arch == ARCH_B_TU_WARP)   ? "B" :
                             (opt.arch == ARCH_C_FUNC_DIRECT) ? "C" : "D";
         if (opt.arch == ARCH_D_IR_PIPELINE) {
-            fprintf(stderr,
-                "[gpucc-metal arch=%s] TUs=%u Funcs=%u Tokens=%u CodeBytes=%llu | "
-                "VFS=%.1fms PP=%.1fms DFA=%.2fms Tok=%.2fms Idx=%.2fms | "
-                "Decl=%.1fms Sort=%.2fms IR=%.1fms Opt=%.2fms Lower=%.2fms ELF=%.2fms D2H=%.2fms | Wall=%.1fms\n",
-                aname, prof.total_tus, prof.total_funcs, prof.total_tokens, (unsigned long long)prof.total_code_bytes,
-                prof.host_vfs_ms, prof.gpu_preprocess_ms, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, prof.gpu_struct_idx_ms,
-                prof.gpu_decl_pass_ms, prof.gpu_func_sort_ms, prof.gpu_func_parse_ir_ms,
-                prof.gpu_ir_opt_regalloc_ms, prof.gpu_x86_lower_ms,
-                prof.gpu_elf_build_ms, prof.d2h_ms, prof.total_wall_ms);
+            if (npchs > 0u) {
+                fprintf(stderr,
+                    "[gpucc-metal arch=%s] TUs=%u Funcs=%u Tokens=%u CodeBytes=%llu | "
+                    "VFS=%.1fms PCH(%u)=%.1fms PP=%.1fms DFA=%.2fms Tok=%.2fms Idx=%.2fms | "
+                    "Decl=%.1fms Sort=%.2fms IR=%.1fms Opt=%.2fms Lower=%.2fms ELF=%.2fms D2H=%.2fms | Wall=%.1fms\n",
+                    aname, prof.total_tus, prof.total_funcs, prof.total_tokens, (unsigned long long)prof.total_code_bytes,
+                    prof.host_vfs_ms, npchs, pch_build_ms, prof.gpu_preprocess_ms, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, prof.gpu_struct_idx_ms,
+                    prof.gpu_decl_pass_ms, prof.gpu_func_sort_ms, prof.gpu_func_parse_ir_ms,
+                    prof.gpu_ir_opt_regalloc_ms, prof.gpu_x86_lower_ms,
+                    prof.gpu_elf_build_ms, prof.d2h_ms, prof.total_wall_ms);
+            } else {
+                fprintf(stderr,
+                    "[gpucc-metal arch=%s] TUs=%u Funcs=%u Tokens=%u CodeBytes=%llu | "
+                    "VFS=%.1fms PP=%.1fms DFA=%.2fms Tok=%.2fms Idx=%.2fms | "
+                    "Decl=%.1fms Sort=%.2fms IR=%.1fms Opt=%.2fms Lower=%.2fms ELF=%.2fms D2H=%.2fms | Wall=%.1fms\n",
+                    aname, prof.total_tus, prof.total_funcs, prof.total_tokens, (unsigned long long)prof.total_code_bytes,
+                    prof.host_vfs_ms, prof.gpu_preprocess_ms, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, prof.gpu_struct_idx_ms,
+                    prof.gpu_decl_pass_ms, prof.gpu_func_sort_ms, prof.gpu_func_parse_ir_ms,
+                    prof.gpu_ir_opt_regalloc_ms, prof.gpu_x86_lower_ms,
+                    prof.gpu_elf_build_ms, prof.d2h_ms, prof.total_wall_ms);
+            }
         } else {
             fprintf(stderr,
                 "[gpucc-metal arch=%s] TUs=%u Funcs=%u Tokens=%u CodeBytes=%llu | "
@@ -539,7 +592,8 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
         std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
         w_str(req, cwd);
         static const char* ENV_KEYS[] = {
-            "GPUCC_SYSROOT", "GPUCC_LINKER", "GPUCC_SHADER_DIR", "GPUCC_INCLUDE_DIR", "GPUCC_TRACE"
+            "GPUCC_SYSROOT", "GPUCC_LINKER", "GPUCC_SHADER_DIR", "GPUCC_INCLUDE_DIR", "GPUCC_TRACE",
+            "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH"
         };
         std::vector<std::pair<std::string, std::string>> envs;
         for (const char* k : ENV_KEYS) {

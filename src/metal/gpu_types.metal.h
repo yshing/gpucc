@@ -456,6 +456,13 @@ inline device const char* tu_str_ptr(device const TuEnv& env, device const char*
     return (env.wave_src ? env.wave_src : d_src) + off;
 }
 
+inline uint32_t tu_tag_src_off(device const TuEnv& env, device const char* cur_src, uint32_t off) {
+    if (env.pch_src != nullptr && cur_src == env.pch_src && env.pch_src != env.wave_src && !(off & 0xC0000000u)) {
+        return off | 0x40000000u;
+    }
+    return off;
+}
+
 // Iterative struct/union field lookup (including nested anonymous structs/unions)
 template <typename NameP>
 GPUCC_NOINLINE bool tu_find_field(
