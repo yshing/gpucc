@@ -340,6 +340,167 @@ struct IrFuncMeta {
     int32_t  callee_save_base;
 };
 
+static constexpr uint32_t PAR_MAX_FUNCS           = 64u;
+static constexpr uint32_t PAR_MAX_CHUNKS_PER_FUNC = 32u;
+static constexpr uint32_t PAR_MAX_CHUNKS          = 1024u;
+static constexpr uint32_t PAR_TARGET_CHUNK_TOKS   = 1024u;
+
+struct ParChunkResult {
+    uint32_t par_fid;
+    uint32_t chunk_idx;
+    uint32_t tok_start;
+    uint32_t tok_end;
+    uint32_t ir_off;
+    uint32_t ir_len;
+    int32_t  frame_used;
+    int32_t  default_pos;
+    uint32_t num_cases;
+    uint32_t num_breaks;
+    uint32_t num_exits;
+    uint32_t num_conts;
+    uint32_t num_rets;
+    uint32_t num_labels;
+    uint32_t num_gotos;
+    uint32_t abort_flag;
+    int32_t  err_code;
+    uint32_t _pad;
+
+    SwitchCaseRec cases[256];
+    uint32_t      break_patches[256];
+    uint32_t      exit_patches[128];
+    uint32_t      cont_patches[128];
+    uint32_t      ret_patches[128];
+    LabelRec      labels[128];
+    GotoPatch     gotos[256];
+};
+
+struct ParFuncDesc {
+    uint32_t jid;
+    uint8_t  mode;
+    uint8_t  has_outer_loop;
+    uint8_t  pad0;
+    uint8_t  pad1;
+    uint32_t split_lbrace;
+    uint32_t split_rbrace;
+    uint32_t seq_start_tok;
+    uint32_t seq_end_tok;
+    uint32_t num_chunks;
+    uint32_t chunk_base;
+    uint32_t chunk_start[PAR_MAX_CHUNKS_PER_FUNC];
+    uint32_t chunk_end[PAR_MAX_CHUNKS_PER_FUNC];
+
+    uint32_t skel_ok;
+    uint32_t skel_ir_off;
+    uint32_t skel_ir_len;
+    uint32_t hole_ir_pos;
+    uint32_t suffix_skel_pos;
+    uint32_t frame_imm_at;
+    uint32_t sw_j_disp;
+    int32_t  sw_expr_slot;
+    uint32_t sw_expr_tid;
+    int32_t  skel_frame_used;
+    uint32_t skel_epi_pos;
+    uint32_t skel_cont_pos;
+    uint32_t skel_brk_pos;
+    uint32_t skel_num_labels;
+    uint32_t skel_num_gotos;
+    uint32_t ret_tid;
+    int32_t  sret_rbp_off;
+    int32_t  rsa_rbp_off;
+    uint32_t va_gp_start;
+    uint32_t va_fp_start;
+    int32_t  va_overflow_off;
+    uint32_t snap_num_locals;
+    uint32_t snap_num_ltypedefs;
+    uint32_t snap_scope_depth;
+    uint32_t _pad2;
+
+    LocalVar          snap_locals[2048];
+    int16_t           snap_local_hash[256];
+    LocalTypedefEntry snap_ltypedefs[128];
+    uint32_t          snap_scope_base[64];
+    uint32_t          snap_ltypedef_base[64];
+    int32_t           snap_scope_frame_base[64];
+    uint32_t          snap_scope_label_base[64];
+    LabelRec          skel_labels[1024];
+    GotoPatch         skel_gotos[2048];
+};
+
+struct ParPlanArgs {
+    uint64_t d_ts;
+    uint64_t d_jobs;
+    uint64_t d_sorted_job_idx;
+    uint64_t d_par_funcs;
+    uint64_t d_par_chunks;
+    uint64_t d_job_par_id;
+    uint64_t d_par_ctrl;
+    uint32_t cand_n;
+    uint32_t par_min_toks;
+    uint32_t par_min_region;
+    uint32_t max_par_chunks;
+};
+
+struct ParStitchArgs {
+    uint64_t d_src;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_ir_arena;
+    uint64_t d_ir_bump;
+    uint64_t d_meta;
+    uint64_t d_par_funcs;
+    uint64_t d_par_chunks;
+    uint64_t d_fallback_jids;
+    uint64_t d_fallback_cnt;
+    uint32_t n_par_funcs;
+    uint32_t ir_arena_cap;
+};
+
+struct ArchDParseSkelArgs {
+    uint64_t d_ts;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_scratches;
+    uint64_t d_ir_arena;
+    uint64_t d_ir_bump;
+    uint64_t d_meta;
+    uint64_t d_par_funcs;
+    uint32_t n_par_funcs;
+    uint32_t ir_arena_cap;
+};
+
+struct ArchDParseChunksRestArgs {
+    uint64_t d_ts;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_sorted_job_idx;
+    uint64_t d_job_par_id;
+    uint64_t d_next_chunk;
+    uint64_t d_next_job;
+    uint64_t d_scratches;
+    uint64_t d_ir_arena;
+    uint64_t d_ir_bump;
+    uint64_t d_meta;
+    uint64_t d_par_funcs;
+    uint64_t d_par_chunks;
+    uint32_t n_par_chunks;
+    uint32_t num_jobs;
+    uint32_t ir_arena_cap;
+    uint32_t _pad;
+};
+
+struct ArchDParseFallbackArgs {
+    uint64_t d_ts;
+    uint64_t d_envs;
+    uint64_t d_jobs;
+    uint64_t d_fallback_jids;
+    uint64_t d_scratches;
+    uint64_t d_ir_arena;
+    uint64_t d_ir_bump;
+    uint64_t d_meta;
+    uint32_t n_fb;
+    uint32_t ir_arena_cap;
+};
+
 // Kernel argument structs (MUST match src/metal/arch_d.metal & gpu_elf.metal.h)
 struct DeclPassArgs {
     uint64_t d_ts;
@@ -742,9 +903,139 @@ void gpu_run_backend_arch_d(
     void* d_scratches = nullptr;
     METAL_CHECK(metal_malloc(&d_scratches, (size_t)num_workers * sizeof(mtl_d::FuncScratch)));
 
-    // D1: Parse to Compact Micro-Op IR
+    // D1: Parse to Compact Micro-Op IR (with Intra-Function Parallel Splitting!)
     t0 = now_ms();
-    if (total_funcs > 0u) {
+    const bool tr_par = (getenv("GPUCC_TRACE") != nullptr);
+    const bool enable_par_split = (getenv("GPUCC_NO_PAR_SPLIT") == nullptr) && (total_funcs > 0u);
+    bool ran_par = false;
+    if (enable_par_split) {
+        uint32_t cand_n = std::min(mtl_d::PAR_MAX_FUNCS, total_funcs);
+        void* d_par_funcs     = nullptr;
+        void* d_par_chunks    = nullptr;
+        void* d_job_par_id    = nullptr;
+        void* d_par_ctrl      = nullptr;
+        void* d_fallback_jids = nullptr;
+        METAL_CHECK(metal_malloc(&d_par_funcs,     (size_t)mtl_d::PAR_MAX_FUNCS * sizeof(mtl_d::ParFuncDesc)));
+        METAL_CHECK(metal_malloc(&d_par_chunks,    (size_t)mtl_d::PAR_MAX_CHUNKS * sizeof(mtl_d::ParChunkResult)));
+        METAL_CHECK(metal_malloc(&d_job_par_id,    (size_t)job_alloc * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_par_ctrl,      8u * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc(&d_fallback_jids, (size_t)mtl_d::PAR_MAX_FUNCS * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_job_par_id, 0xFF, (size_t)job_alloc * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_par_ctrl,   0x00, 8u * sizeof(uint32_t)));
+
+        // D1a: Plan splits over largest functions
+        mtl_d::ParPlanArgs pla{};
+        pla.d_ts = (uint64_t)d_ts;
+        pla.d_jobs = (uint64_t)d_jobs;
+        pla.d_sorted_job_idx = (uint64_t)d_vals_out;
+        pla.d_par_funcs = (uint64_t)d_par_funcs;
+        pla.d_par_chunks = (uint64_t)d_par_chunks;
+        pla.d_job_par_id = (uint64_t)d_job_par_id;
+        pla.d_par_ctrl = (uint64_t)d_par_ctrl;
+        pla.cand_n = cand_n;
+        pla.par_min_toks = 2000u;
+        pla.par_min_region = 1200u;
+        pla.max_par_chunks = mtl_d::PAR_MAX_CHUNKS;
+        METAL_CHECK(metal_launch(lib_name, "k_par_plan_splits", cand_n, 1, pla));
+        METAL_CHECK(metal_sync());
+
+        uint32_t h_ctrl[8] = {};
+        METAL_CHECK(metal_memcpy(h_ctrl, d_par_ctrl, sizeof(h_ctrl), metalMemcpyDeviceToHost));
+        uint32_t n_par_funcs  = std::min(h_ctrl[0], mtl_d::PAR_MAX_FUNCS);
+        uint32_t n_par_chunks = std::min(h_ctrl[1], mtl_d::PAR_MAX_CHUNKS);
+
+        if (n_par_funcs > 0u && n_par_chunks > 0u) {
+            ran_par = true;
+            // D1b: Compile skeletons in parallel
+            mtl_d::ArchDParseSkelArgs sa{};
+            sa.d_ts = (uint64_t)d_ts;
+            sa.d_envs = (uint64_t)d_envs;
+            sa.d_jobs = (uint64_t)d_jobs;
+            sa.d_scratches = (uint64_t)d_scratches;
+            sa.d_ir_arena = (uint64_t)d_ir_arena;
+            sa.d_ir_bump = (uint64_t)d_bumps + 4ull;
+            sa.d_meta = (uint64_t)d_ir_meta;
+            sa.d_par_funcs = (uint64_t)d_par_funcs;
+            sa.n_par_funcs = n_par_funcs;
+            sa.ir_arena_cap = IR_ARENA_CAP;
+            METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_skeletons" : "k_arch_d_parse_skeletons", n_par_funcs, 1, sa));
+            METAL_CHECK(metal_sync());
+
+            // D1c: Steal parallel chunks first, then all remaining unsplit functions
+            mtl_d::ArchDParseChunksRestArgs cra{};
+            cra.d_ts = (uint64_t)d_ts;
+            cra.d_envs = (uint64_t)d_envs;
+            cra.d_jobs = (uint64_t)d_jobs;
+            cra.d_sorted_job_idx = (uint64_t)d_vals_out;
+            cra.d_job_par_id = (uint64_t)d_job_par_id;
+            cra.d_next_chunk = (uint64_t)d_bumps + 24ull;
+            cra.d_next_job = (uint64_t)d_bumps + 0ull;
+            cra.d_scratches = (uint64_t)d_scratches;
+            cra.d_ir_arena = (uint64_t)d_ir_arena;
+            cra.d_ir_bump = (uint64_t)d_bumps + 4ull;
+            cra.d_meta = (uint64_t)d_ir_meta;
+            cra.d_par_funcs = (uint64_t)d_par_funcs;
+            cra.d_par_chunks = (uint64_t)d_par_chunks;
+            cra.n_par_chunks = n_par_chunks;
+            cra.num_jobs = total_funcs;
+            cra.ir_arena_cap = IR_ARENA_CAP;
+            cra._pad = 0u;
+            METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_chunks_and_rest" : "k_arch_d_parse_chunks_and_rest", num_workers, 1, cra));
+            METAL_CHECK(metal_sync());
+
+            // D1d: Parallel stitch skeleton + chunks into contiguous IR
+            mtl_d::ParStitchArgs sta{};
+            sta.d_src = (uint64_t)ts.d_src;
+            sta.d_envs = (uint64_t)d_envs;
+            sta.d_jobs = (uint64_t)d_jobs;
+            sta.d_ir_arena = (uint64_t)d_ir_arena;
+            sta.d_ir_bump = (uint64_t)d_bumps + 4ull;
+            sta.d_meta = (uint64_t)d_ir_meta;
+            sta.d_par_funcs = (uint64_t)d_par_funcs;
+            sta.d_par_chunks = (uint64_t)d_par_chunks;
+            sta.d_fallback_jids = (uint64_t)d_fallback_jids;
+            sta.d_fallback_cnt = (uint64_t)d_par_ctrl + 20ull; // [5]
+            sta.n_par_funcs = n_par_funcs;
+            sta.ir_arena_cap = IR_ARENA_CAP;
+            METAL_CHECK(metal_launch(lib_name, "k_par_stitch", n_par_funcs, 128, sta));
+            METAL_CHECK(metal_sync());
+
+            // D1e: Fallback compile any aborted split functions unsplit
+            uint32_t n_fb = 0u;
+            METAL_CHECK(metal_memcpy(&n_fb, (uint8_t*)d_par_ctrl + 20u, sizeof(uint32_t), metalMemcpyDeviceToHost));
+            if (n_fb > mtl_d::PAR_MAX_FUNCS) n_fb = mtl_d::PAR_MAX_FUNCS;
+            if (n_fb > 0u) {
+                mtl_d::ArchDParseFallbackArgs fba{};
+                fba.d_ts = (uint64_t)d_ts;
+                fba.d_envs = (uint64_t)d_envs;
+                fba.d_jobs = (uint64_t)d_jobs;
+                fba.d_fallback_jids = (uint64_t)d_fallback_jids;
+                fba.d_scratches = (uint64_t)d_scratches;
+                fba.d_ir_arena = (uint64_t)d_ir_arena;
+                fba.d_ir_bump = (uint64_t)d_bumps + 4ull;
+                fba.d_meta = (uint64_t)d_ir_meta;
+                fba.n_fb = n_fb;
+                fba.ir_arena_cap = IR_ARENA_CAP;
+                METAL_CHECK(metal_launch(lib_name, is_arm64 ? "k_arch_d_arm64_parse_fallback" : "k_arch_d_parse_fallback", n_fb, 1, fba));
+                METAL_CHECK(metal_sync());
+            }
+
+            if (tr_par) {
+                fprintf(stderr, "[TRACE-PAR] funcs=%u chunks=%u (sw=%u if=%u seq=%u) fb=%u\n",
+                        n_par_funcs, n_par_chunks, h_ctrl[2], h_ctrl[3], h_ctrl[4], n_fb);
+            }
+        } else if (tr_par) {
+            fprintf(stderr, "[TRACE-PAR] funcs=0 chunks=0\n");
+        }
+
+        metal_free(d_par_funcs);
+        metal_free(d_par_chunks);
+        metal_free(d_job_par_id);
+        metal_free(d_par_ctrl);
+        metal_free(d_fallback_jids);
+    }
+
+    if (!ran_par && total_funcs > 0u) {
         mtl_d::ArchDParseToIrArgs pa{};
         pa.d_ts = (uint64_t)d_ts;
         pa.d_envs = (uint64_t)d_envs;

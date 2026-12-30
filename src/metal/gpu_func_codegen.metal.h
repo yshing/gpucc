@@ -163,6 +163,100 @@ struct FuncScratch {
     DeclScratch       dscr;
 };
 
+constant constexpr uint32_t PAR_MAX_FUNCS           = 64u;
+constant constexpr uint32_t PAR_MAX_CHUNKS_PER_FUNC = 32u;
+constant constexpr uint32_t PAR_MAX_CHUNKS          = 1024u;
+constant constexpr uint32_t PAR_TARGET_CHUNK_TOKS   = 1024u;
+
+enum ParSplitMode : uint8_t {
+    PAR_NONE    = 0,
+    PAR_SWITCH  = 1,
+    PAR_IFCHAIN = 2,
+    PAR_SEQ     = 3,
+};
+
+struct ParChunkResult {
+    uint32_t par_fid;
+    uint32_t chunk_idx;
+    uint32_t tok_start;
+    uint32_t tok_end;
+    uint32_t ir_off;
+    uint32_t ir_len;
+    int32_t  frame_used;
+    int32_t  default_pos;
+    uint32_t num_cases;
+    uint32_t num_breaks;
+    uint32_t num_exits;
+    uint32_t num_conts;
+    uint32_t num_rets;
+    uint32_t num_labels;
+    uint32_t num_gotos;
+    uint32_t abort_flag;
+    int32_t  err_code;
+    uint32_t _pad;
+
+    SwitchCaseRec cases[256];
+    uint32_t      break_patches[256];
+    uint32_t      exit_patches[128];
+    uint32_t      cont_patches[128];
+    uint32_t      ret_patches[128];
+    LabelRec      labels[128];
+    GotoPatch     gotos[256];
+};
+
+struct ParFuncDesc {
+    uint32_t jid;
+    uint8_t  mode;
+    uint8_t  has_outer_loop;
+    uint8_t  pad0;
+    uint8_t  pad1;
+    uint32_t split_lbrace;
+    uint32_t split_rbrace;
+    uint32_t seq_start_tok;
+    uint32_t seq_end_tok;
+    uint32_t num_chunks;
+    uint32_t chunk_base;
+    uint32_t chunk_start[PAR_MAX_CHUNKS_PER_FUNC];
+    uint32_t chunk_end[PAR_MAX_CHUNKS_PER_FUNC];
+
+    // Filled by skeleton pass
+    uint32_t skel_ok;
+    uint32_t skel_ir_off;
+    uint32_t skel_ir_len;
+    uint32_t hole_ir_pos;
+    uint32_t suffix_skel_pos;
+    uint32_t frame_imm_at;
+    uint32_t sw_j_disp;
+    int32_t  sw_expr_slot;
+    uint32_t sw_expr_tid;
+    int32_t  skel_frame_used;
+    uint32_t skel_epi_pos;
+    uint32_t skel_cont_pos;
+    uint32_t skel_brk_pos;
+    uint32_t skel_num_labels;
+    uint32_t skel_num_gotos;
+    uint32_t ret_tid;
+    int32_t  sret_rbp_off;
+    int32_t  rsa_rbp_off;
+    uint32_t va_gp_start;
+    uint32_t va_fp_start;
+    int32_t  va_overflow_off;
+    uint32_t snap_num_locals;
+    uint32_t snap_num_ltypedefs;
+    uint32_t snap_scope_depth;
+    uint32_t _pad2;
+
+    LocalVar          snap_locals[FC_MAX_LOCALS];
+    int16_t           snap_local_hash[256];
+    LocalTypedefEntry snap_ltypedefs[FC_MAX_LTYPEDEFS];
+    uint32_t          snap_scope_base[FC_MAX_SCOPES];
+    uint32_t          snap_ltypedef_base[FC_MAX_SCOPES];
+    int32_t           snap_scope_frame_base[FC_MAX_SCOPES];
+    uint32_t          snap_scope_label_base[FC_MAX_SCOPES];
+    LabelRec          skel_labels[FC_MAX_LABELS];
+    GotoPatch         skel_gotos[FC_MAX_GOTOS];
+};
+
 // Operator precedence table for binary ops (excluding &&, ||, ?:, =, ,)
 inline int fc_bin_prec(uint8_t k) {
     switch (k) {
@@ -311,6 +405,15 @@ struct FuncCompilerT {
     uint32_t vm_sp;
     uint32_t val_sp;
     uint32_t call_sp;
+
+    device ParFuncDesc*    par_desc;
+    device ParChunkResult* par_chunk_res;
+    uint32_t               par_root_scope_depth;
+    int32_t                par_outer_loop_depth;
+    bool                   par_in_chunk;
+    bool                   par_chunk_abort;
+    bool                   par_ifchain_top;
+    bool                   par_ifchain_has_more;
 
     inline LocalTypedefTable get_ltabs() const {
         LocalTypedefTable lt;
@@ -1799,8 +1902,10 @@ struct FuncCompilerT {
                         else if (tk == TK_RPAREN) { pd--; if (pd == 0) break; }
                         ce++;
                     }
+                    uint8_t top_if = (par_in_chunk && par_ifchain_top && vm_sp == 0u) ? 1u : 0u;
+                    if (top_if) par_ifchain_top = false;
                     int64_t cv = 0;
-                    if (pd == 0 && try_eval_const_cond(cs, ce, cv)) {
+                    if (!top_if && pd == 0 && try_eval_const_cond(cs, ce, cv)) {
                         cur.pos = ce + 1u;
                         if (cv != 0) {
                             vm_push(FuncVmFrame{VM_IF, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -1813,7 +1918,7 @@ struct FuncCompilerT {
                         }
                         break;
                     }
-                    vm_push(FuncVmFrame{VM_IF, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_IF, 0u, 0u, top_if, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_EXPR, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     break;
                 }
@@ -1933,6 +2038,22 @@ struct FuncCompilerT {
                 if (cur.pos >= cur.end || cur.kind() == TK_EOF || cur.kind() == TK_RBRACE) {
                     cur.match(TK_RBRACE);
                     pop_scope();
+                } else if (par_desc != nullptr &&
+                           (par_desc->mode == PAR_SEQ || par_desc->mode == PAR_IFCHAIN) &&
+                           !par_desc->skel_ok && cur.pos == par_desc->seq_start_tok) {
+                    par_desc->hole_ir_pos     = a.pos;
+                    par_desc->suffix_skel_pos = a.pos;
+                    par_desc->skel_frame_used = max_frame_used;
+                    par_desc->skel_cont_pos   = UINT32_MAX;
+                    par_desc->skel_brk_pos    = UINT32_MAX;
+                    if (loop_depth > 0u) {
+                        par_desc->has_outer_loop = 1u;
+                        par_outer_loop_depth = (int32_t)loop_depth;
+                    }
+                    snapshot_par_state(*par_desc);
+                    par_desc->skel_ok = 1u;
+                    cur.pos = par_desc->seq_end_tok;
+                    vm_push(FuncVmFrame{VM_BLOCK, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
                     vm_push(FuncVmFrame{VM_BLOCK, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
@@ -1946,10 +2067,33 @@ struct FuncCompilerT {
                     ExprVal cv = val_pop();
                     cur.match(TK_RPAREN);
                     uint32_t j_else = emit_branch_cond(ty_decay(*env, cv.type_id), true);
-                    vm_push(FuncVmFrame{VM_IF, 1u, 0u, 0u, j_else, 0u, 0u, 0u, 0, 0, {}});
+                    vm_push(FuncVmFrame{VM_IF, 1u, 0u, fr.flag, j_else, 0u, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else if (fr.phase == 1u) {
-                    if (cur.match(TK_ELSE)) {
+                    if (par_in_chunk && fr.flag != 0u && par_chunk_res != nullptr) {
+                        if (cur.pos < cur.end && cur.kind() == TK_ELSE) {
+                            cur.pos++;
+                            uint32_t j_end = a.jmp_rel32();
+                            if (par_chunk_res->num_exits < 128u) {
+                                par_chunk_res->exit_patches[par_chunk_res->num_exits++] = j_end;
+                            } else {
+                                par_chunk_abort = true;
+                            }
+                            a.patch_branch(fr.u0, a.pos);
+                            if (cur.kind() == TK_IF) par_ifchain_top = true;
+                            vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                        } else if (cur.pos >= cur.end && par_ifchain_has_more) {
+                            uint32_t j_end = a.jmp_rel32();
+                            if (par_chunk_res->num_exits < 128u) {
+                                par_chunk_res->exit_patches[par_chunk_res->num_exits++] = j_end;
+                            } else {
+                                par_chunk_abort = true;
+                            }
+                            a.patch_branch(fr.u0, a.pos);
+                        } else {
+                            a.patch_branch(fr.u0, a.pos);
+                        }
+                    } else if (cur.match(TK_ELSE)) {
                         uint32_t j_end = a.jmp_rel32();
                         a.patch_branch(fr.u0, a.pos);
                         vm_push(FuncVmFrame{VM_IF, 2u, 0u, 0u, j_end, 0u, 0u, 0u, 0, 0, {}});
@@ -1975,9 +2119,16 @@ struct FuncCompilerT {
                     vm_push(FuncVmFrame{VM_WHILE, 1u, 0u, 0u, fr.u0, j_exit, 0u, 0u, 0, 0, {}});
                     vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
                 } else {
+                    if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                        par_desc->skel_cont_pos = fr.u0;
+                    }
                     a.patch_branch(a.jmp_rel32(), fr.u0);
                     a.patch_branch(fr.u1, a.pos);
                     if (loop_depth > 0u) {
+                        if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                            par_desc->skel_brk_pos = a.pos;
+                            par_outer_loop_depth = -1;
+                        }
                         LoopFrame lf = sc->loops[--loop_depth];
                         for (uint32_t i = lf.break_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], a.pos);
                         for (uint32_t i = lf.cont_start; i < num_conts; i++) {
@@ -1994,6 +2145,9 @@ struct FuncCompilerT {
 
                 if (fr.phase == 0u) {
                     uint32_t cond_pos = a.pos;
+                    if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                        par_desc->skel_cont_pos = cond_pos;
+                    }
                     if (loop_depth > 0u) {
                         LoopFrame lf = sc->loops[loop_depth - 1u];
                         for (uint32_t i = lf.cont_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], cond_pos);
@@ -2010,6 +2164,10 @@ struct FuncCompilerT {
                     uint32_t j_back = emit_branch_cond(ty_decay(*env, cv.type_id), false);
                     a.patch_branch(j_back, fr.u0);
                     if (loop_depth > 0u) {
+                        if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                            par_desc->skel_brk_pos = a.pos;
+                            par_outer_loop_depth = -1;
+                        }
                         LoopFrame lf = sc->loops[--loop_depth];
                         for (uint32_t i = lf.break_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], a.pos);
                         num_breaks = lf.break_start;
@@ -2065,6 +2223,9 @@ struct FuncCompilerT {
                     // After body: patch continue -> step_pos, compile step, jump back to cond_top
                     uint32_t after_body_tok = cur.pos;
                     uint32_t step_pos = a.pos;
+                    if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                        par_desc->skel_cont_pos = step_pos;
+                    }
                     if (loop_depth > 0u) {
                         LoopFrame lf = sc->loops[loop_depth - 1u];
                         for (uint32_t i = lf.cont_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], step_pos);
@@ -2079,6 +2240,10 @@ struct FuncCompilerT {
                         a.patch_branch(a.jmp_rel32(), fr.u0);
                         if (fr.u1 != UINT32_MAX) a.patch_branch(fr.u1, a.pos);
                         if (loop_depth > 0u) {
+                            if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                                par_desc->skel_brk_pos = a.pos;
+                                par_outer_loop_depth = -1;
+                            }
                             LoopFrame lf = sc->loops[--loop_depth];
                             for (uint32_t i = lf.break_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], a.pos);
                             num_breaks = lf.break_start;
@@ -2093,6 +2258,10 @@ struct FuncCompilerT {
                     a.patch_branch(a.jmp_rel32(), fr.u0);
                     if (fr.u1 != UINT32_MAX) a.patch_branch(fr.u1, a.pos);
                     if (loop_depth > 0u) {
+                        if (par_desc != nullptr && par_outer_loop_depth > 0 && loop_depth == (uint32_t)par_outer_loop_depth) {
+                            par_desc->skel_brk_pos = a.pos;
+                            par_outer_loop_depth = -1;
+                        }
                         LoopFrame lf = sc->loops[--loop_depth];
                         for (uint32_t i = lf.break_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], a.pos);
                         num_breaks = lf.break_start;
@@ -2113,6 +2282,25 @@ struct FuncCompilerT {
                     int32_t slot = alloc_stack(8u, 8u);
                     a.mov_mr64(RBP, slot, RAX);
                     uint32_t dj = a.jmp_rel32();
+                    if (par_desc != nullptr && par_desc->mode == PAR_SWITCH &&
+                        !par_desc->skel_ok && cur.pos == par_desc->split_lbrace) {
+                        par_desc->sw_j_disp       = dj;
+                        par_desc->sw_expr_slot    = slot;
+                        par_desc->sw_expr_tid     = etid;
+                        par_desc->hole_ir_pos     = a.pos;
+                        par_desc->suffix_skel_pos = a.pos;
+                        par_desc->skel_frame_used = max_frame_used;
+                        par_desc->skel_cont_pos   = UINT32_MAX;
+                        par_desc->skel_brk_pos    = UINT32_MAX;
+                        if (loop_depth > 0u) {
+                            par_desc->has_outer_loop = 1u;
+                            par_outer_loop_depth = (int32_t)loop_depth;
+                        }
+                        snapshot_par_state(*par_desc);
+                        par_desc->skel_ok = 1u;
+                        cur.pos = par_desc->split_rbrace + 1u;
+                        break;
+                    }
                     if (switch_depth < FC_MAX_SWITCHES) {
                         sc->switches[switch_depth++] = SwitchFrame{dj, num_cases, 0u, -1, num_breaks, etid, slot};
                     }
@@ -4009,6 +4197,13 @@ struct FuncCompilerT {
         sizeof_depth = 0u;
         err_code = 0;
         vm_sp = val_sp = call_sp = 0u;
+        par_root_scope_depth = 0u;
+        par_outer_loop_depth = -1;
+        par_in_chunk = false;
+        par_chunk_abort = false;
+        par_ifchain_top = false;
+        par_ifchain_has_more = false;
+        par_chunk_res = nullptr;
         for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
 
         // Prologue
@@ -4214,6 +4409,171 @@ struct FuncCompilerT {
 
         uint32_t aligned_frame = (uint32_t)((max_frame_used + 15) & ~15);
         a.patch32(frame_imm_at, aligned_frame);
+
+        if (par_desc != nullptr && par_desc->skel_ok) {
+            par_desc->frame_imm_at = frame_imm_at;
+            par_desc->skel_epi_pos = epilogue_pos;
+            par_desc->skel_ir_len  = a.pos;
+            if (max_frame_used > par_desc->skel_frame_used) {
+                par_desc->skel_frame_used = max_frame_used;
+            }
+            if (a.overflow || err_code != 0 || num_labels > FC_MAX_LABELS || num_gotos > FC_MAX_GOTOS) {
+                par_desc->skel_ok = 0u;
+                if (err_code == 0) err_code = -96;
+            } else {
+                par_desc->skel_num_labels = num_labels;
+                for (uint32_t l = 0u; l < num_labels; l++) par_desc->skel_labels[l] = sc->labels[l];
+                uint32_t ug = 0u;
+                for (uint32_t g = 0u; g < num_gotos; g++) {
+                    if (a.is_branch_unresolved(sc->gotos[g].jmp_disp_at)) {
+                        par_desc->skel_gotos[ug++] = sc->gotos[g];
+                    }
+                }
+                par_desc->skel_num_gotos = ug;
+            }
+        }
+    }
+
+    GPUCC_NOINLINE void snapshot_par_state(device ParFuncDesc& pd) {
+        pd.ret_tid            = ret_tid;
+        pd.sret_rbp_off       = sret_rbp_off;
+        pd.rsa_rbp_off        = rsa_rbp_off;
+        pd.va_gp_start        = va_gp_start;
+        pd.va_fp_start        = va_fp_start;
+        pd.va_overflow_off    = va_overflow_off;
+        pd.snap_num_locals    = num_locals;
+        pd.snap_num_ltypedefs = num_ltypedefs;
+        pd.snap_scope_depth   = scope_depth;
+        for (uint32_t i = 0u; i < num_locals; i++) pd.snap_locals[i] = sc->locals[i];
+        for (uint32_t b = 0u; b < 256u; b++) pd.snap_local_hash[b] = sc->local_hash[b];
+        for (uint32_t i = 0u; i < num_ltypedefs; i++) pd.snap_ltypedefs[i] = sc->ltypedefs[i];
+        for (uint32_t i = 0u; i < scope_depth; i++) {
+            pd.snap_scope_base[i]       = sc->scope_base[i];
+            pd.snap_ltypedef_base[i]    = sc->ltypedef_base[i];
+            pd.snap_scope_frame_base[i] = sc->scope_frame_base[i];
+            pd.snap_scope_label_base[i] = sc->scope_label_base[i];
+        }
+    }
+
+    GPUCC_NOINLINE void compile_par_chunk(device const ParFuncDesc& pd, device ParChunkResult& res) {
+        ret_tid              = pd.ret_tid;
+        sret_rbp_off         = pd.sret_rbp_off;
+        rsa_rbp_off          = pd.rsa_rbp_off;
+        va_gp_start          = pd.va_gp_start;
+        va_fp_start          = pd.va_fp_start;
+        va_overflow_off      = pd.va_overflow_off;
+        frame_used           = pd.skel_frame_used;
+        max_frame_used       = pd.skel_frame_used;
+        num_locals           = pd.snap_num_locals;
+        num_ltypedefs        = pd.snap_num_ltypedefs;
+        scope_depth          = pd.snap_scope_depth;
+        num_breaks = num_conts = num_cases = num_labels = num_gotos = num_rets = 0u;
+        switch_depth = loop_depth = 0u;
+        static_seq           = (res.chunk_idx + 1u) * 10000u;
+        cur_inline_id        = 0u;
+        sizeof_depth         = 0u;
+        err_code             = 0;
+        vm_sp = val_sp = call_sp = 0u;
+        par_desc             = nullptr;
+        par_chunk_res        = &res;
+        par_root_scope_depth = scope_depth;
+        par_outer_loop_depth = -1;
+        par_in_chunk         = true;
+        par_chunk_abort      = false;
+        par_ifchain_top      = (pd.mode == PAR_IFCHAIN) && (cur.kind() == TK_IF);
+        par_ifchain_has_more = (pd.mode == PAR_IFCHAIN) && (res.chunk_idx + 1u < pd.num_chunks);
+
+        for (uint32_t i = 0u; i < num_locals; i++) sc->locals[i] = pd.snap_locals[i];
+        for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = pd.snap_local_hash[b];
+        for (uint32_t i = 0u; i < num_ltypedefs; i++) sc->ltypedefs[i] = pd.snap_ltypedefs[i];
+        for (uint32_t i = 0u; i < scope_depth; i++) {
+            sc->scope_base[i]       = pd.snap_scope_base[i];
+            sc->ltypedef_base[i]    = pd.snap_ltypedef_base[i];
+            sc->scope_frame_base[i] = pd.snap_scope_frame_base[i];
+            sc->scope_label_base[i] = 0u;
+        }
+
+        res.num_exits   = 0u;
+        res.default_pos = -1;
+        res.abort_flag  = 0u;
+
+        if (pd.mode == PAR_SWITCH) {
+            switch_depth = 1u;
+            sc->switches[0] = SwitchFrame{UINT32_MAX, 0u, 0u, -1, 0u, pd.sw_expr_tid, pd.sw_expr_slot};
+        }
+
+        if (pd.mode == PAR_IFCHAIN) {
+            vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+            run_vm();
+            if (cur.pos < cur.end) par_chunk_abort = true;
+        } else {
+            while (cur.pos < cur.end && cur.kind() != TK_EOF && !par_chunk_abort && err_code == 0) {
+                uint32_t before = cur.pos;
+                uint8_t k = cur.kind();
+                if (k == TK_SEMI) { cur.pos++; continue; }
+                // Abort chunk cleanly if a bare declaration appears at split root scope
+                if (scope_depth == par_root_scope_depth && k != TK_CASE && k != TK_DEFAULT &&
+                    k != TK_LBRACE && !(k == TK_IDENT && cur.kind(1u) == TK_COLON)) {
+                    LocalTypedefTable lt = get_ltabs();
+                    if (fc_is_type_name_start(cur, *env, &lt)) {
+                        par_chunk_abort = true;
+                        break;
+                    }
+                }
+                vm_push(FuncVmFrame{VM_STMT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0, {}});
+                run_vm();
+                if (cur.pos == before) cur.pos++;
+            }
+        }
+
+        // Resolve intra-chunk gotos immediately
+        for (uint32_t g = 0u; g < num_gotos; g++) {
+            GotoPatch gp = sc->gotos[g];
+            for (uint32_t l = 0u; l < num_labels; l++) {
+                LabelRec lr = sc->labels[l];
+                if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
+                    dev_streq(cur.src + lr.off, lr.len, cur.src + gp.off, gp.len)) {
+                    a.patch_branch(gp.jmp_disp_at, lr.code_pos);
+                    break;
+                }
+            }
+        }
+
+        // Collect unresolved gotos
+        uint32_t ug = 0u;
+        for (uint32_t g = 0u; g < num_gotos; g++) {
+            if (a.is_branch_unresolved(sc->gotos[g].jmp_disp_at)) {
+                if (ug < 256u) res.gotos[ug++] = sc->gotos[g];
+                else { par_chunk_abort = true; break; }
+            }
+        }
+
+        uint32_t nc = (pd.mode == PAR_SWITCH) ? num_cases : 0u;
+        for (uint32_t b = 0u; b < 256u; b++) sc->local_hash[b] = -1;
+
+        if (par_chunk_abort || a.overflow || err_code != 0 ||
+            nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {
+            res.abort_flag = 1u;
+            res.ir_len     = 0u;
+            res.err_code   = a.overflow ? -98 : err_code;
+            return;
+        }
+
+        res.ir_len      = a.pos;
+        res.frame_used  = max_frame_used;
+        res.default_pos = (pd.mode == PAR_SWITCH) ? sc->switches[0].default_pos : -1;
+        res.num_cases   = nc;
+        res.num_breaks  = num_breaks;
+        res.num_conts   = num_conts;
+        res.num_rets    = num_rets;
+        res.num_labels  = num_labels;
+        res.num_gotos   = ug;
+        res.err_code    = 0;
+        for (uint32_t i = 0u; i < nc; i++) res.cases[i] = sc->cases[i];
+        for (uint32_t i = 0u; i < num_breaks; i++) res.break_patches[i] = sc->break_patches[i];
+        for (uint32_t i = 0u; i < num_conts; i++) res.cont_patches[i] = sc->cont_patches[i];
+        for (uint32_t i = 0u; i < num_rets; i++) res.ret_patches[i] = sc->ret_patches[i];
+        for (uint32_t i = 0u; i < num_labels; i++) res.labels[i] = sc->labels[i];
     }
 };
 

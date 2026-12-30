@@ -5,6 +5,12 @@
 #include <vector>
 #include <cstring>
 #include <cstdio>
+#include <chrono>
+
+static inline double now_ms() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
 
 // Host mirrors of Metal shader POD structs (sizes must match byte-for-byte!)
 static constexpr uint32_t PP_BLOOM_WORDS    = 2048u;
@@ -14,6 +20,7 @@ static constexpr uint32_t PP_MAX_IF_DEPTH   = 128u;
 static constexpr uint32_t PP_MAX_PARAMS     = 64u;
 static constexpr uint32_t PP_MAX_HIDESET    = 16u;
 static constexpr uint32_t PP_MAX_EXP_FRAMES = 32u;
+static constexpr uint32_t VFS_DFA_CHUNK     = 256u;
 static constexpr uint32_t LEX_CHUNK         = 32u;
 static constexpr uint32_t LEX_BLOCK         = 128u;
 static constexpr uint32_t IDX_THREADS       = 256u;
@@ -54,15 +61,39 @@ struct PpChunk {
     uint32_t flags;
 };
 
+struct VfsDirEntry {
+    uint32_t global_start;
+    uint32_t global_hash;
+    uint32_t global_end;
+    uint32_t global_nl;
+    uint32_t end_global_nl;
+    uint32_t skip_next;
+    uint32_t skip_endif;
+    uint8_t  kind;
+    uint8_t  gap_flags;
+    int16_t  paren_delta;
+};
+static_assert(sizeof(VfsDirEntry) == 32, "VfsDirEntry size mismatch");
+
+struct VfsFileIndex {
+    uint32_t dir_start;
+    uint32_t dir_count;
+    uint32_t base_nl;
+    uint32_t _pad;
+};
+static_assert(sizeof(VfsFileIndex) == 16, "VfsFileIndex size mismatch");
+
 struct PpIncFrame {
     int32_t  file_id;
-    uint32_t pos;
-    uint32_t len;
-    uint32_t line;
+    uint32_t dir_idx;
+    uint32_t dir_end;
+    uint32_t prev_end;
+    uint32_t prev_nl;
+    uint32_t base_nl;
     uint32_t if_sp_base;
-    uint8_t  in_bcom;
-    uint8_t  _pad[3];
+    uint32_t _pad;
 };
+static_assert(sizeof(PpIncFrame) == 32, "PpIncFrame size mismatch");
 
 struct PpIfFrame {
     uint8_t parent_active;
@@ -139,21 +170,98 @@ struct PpWorkerScratch {
     uint32_t       work_cap;
     char*          out_buf;
     uint32_t       out_cap;
+    char*          clean_buf;
+    uint32_t       clean_cap;
     PpExpFrame*    frames;
     PpPendingCall* calls;
     uint32_t       counter;
+    uint32_t       _pad_ws;
 };
 
 // ============================================================
 // Kernel Arg Structs (must match .metal files identically!)
 // ============================================================
+struct VfsDfaReduceArgs {
+    const char* data;
+    uint64_t*   chunk_trans;
+    uint32_t*   chunk_nl;
+    uint32_t    n;
+    uint32_t    num_chunks;
+};
+
+struct VfsDirCountArgs {
+    const char*     data;
+    const uint64_t* chunk_dfa_pre;
+    uint32_t*       chunk_dcnt;
+    uint8_t*        chunk_st_out;
+    uint32_t        n;
+    uint32_t        num_chunks;
+};
+
+struct VfsDirEmitArgs {
+    const char*     data;
+    const uint32_t* chunk_nl_pre;
+    const uint8_t*  chunk_st;
+    const uint32_t* chunk_dcnt;
+    const uint32_t* chunk_doff;
+    VfsDirEntry*    out_dirs;
+    uint32_t        n;
+    uint32_t        num_chunks;
+};
+
+struct VfsBuildFileIndexArgs {
+    const char*         data;
+    const VfsFileEntry* files;
+    const uint32_t*     chunk_nl_pre;
+    const VfsDirEntry*  raw_dirs;
+    uint32_t*           file_raw_lo;
+    uint32_t*           file_dir_cnt;
+    uint32_t*           file_base_nl;
+    uint32_t            num_files;
+    uint32_t            total_raw_dirs;
+};
+
+struct VfsFinalizeFileDirsArgs {
+    const VfsFileEntry* files;
+    const VfsDirEntry*  raw_dirs;
+    const uint32_t*     file_raw_lo;
+    const uint32_t*     file_dir_cnt;
+    const uint32_t*     file_dir_off;
+    const uint32_t*     file_base_nl;
+    VfsDirEntry*        dirs;
+    uint32_t*           dir_gap_start;
+    VfsFileIndex*       file_index;
+    uint32_t            num_files;
+    uint32_t            _pad;
+};
+
+struct VfsClassifyGapsArgs {
+    const char*     data;
+    const uint32_t* dir_gap_start;
+    VfsDirEntry*    dirs;
+    uint32_t        total_dirs;
+    uint32_t        _pad;
+};
+
+struct PpSplitArgs {
+    const char*     data;
+    const PpChunk*  raw_chunks;
+    uint32_t*       split_cnt;
+    const uint32_t* split_off;
+    PpChunk*        out_chunks;
+    uint32_t        num_raw;
+    uint32_t        _pad;
+};
+
 struct PpPass1Args {
-    GpuVfs           vfs;
-    TuDesc*          d_tus;
-    PpTuMem*         d_tumems;
-    PpWorkerScratch* d_ws;
-    uint32_t         num_tus;
-    uint32_t         _pad;
+    GpuVfs              vfs;
+    TuDesc*             d_tus;
+    PpTuMem*            d_tumems;
+    PpWorkerScratch*    d_ws;
+    const VfsDirEntry*  d_dirs;
+    const VfsFileIndex* d_file_index;
+    uint32_t            num_tus;
+    uint32_t            _pad;
 };
 
 struct PpPass2Args {
@@ -356,46 +464,157 @@ static void run_metal_preprocessor(
     }
     METAL_CHECK(metal_memcpy(d_tumems, h_tm.data(), (size_t)num_tus * sizeof(PpTuMem), metalMemcpyHostToDevice));
 
+    // --------------------------------------------------------
+    // Pass 0: Parallel VFS DFA + Directive Index + O(1) Skip Links + Gap Classify
+    // --------------------------------------------------------
+    const uint32_t vfs_n = vfs.data_size;
+    const uint32_t vfs_chunks = std::max(1u, (vfs_n + VFS_DFA_CHUNK - 1u) / VFS_DFA_CHUNK);
+    const uint32_t vfs_bgrid = (vfs_chunks + 63u) / 64u;
+
+    uint64_t* d_v_trans   = nullptr;
+    uint64_t* d_v_dfapre  = nullptr;
+    uint32_t* d_v_nl      = nullptr;
+    uint32_t* d_v_nlpre   = nullptr;
+    uint32_t* d_v_dcnt    = nullptr;
+    uint32_t* d_v_doff    = nullptr;
+    uint8_t*  d_v_st      = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_v_trans,  (size_t)vfs_chunks * sizeof(uint64_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_dfapre, (size_t)vfs_chunks * sizeof(uint64_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_nl,     (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_nlpre,  (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_dcnt,   (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_doff,   (size_t)(vfs_chunks + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_v_st,     (size_t)vfs_chunks));
+    METAL_CHECK(metal_memset(d_v_nl + vfs_chunks, 0, sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_v_dcnt + vfs_chunks, 0, sizeof(uint32_t)));
+
+    double tp0 = now_ms();
+    VfsDfaReduceArgs vda{vfs.d_data, d_v_trans, d_v_nl, vfs_n, vfs_chunks};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dfa_reduce", vfs_bgrid, 64u, vda));
+    metal_exclusive_scan_dfa(d_v_trans, d_v_dfapre, vfs_chunks);
+    metal_exclusive_sum_u32(d_v_nl, d_v_nlpre, vfs_chunks + 1u);
+
+    VfsDirCountArgs vca{vfs.d_data, d_v_dfapre, d_v_dcnt, d_v_st, vfs_n, vfs_chunks};
+    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dir_count", vfs_bgrid, 64u, vca));
+    metal_exclusive_sum_u32(d_v_dcnt, d_v_doff, vfs_chunks + 1u);
+
+    uint32_t total_raw_dirs = 0u;
+    METAL_CHECK(metal_memcpy(&total_raw_dirs, d_v_doff + vfs_chunks, sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+    VfsDirEntry* d_raw_dirs = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_raw_dirs, (size_t)std::max(1u, total_raw_dirs) * sizeof(VfsDirEntry)));
+    if (total_raw_dirs > 0u) {
+        uint32_t egrid = (vfs_chunks + 127u) / 128u;
+        VfsDirEmitArgs vea{vfs.d_data, d_v_nlpre, d_v_st, d_v_dcnt, d_v_doff, d_raw_dirs, vfs_n, vfs_chunks};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_dir_emit", egrid, 128u, vea));
+    }
+
+    const uint32_t nfiles = std::max(1u, vfs.num_files);
+    uint32_t* d_f_raw_lo  = nullptr;
+    uint32_t* d_f_dir_cnt = nullptr;
+    uint32_t* d_f_dir_off = nullptr;
+    uint32_t* d_f_base_nl = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_f_raw_lo,  (size_t)nfiles * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_f_dir_cnt, (size_t)(nfiles + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_f_dir_off, (size_t)(nfiles + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_f_base_nl, (size_t)nfiles * sizeof(uint32_t)));
+    METAL_CHECK(metal_memset(d_f_dir_cnt + vfs.num_files, 0, sizeof(uint32_t)));
+
+    if (vfs.num_files > 0u) {
+        uint32_t fgrid = (vfs.num_files + 63u) / 64u;
+        VfsBuildFileIndexArgs bia{vfs.d_data, vfs.d_files, d_v_nlpre, d_raw_dirs, d_f_raw_lo, d_f_dir_cnt, d_f_base_nl, vfs.num_files, total_raw_dirs};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_build_file_index", fgrid, 64u, bia));
+    }
+    metal_exclusive_sum_u32(d_f_dir_cnt, d_f_dir_off, vfs.num_files + 1u);
+
+    uint32_t total_dirs = 0u;
+    METAL_CHECK(metal_memcpy(&total_dirs, d_f_dir_off + vfs.num_files, sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+    VfsDirEntry*  d_dirs          = nullptr;
+    uint32_t*     d_dir_gap_start = nullptr;
+    VfsFileIndex* d_file_index    = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_dirs,          (size_t)std::max(1u, total_dirs) * sizeof(VfsDirEntry)));
+    METAL_CHECK(metal_malloc_typed(&d_dir_gap_start, (size_t)std::max(1u, total_dirs) * sizeof(uint32_t)));
+    METAL_CHECK(metal_malloc_typed(&d_file_index,    (size_t)nfiles * sizeof(VfsFileIndex)));
+
+    if (vfs.num_files > 0u) {
+        uint32_t fgrid = (vfs.num_files + 63u) / 64u;
+        VfsFinalizeFileDirsArgs ffa{vfs.d_files, d_raw_dirs, d_f_raw_lo, d_f_dir_cnt, d_f_dir_off, d_f_base_nl, d_dirs, d_dir_gap_start, d_file_index, vfs.num_files, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_finalize_file_dirs", fgrid, 64u, ffa));
+    }
+    if (total_dirs > 0u) {
+        uint32_t ggrid = (total_dirs + 127u) / 128u;
+        VfsClassifyGapsArgs gca{vfs.d_data, d_dir_gap_start, d_dirs, total_dirs, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_classify_gaps", ggrid, 128u, gca));
+    }
+    METAL_CHECK(metal_sync());
+    double p0_ms = now_ms() - tp0;
+
+    METAL_CHECK(metal_free(d_v_trans));
+    METAL_CHECK(metal_free(d_v_dfapre));
+    METAL_CHECK(metal_free(d_v_nl));
+    METAL_CHECK(metal_free(d_v_nlpre));
+    METAL_CHECK(metal_free(d_v_dcnt));
+    METAL_CHECK(metal_free(d_v_doff));
+    METAL_CHECK(metal_free(d_v_st));
+    METAL_CHECK(metal_free(d_raw_dirs));
+    METAL_CHECK(metal_free(d_f_raw_lo));
+    METAL_CHECK(metal_free(d_f_dir_cnt));
+    METAL_CHECK(metal_free(d_f_dir_off));
+    METAL_CHECK(metal_free(d_f_base_nl));
+    METAL_CHECK(metal_free(d_dir_gap_start));
+
     // Allocate worker scratches for Pass 1 & Pass 2
-    const uint32_t num_workers = std::max(num_tus, std::min(256u, (uint32_t)gpu_dev_info().sm_count * 4u));
-    const uint32_t WORK_CAP = 512u * 1024u;
-    const uint32_t OUT_CAP  = 256u * 1024u;
+    const uint32_t num_workers = std::max(num_tus, std::min(320u, (uint32_t)gpu_dev_info().sm_count * 8u));
+    const uint32_t WORK_CAP  = 256u * 1024u;
+    const uint32_t OUT_CAP   = 256u * 1024u;
+    const uint32_t CLEAN_CAP = 128u * 1024u;
     char*            d_w_work  = nullptr;
     char*            d_w_out   = nullptr;
+    char*            d_w_clean = nullptr;
     PpExpFrame*      d_w_fr    = nullptr;
     PpPendingCall*   d_w_calls = nullptr;
     PpWorkerScratch* d_ws      = nullptr;
     METAL_CHECK(metal_malloc_typed(&d_w_work,  (size_t)num_workers * WORK_CAP));
     METAL_CHECK(metal_malloc_typed(&d_w_out,   (size_t)num_workers * OUT_CAP));
+    METAL_CHECK(metal_malloc_typed(&d_w_clean, (size_t)num_workers * CLEAN_CAP));
     METAL_CHECK(metal_malloc_typed(&d_w_fr,    (size_t)num_workers * PP_MAX_EXP_FRAMES * sizeof(PpExpFrame)));
     METAL_CHECK(metal_malloc_typed(&d_w_calls, (size_t)num_workers * 16u * sizeof(PpPendingCall)));
     METAL_CHECK(metal_malloc_typed(&d_ws,      (size_t)num_workers * sizeof(PpWorkerScratch)));
 
     std::vector<PpWorkerScratch> h_ws(num_workers);
     for (uint32_t w = 0; w < num_workers; w++) {
-        h_ws[w].work_buf = d_w_work  + (size_t)w * WORK_CAP;
-        h_ws[w].work_cap = WORK_CAP;
-        h_ws[w].out_buf  = d_w_out   + (size_t)w * OUT_CAP;
-        h_ws[w].out_cap  = OUT_CAP;
-        h_ws[w].frames   = d_w_fr    + (size_t)w * PP_MAX_EXP_FRAMES;
-        h_ws[w].calls    = d_w_calls + (size_t)w * 16u;
-        h_ws[w].counter  = w * 100000u;
+        h_ws[w].work_buf  = d_w_work  + (size_t)w * WORK_CAP;
+        h_ws[w].work_cap  = WORK_CAP;
+        h_ws[w].out_buf   = d_w_out   + (size_t)w * OUT_CAP;
+        h_ws[w].out_cap   = OUT_CAP;
+        h_ws[w].clean_buf = d_w_clean + (size_t)w * CLEAN_CAP;
+        h_ws[w].clean_cap = CLEAN_CAP;
+        h_ws[w].frames    = d_w_fr    + (size_t)w * PP_MAX_EXP_FRAMES;
+        h_ws[w].calls     = d_w_calls + (size_t)w * 16u;
+        h_ws[w].counter   = w * 100000u;
+        h_ws[w]._pad_ws   = 0u;
     }
     METAL_CHECK(metal_memcpy(d_ws, h_ws.data(), (size_t)num_workers * sizeof(PpWorkerScratch), metalMemcpyHostToDevice));
 
-    // Pass 1: Parallel per-TU skeleton
+    // Pass 1: Zero-scan O(1) directive-jumping per-TU skeleton
+    double tp1 = now_ms();
     uint32_t p1_blk = (num_tus < 32u) ? num_tus : 32u;
     uint32_t p1_grd = (num_tus + p1_blk - 1u) / p1_blk;
-    PpPass1Args p1a{vfs, d_tus, d_tumems, d_ws, num_tus, 0u};
+    PpPass1Args p1a{vfs, d_tus, d_tumems, d_ws, d_dirs, d_file_index, num_tus, 0u};
     METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_tu_skeleton", p1_grd, p1_blk, p1a));
     METAL_CHECK(metal_sync());
+    double p1_ms = now_ms() - tp1;
 
-    // Read per-TU chunk counts & macro/error diagnostics
+    METAL_CHECK(metal_free(d_dirs));
+    METAL_CHECK(metal_free(d_file_index));
+
+    // Read per-TU raw chunk counts & macro/error diagnostics
     METAL_CHECK(metal_memcpy(h_tm.data(), d_tumems, (size_t)num_tus * sizeof(PpTuMem), metalMemcpyDeviceToHost));
-    std::vector<uint32_t> h_tu_coff(num_tus + 1u, 0u);
+    std::vector<uint32_t> h_raw_tu_coff(num_tus + 1u, 0u);
     for (uint32_t t = 0; t < num_tus; t++) {
         if (tr) {
-            fprintf(stderr, "[TRACE-PP] tu=%u macros=%u params=%u text=%.1fKB gap=%.1fKB chunks=%u err=%d\n",
+            fprintf(stderr, "[TRACE-PP] tu=%u macros=%u params=%u text=%.1fKB gap=%.1fKB raw_chunks=%u err=%d\n",
                     t, h_tm[t].num_macros, h_tm[t].num_params,
                     h_tm[t].text_pos / 1024.0, h_tm[t].gap_pos / 1024.0,
                     h_tm[t].num_chunks, h_tm[t].err_code);
@@ -404,21 +623,67 @@ static void run_metal_preprocessor(
             fprintf(stderr, "[METAL PP ERROR] tu=%u err_code=%d (macros=%u text=%u gap=%u chunks=%u)\n",
                     t, h_tm[t].err_code, h_tm[t].num_macros, h_tm[t].text_pos, h_tm[t].gap_pos, h_tm[t].num_chunks);
         }
-        h_tu_coff[t + 1u] = h_tu_coff[t] + h_tm[t].num_chunks;
+        h_raw_tu_coff[t + 1u] = h_raw_tu_coff[t] + h_tm[t].num_chunks;
     }
-    uint32_t total_chunks = h_tu_coff[num_tus];
+    uint32_t num_raw_chunks = h_raw_tu_coff[num_tus];
 
+    uint32_t* d_raw_tu_coff = nullptr;
+    PpChunk*  d_raw_chunks  = nullptr;
+    METAL_CHECK(metal_malloc_typed(&d_raw_tu_coff, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
+    METAL_CHECK(metal_memcpy(d_raw_tu_coff, h_raw_tu_coff.data(), (size_t)(num_tus + 1u) * sizeof(uint32_t), metalMemcpyHostToDevice));
+    METAL_CHECK(metal_malloc_typed(&d_raw_chunks, (size_t)std::max(1u, num_raw_chunks) * sizeof(PpChunk)));
+
+    uint32_t total_chunks = 0u;
+    std::vector<uint32_t> h_tu_coff(num_tus + 1u, 0u);
     uint32_t* d_tu_coff = nullptr;
     PpChunk*  d_flat_chunks = nullptr;
-    METAL_CHECK(metal_malloc_typed(&d_tu_coff, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
-    METAL_CHECK(metal_memcpy(d_tu_coff, h_tu_coff.data(), (size_t)(num_tus + 1u) * sizeof(uint32_t), metalMemcpyHostToDevice));
-    METAL_CHECK(metal_malloc_typed(&d_flat_chunks, (size_t)(total_chunks ? total_chunks : 1u) * sizeof(PpChunk)));
+    double p15_ms = 0.0, p2_ms = 0.0, p3_ms = 0.0;
 
-    if (total_chunks > 0u) {
-        PpCompactChunksArgs ca{d_tumems, d_tu_coff, d_flat_chunks, num_tus, 0u};
+    if (num_raw_chunks > 0u) {
+        double tp15 = now_ms();
+        PpCompactChunksArgs ca{d_tumems, d_raw_tu_coff, d_raw_chunks, num_tus, 0u};
         METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_compact_chunks", num_tus, 128u, ca));
 
-        // Pass 2: Parallel chunk macro expansion
+        // Pass 1.5: Parallel large-gap splitter
+        uint32_t* d_split_cnt = nullptr;
+        uint32_t* d_split_off = nullptr;
+        METAL_CHECK(metal_malloc_typed(&d_split_cnt, (size_t)(num_raw_chunks + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc_typed(&d_split_off, (size_t)(num_raw_chunks + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_split_cnt + num_raw_chunks, 0, sizeof(uint32_t)));
+
+        uint32_t sgrid = (num_raw_chunks + 63u) / 64u;
+        PpSplitArgs sa_cnt{vfs.d_data, d_raw_chunks, d_split_cnt, d_split_off, nullptr, num_raw_chunks, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_split_count", sgrid, 64u, sa_cnt));
+        metal_exclusive_sum_u32(d_split_cnt, d_split_off, num_raw_chunks + 1u);
+
+        METAL_CHECK(metal_memcpy(&total_chunks, d_split_off + num_raw_chunks, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        METAL_CHECK(metal_malloc_typed(&d_flat_chunks, (size_t)std::max(1u, total_chunks) * sizeof(PpChunk)));
+
+        PpSplitArgs sa_emit{vfs.d_data, d_raw_chunks, d_split_cnt, d_split_off, d_flat_chunks, num_raw_chunks, 0u};
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_split_emit", sgrid, 64u, sa_emit));
+
+        // Remap per-TU chunk offsets through split_off
+        std::vector<uint32_t> h_split_off(num_raw_chunks + 1u);
+        METAL_CHECK(metal_memcpy(h_split_off.data(), d_split_off, (size_t)(num_raw_chunks + 1u) * sizeof(uint32_t), metalMemcpyDeviceToHost));
+        for (uint32_t t = 0; t <= num_tus; t++) h_tu_coff[t] = h_split_off[h_raw_tu_coff[t]];
+        METAL_CHECK(metal_malloc_typed(&d_tu_coff, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_memcpy(d_tu_coff, h_tu_coff.data(), (size_t)(num_tus + 1u) * sizeof(uint32_t), metalMemcpyHostToDevice));
+        METAL_CHECK(metal_sync());
+        p15_ms = now_ms() - tp15;
+
+        METAL_CHECK(metal_free(d_split_cnt));
+        METAL_CHECK(metal_free(d_split_off));
+    } else {
+        METAL_CHECK(metal_malloc_typed(&d_flat_chunks, sizeof(PpChunk)));
+        METAL_CHECK(metal_malloc_typed(&d_tu_coff, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_tu_coff, 0, (size_t)(num_tus + 1u) * sizeof(uint32_t)));
+    }
+    METAL_CHECK(metal_free(d_raw_chunks));
+    METAL_CHECK(metal_free(d_raw_tu_coff));
+
+    if (total_chunks > 0u) {
+        // Pass 2: Core-saturating parallel chunk macro expansion (1-thread TGs across all GPU cores!)
+        double tp2 = now_ms();
         uint64_t stage_bytes = std::max<uint64_t>(64ULL * 1024ULL * 1024ULL, (uint64_t)vfs.data_size * 4ULL + (uint64_t)num_tus * 1024ULL * 1024ULL);
         if (stage_bytes > (2ULL << 30)) stage_bytes = (2ULL << 30);
         uint32_t stage_cap_16 = (uint32_t)(stage_bytes >> 4);
@@ -429,13 +694,13 @@ static void run_metal_preprocessor(
         METAL_CHECK(metal_memset(d_bumps, 0, 4u * sizeof(uint32_t)));
 
         uint32_t p2_w = std::min(num_workers, total_chunks);
-        uint32_t p2_blk = (p2_w < 32u) ? p2_w : 32u;
-        uint32_t p2_grd = (p2_w + p2_blk - 1u) / p2_blk;
         PpPass2Args p2a{vfs, d_tumems, d_flat_chunks, d_ws, d_stage, d_bumps, d_bumps + 1, total_chunks, stage_cap_16};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_expand_chunks", p2_grd, p2_blk, p2a));
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_expand_chunks", p2_w, 1u, p2a));
         METAL_CHECK(metal_sync());
+        p2_ms = now_ms() - tp2;
 
         // Pass 3: Compute output offsets & gather into TokenStreamSoA.d_src
+        double tp3 = now_ms();
         std::vector<PpChunk> h_fc(total_chunks);
         METAL_CHECK(metal_memcpy(h_fc.data(), d_flat_chunks, (size_t)total_chunks * sizeof(PpChunk), metalMemcpyDeviceToHost));
         std::vector<uint32_t> h_dst_off(total_chunks + 1u, 0u);
@@ -475,6 +740,7 @@ static void run_metal_preprocessor(
         PpGatherArgs ga{d_flat_chunks, d_dst_off, d_stage, ts.d_src, d_tu_coff, d_tus, total_chunks, num_tus};
         METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_gather_chunks", total_chunks, 128u, ga));
         METAL_CHECK(metal_sync());
+        p3_ms = now_ms() - tp3;
 
         METAL_CHECK(metal_free(d_dst_off));
         METAL_CHECK(metal_free(d_stage));
@@ -490,11 +756,17 @@ static void run_metal_preprocessor(
         METAL_CHECK(metal_memset(ts.d_src, 0, total_pp_bytes + 16u));
     }
 
+    if (tr) {
+        fprintf(stderr, "[TRACE-PP-SPLIT] raw_dirs=%u total_dirs=%u raw_chunks=%u split_chunks=%u | P0=%.2fms P1=%.2fms P1.5=%.2fms P2=%.2fms P3=%.2fms\n",
+                total_raw_dirs, total_dirs, num_raw_chunks, total_chunks, p0_ms, p1_ms, p15_ms, p2_ms, p3_ms);
+    }
+
     METAL_CHECK(metal_free(d_flat_chunks));
     METAL_CHECK(metal_free(d_tu_coff));
     METAL_CHECK(metal_free(d_ws));
     METAL_CHECK(metal_free(d_w_calls));
     METAL_CHECK(metal_free(d_w_fr));
+    METAL_CHECK(metal_free(d_w_clean));
     METAL_CHECK(metal_free(d_w_out));
     METAL_CHECK(metal_free(d_w_work));
     METAL_CHECK(metal_free(d_tumems));

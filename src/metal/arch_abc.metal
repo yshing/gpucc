@@ -113,6 +113,8 @@ kernel void k_arch_c_func_codegen(
         my_sc->dscr.param_sp = 0u;
         fc.func_sym_id = fj.sym_id;
         fc.func_type_id = fj.type_id;
+        fc.par_desc = nullptr;
+        fc.par_chunk_res = nullptr;
 
         fc.compile_function();
 

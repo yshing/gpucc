@@ -19,6 +19,52 @@ constant constexpr uint32_t PP_MAX_HIDESET     = 16u;
 constant constexpr uint32_t PP_MAX_EXP_FRAMES  = 32u;
 constant constexpr uint32_t PP_CHUNK_TARGET    = 4096u;
 constant constexpr uint32_t PP_GAP_MAX_COPY    = 65536u;
+constant constexpr uint32_t VFS_DFA_CHUNK      = 256u;
+
+enum VfsDirKind : uint8_t {
+    VDIR_EOF          = 0,
+    VDIR_OTHER        = 1,
+    VDIR_DEFINE       = 2,
+    VDIR_UNDEF        = 3,
+    VDIR_INCLUDE      = 4,
+    VDIR_INCLUDE_NEXT = 5,
+    VDIR_IFDEF        = 6,
+    VDIR_IFNDEF       = 7,
+    VDIR_IF           = 8,
+    VDIR_ELIF         = 9,
+    VDIR_ELSE         = 10,
+    VDIR_ENDIF        = 11,
+    VDIR_PRAGMA_ONCE  = 12,
+    VDIR_PRAGMA_PACK  = 13,
+};
+
+constant constexpr uint8_t  GAP_WS_ONLY     = 1u << 0;
+constant constexpr uint8_t  GAP_CLEAN       = 1u << 1;
+constant constexpr uint8_t  GAP_UNBAL_PAREN = 1u << 2;
+
+constant constexpr uint32_t CHK_VERBATIM    = 1u << 0;
+constant constexpr uint32_t CHK_IN_VFS      = 1u << 1;
+constant constexpr uint32_t CHK_CLEAN       = 1u << 2;
+
+struct VfsDirEntry {
+    uint32_t global_start;  // byte offset of line start in vfs.d_data
+    uint32_t global_hash;   // byte offset of '#' (or file_end for VDIR_EOF)
+    uint32_t global_end;    // byte offset just past directive's terminating '\n'
+    uint32_t global_nl;     // global newline count at global_hash
+    uint32_t end_global_nl; // global newline count at global_end
+    uint32_t skip_next;     // file-local dir idx of next #elif/#else/#endif (UINT32_MAX if none)
+    uint32_t skip_endif;    // file-local dir idx of matching #endif (UINT32_MAX if none)
+    uint8_t  kind;          // VfsDirKind
+    uint8_t  gap_flags;     // GAP_* for gap [prev_end, global_start)
+    int16_t  paren_delta;   // net '(' - ')' in gap [prev_end, global_start)
+};
+
+struct VfsFileIndex {
+    uint32_t dir_start;
+    uint32_t dir_count;     // includes synthetic trailing VDIR_EOF (>= 1)
+    uint32_t base_nl;
+    uint32_t _pad;
+};
 
 enum PpMacroFlags : uint8_t {
     PMF_NONE      = 0,
@@ -65,12 +111,13 @@ struct PpChunk {
 
 struct PpIncFrame {
     int32_t  file_id;
-    uint32_t pos;
-    uint32_t len;
-    uint32_t line;
+    uint32_t dir_idx;
+    uint32_t dir_end;
+    uint32_t prev_end;
+    uint32_t prev_nl;
+    uint32_t base_nl;
     uint32_t if_sp_base;
-    uint8_t  in_bcom;
-    uint8_t  _pad[3];
+    uint32_t _pad;
 };
 
 struct PpIfFrame {
@@ -148,9 +195,12 @@ struct PpWorkerScratch {
     uint32_t              work_cap;
     device char*          out_buf;       // expanded chunk output scratch
     uint32_t              out_cap;
+    device char*          clean_buf;     // parallel comment/splice strip scratch for CHK_IN_VFS
+    uint32_t              clean_cap;
     device PpExpFrame*    frames;        // [PP_MAX_EXP_FRAMES]
     device PpPendingCall* calls;         // [16] pending macro calls awaiting arg pre-expansion
     uint32_t              counter;
+    uint32_t              _pad_ws;
 };
 
 // ============================================================
@@ -1587,185 +1637,909 @@ inline void pp_flush_gap_chunk(
     cur_gap_start = tm.gap_pos;
 }
 
+// ============================================================
+// Pass 0 Helpers & Kernels (Parallel VFS DFA + Directive Index + O(1) Skip Links)
+// ============================================================
+inline uint32_t pp_clean_slice(
+    device const char* src, uint32_t src_len,
+    device char* out, uint32_t out_cap)
+{
+    uint32_t o = 0u, pos = 0u;
+    bool in_bcom = false, in_str = false;
+    uchar str_q = 0u;
+    while (pos < src_len) {
+        uchar c = (uchar)src[pos];
+        if (c == '\0') break;
+        if (in_bcom) {
+            if (c == '*' && pos + 1u < src_len && src[pos + 1u] == '/') {
+                in_bcom = false;
+                pos += 2u;
+                if (o < out_cap) out[o++] = ' ';
+                continue;
+            }
+            pos++;
+            continue;
+        }
+        if (c == '\\') {
+            if (pos + 1u < src_len && src[pos + 1u] == '\n') { pos += 2u; continue; }
+            if (pos + 2u < src_len && src[pos + 1u] == '\r' && src[pos + 2u] == '\n') { pos += 3u; continue; }
+        }
+        if (in_str) {
+            if (o < out_cap) out[o++] = (char)c;
+            pos++;
+            if (c == '\\' && pos < src_len) {
+                uchar e = (uchar)src[pos++];
+                if (o < out_cap) out[o++] = (char)e;
+                if (e == '\n') in_str = false;
+            } else if (c == str_q || c == '\n') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '\n') break;
+        if (c == '\r') { pos++; continue; }
+        if (c == '/' && pos + 1u < src_len) {
+            if (src[pos + 1u] == '/') break;
+            if (src[pos + 1u] == '*') {
+                in_bcom = true;
+                pos += 2u;
+                continue;
+            }
+        }
+        if (c == '"' || c == '\'') {
+            in_str = true;
+            str_q = c;
+        }
+        if (o < out_cap) out[o++] = (char)c;
+        pos++;
+    }
+    return o;
+}
+
+inline uint32_t pp_clean_gap_preserve_nl(
+    device const char* src, uint32_t src_len,
+    device char* out, uint32_t out_cap)
+{
+    uint32_t o = 0u, pos = 0u;
+    bool in_bcom = false, in_str = false;
+    uchar str_q = 0u;
+    while (pos < src_len) {
+        uchar c = (uchar)src[pos];
+        if (c == '\0') break;
+        if (in_bcom) {
+            if (c == '*' && pos + 1u < src_len && src[pos + 1u] == '/') {
+                in_bcom = false;
+                pos += 2u;
+                if (o < out_cap) out[o++] = ' ';
+                continue;
+            }
+            if (c == '\n' && o < out_cap) out[o++] = '\n';
+            pos++;
+            continue;
+        }
+        if (c == '\\') {
+            if (pos + 1u < src_len && src[pos + 1u] == '\n') { pos += 2u; continue; }
+            if (pos + 2u < src_len && src[pos + 1u] == '\r' && src[pos + 2u] == '\n') { pos += 3u; continue; }
+        }
+        if (in_str) {
+            if (o < out_cap) out[o++] = (char)c;
+            pos++;
+            if (c == '\\' && pos < src_len) {
+                uchar e = (uchar)src[pos++];
+                if (o < out_cap) out[o++] = (char)e;
+                if (e == '\n') in_str = false;
+            } else if (c == str_q || c == '\n') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '\r') { pos++; continue; }
+        if (c == '/' && pos + 1u < src_len) {
+            if (src[pos + 1u] == '/') {
+                pos += 2u;
+                while (pos < src_len && src[pos] != '\n' && src[pos] != '\0') pos++;
+                continue;
+            }
+            if (src[pos + 1u] == '*') {
+                in_bcom = true;
+                pos += 2u;
+                if (o < out_cap) out[o++] = ' ';
+                continue;
+            }
+        }
+        if (c == '"' || c == '\'') {
+            in_str = true;
+            str_q = c;
+        }
+        if (o < out_cap) out[o++] = (char)c;
+        pos++;
+    }
+    return o;
+}
+
+inline bool vfs_is_dir_hash(device const char* data, uint32_t i, thread uint32_t& out_ls) {
+    uint32_t ls = i;
+    while (ls > 0u) {
+        char prev = data[ls - 1u];
+        if (prev == '\n' || prev == '\0') break;
+        if (prev == ' ' || prev == '\t' || prev == '\v' || prev == '\f') {
+            ls--;
+            continue;
+        }
+        // Allow inline block comment before '#' on the same line
+        if (prev == '/' && ls >= 2u && data[ls - 2u] == '*') {
+            uint32_t q = ls - 2u;
+            bool found = false;
+            while (q >= 2u) {
+                if (data[q - 1u] == '\n' || data[q - 1u] == '\0') break;
+                if (data[q - 2u] == '/' && data[q - 1u] == '*') {
+                    ls = q - 2u;
+                    found = true;
+                    break;
+                }
+                q--;
+            }
+            if (found) continue;
+        }
+        return false;
+    }
+    if (ls >= 2u && data[ls - 1u] == '\n' && data[ls - 2u] == '\\') return false;
+    if (ls >= 3u && data[ls - 1u] == '\n' && data[ls - 2u] == '\r' && data[ls - 3u] == '\\') return false;
+    out_ls = ls;
+    return true;
+}
+
+inline uint8_t vfs_decode_dir_kind(device const char* data, uint32_t hash_pos, uint32_t end_pos) {
+    uint32_t p = hash_pos + 1u;
+    auto skip_ws = [&]() {
+        while (p < end_pos) {
+            uchar c = (uchar)data[p];
+            if (c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r') { p++; continue; }
+            if (c == '\\' && p + 1u < end_pos && data[p + 1u] == '\n') { p += 2u; continue; }
+            if (c == '\\' && p + 2u < end_pos && data[p + 1u] == '\r' && data[p + 2u] == '\n') { p += 3u; continue; }
+            if (c == '/' && p + 1u < end_pos && data[p + 1u] == '*') {
+                p += 2u;
+                while (p + 1u < end_pos && !(data[p] == '*' && data[p + 1u] == '/')) p++;
+                if (p + 1u < end_pos) p += 2u;
+                continue;
+            }
+            break;
+        }
+    };
+    skip_ws();
+    char name[16];
+    uint32_t nl = 0u;
+    while (p < end_pos) {
+        uchar c = (uchar)data[p];
+        if (c == '\\' && p + 1u < end_pos && data[p + 1u] == '\n') { p += 2u; continue; }
+        if (c == '\\' && p + 2u < end_pos && data[p + 1u] == '\r' && data[p + 2u] == '\n') { p += 3u; continue; }
+        if (!is_ident_cont_ch(c)) break;
+        if (nl < 15u) name[nl++] = (char)c;
+        else nl = 16u;
+        p++;
+    }
+    if (nl == 2u && name[0] == 'i' && name[1] == 'f') return VDIR_IF;
+    if (nl == 4u) {
+        if (name[0] == 'e' && name[1] == 'l' && name[2] == 'i' && name[3] == 'f') return VDIR_ELIF;
+        if (name[0] == 'e' && name[1] == 'l' && name[2] == 's' && name[3] == 'e') return VDIR_ELSE;
+        return VDIR_OTHER;
+    }
+    if (nl == 5u) {
+        if (name[0] == 'i' && name[1] == 'f' && name[2] == 'd' && name[3] == 'e' && name[4] == 'f') return VDIR_IFDEF;
+        if (name[0] == 'e' && name[1] == 'n' && name[2] == 'd' && name[3] == 'i' && name[4] == 'f') return VDIR_ENDIF;
+        if (name[0] == 'u' && name[1] == 'n' && name[2] == 'd' && name[3] == 'e' && name[4] == 'f') return VDIR_UNDEF;
+        return VDIR_OTHER;
+    }
+    if (nl == 6u) {
+        if (name[0] == 'd' && name[1] == 'e' && name[2] == 'f' && name[3] == 'i' && name[4] == 'n' && name[5] == 'e') return VDIR_DEFINE;
+        if (name[0] == 'i' && name[1] == 'f' && name[2] == 'n' && name[3] == 'd' && name[4] == 'e' && name[5] == 'f') return VDIR_IFNDEF;
+        if (name[0] == 'p' && name[1] == 'r' && name[2] == 'a' && name[3] == 'g' && name[4] == 'm' && name[5] == 'a') {
+            skip_ws();
+            char arg[8];
+            uint32_t al = 0u;
+            while (p < end_pos) {
+                uchar c = (uchar)data[p];
+                if (c == '\\' && p + 1u < end_pos && data[p + 1u] == '\n') { p += 2u; continue; }
+                if (!is_ident_cont_ch(c)) break;
+                if (al < 7u) arg[al++] = (char)c;
+                else al = 8u;
+                p++;
+            }
+            if (al == 4u && arg[0] == 'o' && arg[1] == 'n' && arg[2] == 'c' && arg[3] == 'e') return VDIR_PRAGMA_ONCE;
+            if (al == 4u && arg[0] == 'p' && arg[1] == 'a' && arg[2] == 'c' && arg[3] == 'k') return VDIR_PRAGMA_PACK;
+        }
+        return VDIR_OTHER;
+    }
+    if (nl == 7u && name[0] == 'i' && name[1] == 'n' && name[2] == 'c' && name[3] == 'l' &&
+        name[4] == 'u' && name[5] == 'd' && name[6] == 'e') return VDIR_INCLUDE;
+    if (nl == 12u && name[0] == 'i' && name[1] == 'n' && name[2] == 'c' && name[3] == 'l' &&
+        name[4] == 'u' && name[5] == 'd' && name[6] == 'e' && name[7] == '_' &&
+        name[8] == 'n' && name[9] == 'e' && name[10] == 'x' && name[11] == 't') return VDIR_INCLUDE_NEXT;
+    return VDIR_OTHER;
+}
+
+struct VfsDfaReduceArgs {
+    device const char* data;
+    device uint64_t*   chunk_trans;
+    device uint32_t*   chunk_nl;
+    uint32_t           n;
+    uint32_t           num_chunks;
+};
+
+kernel void k_vfs_dfa_reduce(
+    constant VfsDfaReduceArgs& a [[buffer(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    threadgroup uint32_t s_buf[4096]; // 16 KB = 64 * 256B
+    uint32_t block_byte0 = (bid * 64u) * VFS_DFA_CHUNK;
+    uint32_t rem = (block_byte0 < a.n) ? (a.n - block_byte0) : 0u;
+    if (rem > 16384u) rem = 16384u;
+    uint32_t full_words = rem >> 2;
+    device const uint32_t* src32 = (device const uint32_t*)(a.data + block_byte0);
+    for (uint32_t w = tid; w < full_words; w += 64u) s_buf[w] = src32[w];
+    if (tid == 0u && (rem & 3u)) {
+        uint32_t tail = 0u;
+        uint32_t base = full_words << 2;
+        for (uint32_t k = 0u; k < (rem & 3u); k++) {
+            tail |= ((uint32_t)(uchar)a.data[block_byte0 + base + k]) << (k * 8u);
+        }
+        s_buf[full_words] = tail;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t cid = bid * 64u + tid;
+    if (cid >= a.num_chunks) return;
+    uint32_t s = cid * VFS_DFA_CHUNK;
+    uint32_t len = (s + VFS_DFA_CHUNK <= a.n) ? VFS_DFA_CHUNK : (a.n - s);
+    threadgroup const uchar* chunk = (threadgroup const uchar*)s_buf + tid * VFS_DFA_CHUNK;
+    uint64_t acc = DFA_IDENTITY;
+    uint32_t nl = 0u;
+    bool prev_def = false;
+    for (uint32_t i = 0u; i < len; i++) {
+        uchar c = chunk[i];
+        if (c > '\\' || (c != '/' && c != '*' && c != '"' && c != '\'' && c != '\\' && c != '\n' && c != '\0')) {
+            if (!prev_def) {
+                acc = dfa_compose(acc, dfa_char_trans(c));
+                prev_def = true;
+            }
+        } else {
+            acc = dfa_compose(acc, dfa_char_trans(c));
+            prev_def = false;
+            if (c == '\n') nl++;
+        }
+    }
+    a.chunk_trans[cid] = acc;
+    a.chunk_nl[cid] = nl;
+}
+
+struct VfsDirCountArgs {
+    device const char*     data;
+    device const uint64_t* chunk_dfa_pre;
+    device uint32_t*       chunk_dcnt;
+    device uint8_t*        chunk_st_out;
+    uint32_t               n;
+    uint32_t               num_chunks;
+};
+
+kernel void k_vfs_dir_count(
+    constant VfsDirCountArgs& a [[buffer(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]])
+{
+    threadgroup uint32_t s_buf[4096];
+    uint32_t block_byte0 = (bid * 64u) * VFS_DFA_CHUNK;
+    uint32_t rem = (block_byte0 < a.n) ? (a.n - block_byte0) : 0u;
+    if (rem > 16384u) rem = 16384u;
+    uint32_t full_words = rem >> 2;
+    device const uint32_t* src32 = (device const uint32_t*)(a.data + block_byte0);
+    for (uint32_t w = tid; w < full_words; w += 64u) s_buf[w] = src32[w];
+    if (tid == 0u && (rem & 3u)) {
+        uint32_t tail = 0u;
+        uint32_t base = full_words << 2;
+        for (uint32_t k = 0u; k < (rem & 3u); k++) {
+            tail |= ((uint32_t)(uchar)a.data[block_byte0 + base + k]) << (k * 8u);
+        }
+        s_buf[full_words] = tail;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t cid = bid * 64u + tid;
+    if (cid >= a.num_chunks) return;
+    uint8_t st = dfa_apply(a.chunk_dfa_pre[cid], S_CODE);
+    a.chunk_st_out[cid] = st;
+
+    uint32_t s = cid * VFS_DFA_CHUNK;
+    uint32_t len = (s + VFS_DFA_CHUNK <= a.n) ? VFS_DFA_CHUNK : (a.n - s);
+    // 8-byte SWAR quick-reject for '#' (0x23)
+    if (len == VFS_DFA_CHUNK) {
+        threadgroup const uint64_t* w64 = (threadgroup const uint64_t*)(s_buf + tid * 64u);
+        uint64_t has_h = 0ull;
+        for (uint32_t k = 0u; k < 32u; k++) {
+            uint64_t x = w64[k] ^ 0x2323232323232323ull;
+            has_h |= (x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull;
+        }
+        if (has_h == 0ull) {
+            a.chunk_dcnt[cid] = 0u;
+            return;
+        }
+    }
+    threadgroup const uchar* chunk = (threadgroup const uchar*)s_buf + tid * VFS_DFA_CHUNK;
+    uint32_t cnt = 0u;
+    for (uint32_t off = 0u; off < len; off++) {
+        uchar c = chunk[off];
+        if (c == '#' && st == S_CODE) {
+            uint32_t ls = 0u;
+            if (vfs_is_dir_hash(a.data, s + off, ls)) cnt++;
+        }
+        st = dfa_apply(dfa_char_trans(c), st);
+    }
+    a.chunk_dcnt[cid] = cnt;
+}
+
+struct VfsDirEmitArgs {
+    device const char*     data;
+    device const uint32_t* chunk_nl_pre;
+    device const uint8_t*  chunk_st;
+    device const uint32_t* chunk_dcnt;
+    device const uint32_t* chunk_doff;
+    device VfsDirEntry*    out_dirs;
+    uint32_t               n;
+    uint32_t               num_chunks;
+};
+
+kernel void k_vfs_dir_emit(
+    constant VfsDirEmitArgs& a [[buffer(0)]],
+    uint cid [[thread_position_in_grid]])
+{
+    if (cid >= a.num_chunks || a.chunk_dcnt[cid] == 0u) return;
+    uint32_t s = cid * VFS_DFA_CHUNK;
+    uint32_t e = s + VFS_DFA_CHUNK;
+    if (e > a.n) e = a.n;
+    uint8_t st = a.chunk_st[cid];
+    uint32_t nl = a.chunk_nl_pre[cid];
+    uint32_t out_base = a.chunk_doff[cid];
+    uint32_t cnt = 0u;
+    for (uint32_t i = s; i < e; i++) {
+        uchar c = (uchar)a.data[i];
+        if (c == '#' && st == S_CODE) {
+            uint32_t ls = 0u;
+            if (vfs_is_dir_hash(a.data, i, ls)) {
+                uint32_t end_p = i + 1u;
+                uint32_t end_nl = nl;
+                bool in_bcom = false, in_str = false, in_chr = false;
+                while (end_p < a.n && a.data[end_p] != '\0') {
+                    char ch = a.data[end_p];
+                    if (in_bcom) {
+                        if (ch == '\n') end_nl++;
+                        if (ch == '*' && end_p + 1u < a.n && a.data[end_p + 1u] == '/') { in_bcom = false; end_p += 2u; continue; }
+                        end_p++; continue;
+                    }
+                    if (ch == '\\' && end_p + 1u < a.n && a.data[end_p + 1u] == '\n') { end_nl++; end_p += 2u; continue; }
+                    if (ch == '\\' && end_p + 2u < a.n && a.data[end_p + 1u] == '\r' && a.data[end_p + 2u] == '\n') { end_nl++; end_p += 3u; continue; }
+                    if (ch == '\n') { end_nl++; end_p++; break; }
+                    if (!in_str && !in_chr) {
+                        if (ch == '/' && end_p + 1u < a.n && a.data[end_p + 1u] == '*') { in_bcom = true; end_p += 2u; continue; }
+                        if (ch == '/' && end_p + 1u < a.n && a.data[end_p + 1u] == '/') {
+                            end_p += 2u;
+                            while (end_p < a.n && a.data[end_p] != '\n' && a.data[end_p] != '\0') {
+                                if (a.data[end_p] == '\\' && end_p + 1u < a.n && a.data[end_p + 1u] == '\n') { end_nl++; end_p += 2u; }
+                                else end_p++;
+                            }
+                            if (end_p < a.n && a.data[end_p] == '\n') { end_nl++; end_p++; }
+                            break;
+                        }
+                        if (ch == '"') in_str = true;
+                        else if (ch == '\'') in_chr = true;
+                    } else if (in_str) {
+                        if (ch == '\\' && end_p + 1u < a.n) { end_p += 2u; continue; }
+                        if (ch == '"') in_str = false;
+                    } else if (in_chr) {
+                        if (ch == '\\' && end_p + 1u < a.n) { end_p += 2u; continue; }
+                        if (ch == '\'') in_chr = false;
+                    }
+                    end_p++;
+                }
+                VfsDirEntry d;
+                d.global_start  = ls;
+                d.global_hash   = i;
+                d.global_end    = end_p;
+                d.global_nl     = nl;
+                d.end_global_nl = end_nl;
+                d.skip_next     = UINT32_MAX;
+                d.skip_endif    = UINT32_MAX;
+                d.kind          = vfs_decode_dir_kind(a.data, i, end_p);
+                d.gap_flags     = 0u;
+                d.paren_delta   = 0;
+                a.out_dirs[out_base + cnt] = d;
+                cnt++;
+            }
+        }
+        st = dfa_apply(dfa_char_trans(c), st);
+        if (c == '\n') nl++;
+    }
+}
+
+struct VfsBuildFileIndexArgs {
+    device const char*          data;
+    device const VfsFileEntry*  files;
+    device const uint32_t*      chunk_nl_pre;
+    device const VfsDirEntry*   raw_dirs;
+    device uint32_t*            file_raw_lo;
+    device uint32_t*            file_dir_cnt;
+    device uint32_t*            file_base_nl;
+    uint32_t                    num_files;
+    uint32_t                    total_raw_dirs;
+};
+
+kernel void k_vfs_build_file_index(
+    constant VfsBuildFileIndexArgs& a [[buffer(0)]],
+    uint f [[thread_position_in_grid]])
+{
+    if (f >= a.num_files) return;
+    VfsFileEntry fe = a.files[f];
+    uint32_t fs = fe.data_off;
+    uint32_t fend = fe.data_off + fe.data_len;
+
+    // Lower bound for global_hash >= fs
+    uint32_t lo = 0u, hi = a.total_raw_dirs;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (a.raw_dirs[mid].global_hash < fs) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint32_t rlo = lo;
+    // Lower bound for global_hash >= fend
+    hi = a.total_raw_dirs;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (a.raw_dirs[mid].global_hash < fend) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint32_t rhi = lo;
+
+    uint32_t cid = fs / VFS_DFA_CHUNK;
+    uint32_t base_nl = a.chunk_nl_pre[cid];
+    for (uint32_t p = cid * VFS_DFA_CHUNK; p < fs; p++) {
+        if (a.data[p] == '\n') base_nl++;
+    }
+    a.file_raw_lo[f]  = rlo;
+    a.file_dir_cnt[f] = (rhi - rlo) + 1u; // +1 for synthetic trailing VDIR_EOF
+    a.file_base_nl[f] = base_nl;
+}
+
+struct VfsFinalizeFileDirsArgs {
+    device const VfsFileEntry* files;
+    device const VfsDirEntry*  raw_dirs;
+    device const uint32_t*     file_raw_lo;
+    device const uint32_t*     file_dir_cnt;
+    device const uint32_t*     file_dir_off;
+    device const uint32_t*     file_base_nl;
+    device VfsDirEntry*        dirs;
+    device uint32_t*           dir_gap_start;
+    device VfsFileIndex*       file_index;
+    uint32_t                   num_files;
+    uint32_t                   _pad;
+};
+
+kernel void k_vfs_finalize_file_dirs(
+    constant VfsFinalizeFileDirsArgs& a [[buffer(0)]],
+    uint f [[thread_position_in_grid]])
+{
+    if (f >= a.num_files) return;
+    VfsFileEntry fe = a.files[f];
+    uint32_t f_start = fe.data_off;
+    uint32_t f_end   = fe.data_off + fe.data_len;
+    uint32_t rlo     = a.file_raw_lo[f];
+    uint32_t dcnt    = a.file_dir_cnt[f];
+    uint32_t raw_cnt = (dcnt > 0u) ? (dcnt - 1u) : 0u;
+    uint32_t dbase   = a.file_dir_off[f];
+    uint32_t base_nl = a.file_base_nl[f];
+
+    uint32_t prev_end = f_start;
+    for (uint32_t k = 0u; k < raw_cnt; k++) {
+        VfsDirEntry d = a.raw_dirs[rlo + k];
+        if (d.global_start < f_start) d.global_start = f_start;
+        if (d.global_end > f_end) d.global_end = f_end;
+        d.skip_next  = UINT32_MAX;
+        d.skip_endif = UINT32_MAX;
+        a.dirs[dbase + k] = d;
+        a.dir_gap_start[dbase + k] = prev_end;
+        prev_end = d.global_end;
+    }
+
+    // Synthetic trailing VDIR_EOF entry
+    VfsDirEntry eof_d;
+    eof_d.global_start  = f_end;
+    eof_d.global_hash   = f_end;
+    eof_d.global_end    = f_end;
+    eof_d.global_nl     = base_nl;
+    eof_d.end_global_nl = base_nl;
+    eof_d.skip_next     = UINT32_MAX;
+    eof_d.skip_endif    = UINT32_MAX;
+    eof_d.kind          = VDIR_EOF;
+    eof_d.gap_flags     = 0u;
+    eof_d.paren_delta   = 0;
+    a.dirs[dbase + raw_cnt] = eof_d;
+    a.dir_gap_start[dbase + raw_cnt] = prev_end;
+
+    // Build O(1) #if/#elif/#else/#endif skip-jump links (iterative stack, zero recursion!)
+    uint32_t open_stk[PP_MAX_IF_DEPTH];
+    uint32_t chain_stk[PP_MAX_IF_DEPTH];
+    uint32_t sp = 0u;
+    bool overflow = false;
+    for (uint32_t k = 0u; k < raw_cnt; k++) {
+        uint8_t kd = a.dirs[dbase + k].kind;
+        if (kd == VDIR_IF || kd == VDIR_IFDEF || kd == VDIR_IFNDEF) {
+            if (sp < PP_MAX_IF_DEPTH) {
+                open_stk[sp]  = k;
+                chain_stk[sp] = k;
+                sp++;
+            } else {
+                overflow = true;
+            }
+        } else if (kd == VDIR_ELIF || kd == VDIR_ELSE) {
+            if (sp > 0u && !overflow) {
+                uint32_t prev_k = chain_stk[sp - 1u];
+                a.dirs[dbase + prev_k].skip_next = k;
+                chain_stk[sp - 1u] = k;
+            }
+        } else if (kd == VDIR_ENDIF) {
+            if (sp > 0u && !overflow) {
+                sp--;
+                uint32_t last_k = chain_stk[sp];
+                a.dirs[dbase + last_k].skip_next = k;
+                // Walk forward along skip_next chain from open_stk[sp] to k to fill skip_endif
+                uint32_t cur_k = open_stk[sp];
+                uint32_t guard = 0u;
+                while (cur_k != UINT32_MAX && cur_k != k && guard < raw_cnt + 2u) {
+                    a.dirs[dbase + cur_k].skip_endif = k;
+                    cur_k = a.dirs[dbase + cur_k].skip_next;
+                    guard++;
+                }
+            } else if (overflow && sp > 0u) {
+                overflow = false;
+            }
+        }
+    }
+
+    a.file_index[f] = VfsFileIndex{dbase, raw_cnt + 1u, base_nl, 0u};
+}
+
+struct VfsClassifyGapsArgs {
+    device const char*     data;
+    device const uint32_t* dir_gap_start;
+    device VfsDirEntry*    dirs;
+    uint32_t               total_dirs;
+    uint32_t               _pad;
+};
+
+kernel void k_vfs_classify_gaps(
+    constant VfsClassifyGapsArgs& a [[buffer(0)]],
+    uint g [[thread_position_in_grid]])
+{
+    if (g >= a.total_dirs) return;
+    uint32_t gs = a.dir_gap_start[g];
+    uint32_t ge = a.dirs[g].global_start;
+    if (ge <= gs) {
+        a.dirs[g].gap_flags = GAP_WS_ONLY | GAP_CLEAN;
+        a.dirs[g].paren_delta = 0;
+        return;
+    }
+
+    bool has_nonws = false;
+    bool has_special = false;
+    bool in_bcom = false, in_lcom = false, in_str = false;
+    uchar str_q = 0u;
+    int32_t pdepth = 0;
+    int32_t min_p = 0;
+
+    for (uint32_t i = gs; i < ge; i++) {
+        uchar c = (uchar)a.data[i];
+        if (c == '\0') { has_special = true; break; }
+        if (in_bcom) {
+            if (c == '*' && i + 1u < ge && a.data[i + 1u] == '/') { in_bcom = false; i++; }
+            continue;
+        }
+        if (in_lcom) {
+            if (c == '\n') in_lcom = false;
+            continue;
+        }
+        if (in_str) {
+            if (c == '\\') { has_special = true; if (i + 1u < ge) i++; continue; }
+            if (c == '\r') { has_special = true; continue; }
+            if (c == str_q || c == '\n') in_str = false;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f') continue;
+        if (c == '\r') { has_special = true; continue; }
+        if (c == '/') {
+            has_special = true;
+            if (i + 1u < ge) {
+                if (a.data[i + 1u] == '/') { in_lcom = true; i++; continue; }
+                if (a.data[i + 1u] == '*') { in_bcom = true; i++; continue; }
+            }
+            has_nonws = true;
+            continue;
+        }
+        if (c == '\\') { has_special = true; has_nonws = true; continue; }
+        has_nonws = true;
+        if (c == '"' || c == '\'') { in_str = true; str_q = c; continue; }
+        if (c == '(') pdepth++;
+        else if (c == ')') {
+            pdepth--;
+            if (pdepth < min_p) min_p = pdepth;
+        }
+    }
+
+    uint8_t fl = 0u;
+    if (!has_nonws) fl |= GAP_WS_ONLY;
+    if (!has_special) fl |= GAP_CLEAN;
+    if (pdepth != 0 || min_p < 0 || in_bcom || in_str || pdepth > 30000 || pdepth < -30000) {
+        fl |= GAP_UNBAL_PAREN;
+    }
+    a.dirs[g].gap_flags = fl;
+    a.dirs[g].paren_delta = (pdepth > 30000) ? int16_t(30000) : (pdepth < -30000) ? int16_t(-30000) : int16_t(pdepth);
+}
+
+// ============================================================
+// Pass 1: Zero-Scan O(1) Directive-Jumping Skeleton
+// ============================================================
+inline void pp_emit_vfs_gap_chunk(
+    device PpTuMem& tm, uint32_t tu_id,
+    uint32_t gap_off, uint32_t gap_len,
+    uint32_t base_line, uint32_t file_id, uint8_t gap_flags)
+{
+    if (gap_len == 0u) return;
+    if (tm.num_chunks < tm.max_chunks) {
+        PpChunk ch;
+        ch.tu_id     = tu_id;
+        ch.gap_off   = gap_off;
+        ch.gap_len   = gap_len;
+        ch.epoch     = tm.epoch;
+        ch.base_line = base_line;
+        ch.file_id   = file_id;
+        ch.out_off   = 0u;
+        ch.out_len   = 0u;
+        ch.flags     = CHK_IN_VFS | ((gap_flags & GAP_CLEAN) ? CHK_CLEAN : 0u);
+        tm.chunks[tm.num_chunks++] = ch;
+    } else {
+        tm.err_code = 12;
+    }
+}
+
 inline void pp_process_file_stream(
     device PpTuMem& tm,
     thread const GpuVfs& vfs,
+    device const VfsDirEntry* d_dirs,
+    device const VfsFileIndex* d_file_index,
     uint32_t tu_id,
     int32_t init_file_id,
-    device const char* raw_buf,
-    uint32_t raw_len,
     device PpWorkerScratch& ws)
 {
+    if (init_file_id < 0 || (uint32_t)init_file_id >= vfs.num_files) return;
+    VfsFileIndex f0 = d_file_index[init_file_id];
+    VfsFileEntry fe0 = vfs.d_files[init_file_id];
+
     int inc_sp = 1;
-    tm.inc_stk[0].file_id = init_file_id;
-    tm.inc_stk[0].pos = 0u;
-    tm.inc_stk[0].len = raw_len;
-    tm.inc_stk[0].line = 1u;
-    tm.inc_stk[0].if_sp_base = 0u;
-    tm.inc_stk[0].in_bcom = 0u;
+    tm.inc_stk[0] = PpIncFrame{
+        init_file_id,
+        f0.dir_start,
+        f0.dir_start + f0.dir_count,
+        fe0.data_off,
+        f0.base_nl,
+        f0.base_nl,
+        0u,
+        0u
+    };
 
     int if_sp = 0;
     uint32_t cur_gap_start = tm.gap_pos;
     uint32_t cur_gap_line = 1u;
-    uint32_t cur_gap_fid = (init_file_id >= 0) ? (uint32_t)init_file_id : 0u;
+    uint32_t cur_gap_fid = (uint32_t)init_file_id;
     int paren_depth = 0;
 
     while (inc_sp > 0 && tm.err_code == 0) {
         device PpIncFrame& ifr = tm.inc_stk[inc_sp - 1];
-        device const char* fsrc = (ifr.file_id >= 0)
-            ? (vfs.d_data + vfs.d_files[ifr.file_id].data_off)
-            : raw_buf;
-        uint32_t flen = (ifr.file_id >= 0) ? vfs.d_files[ifr.file_id].data_len : ifr.len;
-
-        uint32_t l_len = 0u, l_line = 0u, hash_pos = 0u;
-        bool is_dir = false;
-        int pdelta = 0;
-        uint32_t fpos = ifr.pos, fline = ifr.line;
-        uint8_t fbcom = ifr.in_bcom;
-        bool got_line = pp_read_logical_line(fsrc, flen, fpos, fline, fbcom,
-                                             tm.line_buf, tm.line_cap, l_len, l_line, is_dir, hash_pos, pdelta);
-        ifr.pos = fpos; ifr.line = fline; ifr.in_bcom = fbcom;
-        if (!got_line) {
+        if (ifr.dir_idx >= ifr.dir_end) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if_sp = (int)ifr.if_sp_base;
             inc_sp--;
             if (inc_sp > 0) {
-                cur_gap_line = tm.inc_stk[inc_sp - 1].line;
-                cur_gap_fid = (tm.inc_stk[inc_sp - 1].file_id >= 0) ? (uint32_t)tm.inc_stk[inc_sp - 1].file_id : 0u;
+                cur_gap_fid = (uint32_t)tm.inc_stk[inc_sp - 1].file_id;
+                cur_gap_line = 1u + (tm.inc_stk[inc_sp - 1].prev_nl - tm.inc_stk[inc_sp - 1].base_nl);
             }
             continue;
         }
 
+        VfsDirEntry d = d_dirs[ifr.dir_idx];
+        uint32_t f_dir_start = d_file_index[ifr.file_id].dir_start;
         bool active = (if_sp == 0) || (tm.if_stk[if_sp - 1].cur_active != 0u);
 
-        if (!is_dir) {
-            if (!active) continue;
-            // Skip completely blank lines if no gap started
-            bool has_nonws = false;
-            for (uint32_t k = 0u; k < l_len; k++) {
-                if (!pp_is_hws((uchar)tm.line_buf[k]) && tm.line_buf[k] != '\n') { has_nonws = true; break; }
-            }
-            if (!has_nonws) {
-                if (tm.gap_pos > cur_gap_start && tm.gap_pos < tm.gap_cap) {
-                    tm.gap_buf[tm.gap_pos++] = '\n';
+        // Emit/accumulate gap [ifr.prev_end, d.global_start)
+        if (active && d.global_start > ifr.prev_end && !(d.gap_flags & GAP_WS_ONLY)) {
+            uint32_t g_off  = ifr.prev_end;
+            uint32_t g_len  = d.global_start - ifr.prev_end;
+            uint32_t g_line = 1u + (ifr.prev_nl - ifr.base_nl);
+            uint32_t g_fid  = (uint32_t)ifr.file_id;
+            if (paren_depth == 0 && tm.gap_pos == cur_gap_start && !(d.gap_flags & GAP_UNBAL_PAREN)) {
+                // Zero-scan, zero-copy O(1) VFS chunk emission!
+                pp_emit_vfs_gap_chunk(tm, tu_id, g_off, g_len, g_line, g_fid, d.gap_flags);
+            } else {
+                // Rare unbalanced-paren path: clean into tm.gap_buf
+                if (tm.gap_pos == cur_gap_start) {
+                    cur_gap_line = g_line;
+                    cur_gap_fid  = g_fid;
                 }
-                continue;
+                if (tm.gap_pos + g_len + 2u > tm.gap_cap) {
+                    tm.err_code = 13;
+                    break;
+                }
+                uint32_t cl = (d.gap_flags & GAP_CLEAN) ? g_len
+                    : pp_clean_gap_preserve_nl(vfs.d_data + g_off, g_len, tm.gap_buf + tm.gap_pos, tm.gap_cap - tm.gap_pos);
+                if (d.gap_flags & GAP_CLEAN) {
+                    for (uint32_t k = 0u; k < g_len; k++) tm.gap_buf[tm.gap_pos + k] = vfs.d_data[g_off + k];
+                }
+                tm.gap_pos += cl;
+                if (tm.gap_pos < tm.gap_cap) tm.gap_buf[tm.gap_pos++] = '\n';
+                paren_depth += (int)d.paren_delta;
+                if (paren_depth < 0) paren_depth = 0;
+                if (paren_depth == 0 && (tm.gap_pos - cur_gap_start) >= PP_CHUNK_TARGET) {
+                    pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+                }
             }
-            if (tm.gap_pos == cur_gap_start) {
-                cur_gap_line = l_line;
-                cur_gap_fid = (ifr.file_id >= 0) ? (uint32_t)ifr.file_id : 0u;
-            }
-            if (tm.gap_pos + l_len + 2u > tm.gap_cap) {
-                tm.err_code = 13;
-                break;
-            }
-            for (uint32_t k = 0u; k < l_len; k++) tm.gap_buf[tm.gap_pos++] = tm.line_buf[k];
-            tm.gap_buf[tm.gap_pos++] = '\n';
-            paren_depth += pdelta;
-            if (paren_depth < 0) paren_depth = 0;
-
-            uint32_t gl = tm.gap_pos - cur_gap_start;
-            if (gl >= PP_CHUNK_TARGET && paren_depth == 0 && !ifr.in_bcom) {
-                pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-                cur_gap_line = ifr.line;
-            }
-            continue;
         }
 
-        // Handle directive line
-        uint32_t p = hash_pos + 1u;
-        while (p < l_len && pp_is_hws((uchar)tm.line_buf[p])) p++;
-        if (p >= l_len) continue; // null directive '#'
-        uint32_t ds = p;
-        while (p < l_len && is_ident_cont_ch((uchar)tm.line_buf[p])) p++;
-        uint32_t dl = p - ds;
-        device const char* dn = tm.line_buf + ds;
-        while (p < l_len && pp_is_hws((uchar)tm.line_buf[p])) p++;
+        uint32_t l_line = 1u + (d.global_nl - ifr.base_nl);
+        ifr.prev_end = d.global_end;
+        ifr.prev_nl  = d.end_global_nl;
+        ifr.dir_idx++;
 
-        // Conditional directives (evaluated even when inactive!)
-        if (dl == 5u && dev_streq_cstr(dn, 5u, "ifdef")) {
+        if (d.kind == VDIR_EOF) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-            if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
-            bool cond = false;
-            if (active && p < l_len && is_ident_start_ch((uchar)tm.line_buf[p])) {
-                uint32_t ms = p;
-                uint64_t mh = 14695981039346656037ull;
-                while (p < l_len && is_ident_cont_ch((uchar)tm.line_buf[p])) { mh ^= (uchar)tm.line_buf[p++]; mh *= 1099511628211ull; }
-                cond = pp_find_macro(tm, tm.line_buf + ms, p - ms, mh ? mh : 1ull, tm.epoch) >= 0;
+            if_sp = (int)ifr.if_sp_base;
+            inc_sp--;
+            if (inc_sp > 0) {
+                cur_gap_fid = (uint32_t)tm.inc_stk[inc_sp - 1].file_id;
+                cur_gap_line = 1u + (tm.inc_stk[inc_sp - 1].prev_nl - tm.inc_stk[inc_sp - 1].base_nl);
             }
-            tm.if_stk[if_sp++] = PpIfFrame{uint8_t(active ? 1 : 0), uint8_t((active && cond) ? 1 : 0), uint8_t(cond ? 1 : 0), 0u};
             continue;
         }
-        if (dl == 6u && dev_streq_cstr(dn, 6u, "ifndef")) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-            if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
-            bool cond = false;
-            if (active && p < l_len && is_ident_start_ch((uchar)tm.line_buf[p])) {
-                uint32_t ms = p;
-                uint64_t mh = 14695981039346656037ull;
-                while (p < l_len && is_ident_cont_ch((uchar)tm.line_buf[p])) { mh ^= (uchar)tm.line_buf[p++]; mh *= 1099511628211ull; }
-                cond = pp_find_macro(tm, tm.line_buf + ms, p - ms, mh ? mh : 1ull, tm.epoch) < 0;
+
+        // O(1) skip for inactive conditional directives
+        if (!active) {
+            if (d.kind == VDIR_IF || d.kind == VDIR_IFDEF || d.kind == VDIR_IFNDEF) {
+                if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
+                tm.if_stk[if_sp++] = PpIfFrame{0u, 0u, 0u, 0u};
+                if (d.skip_endif != UINT32_MAX) {
+                    uint32_t tgt = f_dir_start + d.skip_endif;
+                    ifr.dir_idx  = tgt;
+                    ifr.prev_end = d_dirs[tgt].global_start;
+                    ifr.prev_nl  = d_dirs[tgt].global_nl;
+                }
+            } else if (d.kind == VDIR_ELIF) {
+                if (if_sp > (int)ifr.if_sp_base) {
+                    device PpIfFrame& fr = tm.if_stk[if_sp - 1];
+                    if (fr.parent_active && !fr.taken && !fr.saw_else) {
+                        uint32_t l_len = pp_clean_slice(vfs.d_data + d.global_hash, d.global_end - d.global_hash, tm.line_buf, tm.line_cap);
+                        uint32_t p = 1u;
+                        while (p < l_len && pp_is_hws((uchar)tm.line_buf[p])) p++;
+                        while (p < l_len && is_ident_cont_ch((uchar)tm.line_buf[p])) p++;
+                        while (p < l_len && pp_is_hws((uchar)tm.line_buf[p])) p++;
+                        uint32_t el = pp_expand_iterative(
+                            tm, vfs, tm.line_buf + p, l_len - p, tm.epoch, l_line,
+                            (uint32_t)ifr.file_id, true, ws, tm.tmp_buf, tm.tmp_cap);
+                        bool cond = (pp_eval_if_expr(tm, vfs, ifr.file_id, tm.tmp_buf, el) != 0);
+                        fr.cur_active = cond ? 1u : 0u;
+                        if (cond) fr.taken = 1u;
+                        else if (d.skip_next != UINT32_MAX) {
+                            uint32_t tgt = f_dir_start + d.skip_next;
+                            ifr.dir_idx  = tgt;
+                            ifr.prev_end = d_dirs[tgt].global_start;
+                            ifr.prev_nl  = d_dirs[tgt].global_nl;
+                        }
+                    } else if (d.skip_endif != UINT32_MAX) {
+                        uint32_t tgt = f_dir_start + d.skip_endif;
+                        ifr.dir_idx  = tgt;
+                        ifr.prev_end = d_dirs[tgt].global_start;
+                        ifr.prev_nl  = d_dirs[tgt].global_nl;
+                    }
+                }
+            } else if (d.kind == VDIR_ELSE) {
+                if (if_sp > (int)ifr.if_sp_base) {
+                    device PpIfFrame& fr = tm.if_stk[if_sp - 1];
+                    bool act = (fr.parent_active && !fr.taken && !fr.saw_else);
+                    fr.cur_active = act ? 1u : 0u;
+                    fr.taken = 1u;
+                    fr.saw_else = 1u;
+                    if (!act && d.skip_endif != UINT32_MAX) {
+                        uint32_t tgt = f_dir_start + d.skip_endif;
+                        ifr.dir_idx  = tgt;
+                        ifr.prev_end = d_dirs[tgt].global_start;
+                        ifr.prev_nl  = d_dirs[tgt].global_nl;
+                    }
+                }
+            } else if (d.kind == VDIR_ENDIF) {
+                if (if_sp > (int)ifr.if_sp_base) if_sp--;
             }
-            tm.if_stk[if_sp++] = PpIfFrame{uint8_t(active ? 1 : 0), uint8_t((active && cond) ? 1 : 0), uint8_t(cond ? 1 : 0), 0u};
             continue;
         }
-        if (dl == 2u && dev_streq_cstr(dn, 2u, "if")) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-            if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
-            bool cond = false;
-            if (active) {
-                uint32_t el = pp_expand_iterative(
-                    tm, vfs, tm.line_buf + p, l_len - p, tm.epoch, l_line,
-                    (ifr.file_id >= 0) ? (uint32_t)ifr.file_id : 0u,
-                    true, ws, tm.tmp_buf, tm.tmp_cap);
-                cond = (pp_eval_if_expr(tm, vfs, ifr.file_id, tm.tmp_buf, el) != 0);
-            }
-            tm.if_stk[if_sp++] = PpIfFrame{uint8_t(active ? 1 : 0), uint8_t((active && cond) ? 1 : 0), uint8_t(cond ? 1 : 0), 0u};
-            continue;
-        }
-        if (dl == 4u && dev_streq_cstr(dn, 4u, "elif")) {
+
+        // Fast skip for non-semantic directives (#line, #warning, #error, null '#')
+        if (d.kind == VDIR_OTHER) continue;
+
+        // Active #elif / #else / #endif when taken: O(1) jump straight to matching #endif!
+        if (d.kind == VDIR_ELIF || d.kind == VDIR_ELSE) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp > (int)ifr.if_sp_base) {
                 device PpIfFrame& fr = tm.if_stk[if_sp - 1];
-                if (fr.parent_active && !fr.taken && !fr.saw_else) {
-                    uint32_t el = pp_expand_iterative(
-                        tm, vfs, tm.line_buf + p, l_len - p, tm.epoch, l_line,
-                        (ifr.file_id >= 0) ? (uint32_t)ifr.file_id : 0u,
-                        true, ws, tm.tmp_buf, tm.tmp_cap);
-                    bool cond = (pp_eval_if_expr(tm, vfs, ifr.file_id, tm.tmp_buf, el) != 0);
-                    fr.cur_active = cond ? 1u : 0u;
-                    if (cond) fr.taken = 1u;
-                } else {
-                    fr.cur_active = 0u;
+                fr.cur_active = 0u;
+                if (d.kind == VDIR_ELSE) { fr.taken = 1u; fr.saw_else = 1u; }
+                if (d.skip_endif != UINT32_MAX) {
+                    uint32_t tgt = f_dir_start + d.skip_endif;
+                    ifr.dir_idx  = tgt;
+                    ifr.prev_end = d_dirs[tgt].global_start;
+                    ifr.prev_nl  = d_dirs[tgt].global_nl;
                 }
             }
             continue;
         }
-        if (dl == 4u && dev_streq_cstr(dn, 4u, "else")) {
-            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-            if (if_sp > (int)ifr.if_sp_base) {
-                device PpIfFrame& fr = tm.if_stk[if_sp - 1];
-                fr.cur_active = (fr.parent_active && !fr.taken && !fr.saw_else) ? 1u : 0u;
-                fr.taken = 1u;
-                fr.saw_else = 1u;
-            }
-            continue;
-        }
-        if (dl == 5u && dev_streq_cstr(dn, 5u, "endif")) {
+        if (d.kind == VDIR_ENDIF) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (if_sp > (int)ifr.if_sp_base) if_sp--;
             continue;
         }
 
-        if (!active) continue;
+        // Clean ONLY the active directive line [d.global_hash, d.global_end)
+        uint32_t l_len = pp_clean_slice(vfs.d_data + d.global_hash, d.global_end - d.global_hash, tm.line_buf, tm.line_cap);
+        uint32_t p = 1u;
+        while (p < l_len && pp_is_hws((uchar)tm.line_buf[p])) p++;
+        while (p < l_len && is_ident_cont_ch((uchar)tm.line_buf[p])) p++;
+        while (p < l_len && pp_is_hws((uchar)tm.line_buf[p])) p++;
 
-        if (dl == 6u && dev_streq_cstr(dn, 6u, "define")) {
+        if (d.kind == VDIR_IFDEF || d.kind == VDIR_IFNDEF) {
+            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
+            bool defined = false;
+            if (p < l_len && is_ident_start_ch((uchar)tm.line_buf[p])) {
+                uint32_t ms = p;
+                uint64_t mh = 14695981039346656037ull;
+                while (p < l_len && is_ident_cont_ch((uchar)tm.line_buf[p])) { mh ^= (uchar)tm.line_buf[p++]; mh *= 1099511628211ull; }
+                defined = pp_find_macro(tm, tm.line_buf + ms, p - ms, mh ? mh : 1ull, tm.epoch) >= 0;
+            }
+            bool cond = (d.kind == VDIR_IFDEF) ? defined : !defined;
+            tm.if_stk[if_sp++] = PpIfFrame{1u, uint8_t(cond ? 1 : 0), uint8_t(cond ? 1 : 0), 0u};
+            if (!cond && d.skip_next != UINT32_MAX) {
+                uint32_t tgt = f_dir_start + d.skip_next;
+                ifr.dir_idx  = tgt;
+                ifr.prev_end = d_dirs[tgt].global_start;
+                ifr.prev_nl  = d_dirs[tgt].global_nl;
+            }
+            continue;
+        }
+        if (d.kind == VDIR_IF) {
+            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (if_sp >= (int)PP_MAX_IF_DEPTH) { tm.err_code = 14; break; }
+            uint32_t el = pp_expand_iterative(
+                tm, vfs, tm.line_buf + p, l_len - p, tm.epoch, l_line,
+                (uint32_t)ifr.file_id, true, ws, tm.tmp_buf, tm.tmp_cap);
+            bool cond = (pp_eval_if_expr(tm, vfs, ifr.file_id, tm.tmp_buf, el) != 0);
+            tm.if_stk[if_sp++] = PpIfFrame{1u, uint8_t(cond ? 1 : 0), uint8_t(cond ? 1 : 0), 0u};
+            if (!cond && d.skip_next != UINT32_MAX) {
+                uint32_t tgt = f_dir_start + d.skip_next;
+                ifr.dir_idx  = tgt;
+                ifr.prev_end = d_dirs[tgt].global_start;
+                ifr.prev_nl  = d_dirs[tgt].global_nl;
+            }
+            continue;
+        }
+        if (d.kind == VDIR_DEFINE) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             tm.epoch++;
             pp_parse_define(tm, tm.line_buf + p, l_len - p, tm.epoch);
             continue;
         }
-        if (dl == 5u && dev_streq_cstr(dn, 5u, "undef")) {
+        if (d.kind == VDIR_UNDEF) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
             if (p < l_len && is_ident_start_ch((uchar)tm.line_buf[p])) {
                 uint32_t ms = p;
@@ -1776,17 +2550,15 @@ inline void pp_process_file_stream(
             }
             continue;
         }
-        if ((dl == 7u && dev_streq_cstr(dn, 7u, "include")) ||
-            (dl == 12u && dev_streq_cstr(dn, 12u, "include_next"))) {
+        if (d.kind == VDIR_INCLUDE || d.kind == VDIR_INCLUDE_NEXT) {
             pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-            bool is_next = (dl == 12u);
+            bool is_next = (d.kind == VDIR_INCLUDE_NEXT);
             device const char* isrc = tm.line_buf + p;
             uint32_t ilen = l_len - p;
             if (ilen > 0u && isrc[0] != '"' && isrc[0] != '<') {
                 ilen = pp_expand_iterative(
                     tm, vfs, isrc, ilen, tm.epoch, l_line,
-                    (ifr.file_id >= 0) ? (uint32_t)ifr.file_id : 0u,
-                    false, ws, tm.tmp_buf, tm.tmp_cap);
+                    (uint32_t)ifr.file_id, false, ws, tm.tmp_buf, tm.tmp_cap);
                 isrc = tm.tmp_buf;
                 uint32_t s0 = 0u;
                 while (s0 < ilen && is_space_ch((uchar)isrc[s0])) s0++;
@@ -1799,11 +2571,9 @@ inline void pp_process_file_stream(
                 while (re < ilen && (uchar)isrc[re] != endq) re++;
                 int32_t nfid = pp_vfs_resolve_include(vfs, ifr.file_id, isrc + rs, re - rs, is_q, is_next);
                 if (nfid >= 0 && (uint32_t)nfid < vfs.num_files) {
-                    // Skip if #pragma once already seen
                     uint32_t ow = (uint32_t)nfid >> 5;
                     uint32_t ob = 1u << ((uint32_t)nfid & 31u);
                     if (ow < tm.once_words && (tm.once_bits[ow] & ob)) continue;
-                    // Skip if include guard macro is already defined
                     VfsFileEntry nfe = vfs.d_files[nfid];
                     if (nfe.guard_hash != 0ull && nfe.guard_len > 0u) {
                         if (pp_find_macro(tm, vfs.d_paths + nfe.guard_off, nfe.guard_len, nfe.guard_hash, tm.epoch) >= 0) {
@@ -1811,13 +2581,17 @@ inline void pp_process_file_stream(
                         }
                     }
                     if (inc_sp < (int)PP_MAX_INC_DEPTH) {
-                        tm.inc_stk[inc_sp].file_id = nfid;
-                        tm.inc_stk[inc_sp].pos = 0u;
-                        tm.inc_stk[inc_sp].len = nfe.data_len;
-                        tm.inc_stk[inc_sp].line = 1u;
-                        tm.inc_stk[inc_sp].if_sp_base = (uint32_t)if_sp;
-                        tm.inc_stk[inc_sp].in_bcom = 0u;
-                        inc_sp++;
+                        VfsFileIndex nfi = d_file_index[nfid];
+                        tm.inc_stk[inc_sp++] = PpIncFrame{
+                            nfid,
+                            nfi.dir_start,
+                            nfi.dir_start + nfi.dir_count,
+                            nfe.data_off,
+                            nfi.base_nl,
+                            nfi.base_nl,
+                            (uint32_t)if_sp,
+                            0u
+                        };
                         cur_gap_fid = (uint32_t)nfid;
                         cur_gap_line = 1u;
                     }
@@ -1825,43 +2599,37 @@ inline void pp_process_file_stream(
             }
             continue;
         }
-        if (dl == 6u && dev_streq_cstr(dn, 6u, "pragma")) {
-            // Check '#pragma once'
-            if (p + 4u <= l_len && dev_streq_cstr(tm.line_buf + p, 4u, "once") &&
-                (p + 4u == l_len || !is_ident_cont_ch((uchar)tm.line_buf[p + 4u]))) {
-                if (ifr.file_id >= 0) {
-                    uint32_t ow = (uint32_t)ifr.file_id >> 5;
-                    if (ow < tm.once_words) tm.once_bits[ow] |= (1u << ((uint32_t)ifr.file_id & 31u));
-                }
-                continue;
-            }
-            // Preserve '#pragma pack(...)' in output stream!
-            if (p + 4u <= l_len && dev_streq_cstr(tm.line_buf + p, 4u, "pack")) {
-                pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
-                if (tm.gap_pos + l_len + 2u <= tm.gap_cap) {
-                    uint32_t gs = tm.gap_pos;
-                    tm.gap_buf[tm.gap_pos++] = '\n';
-                    for (uint32_t k = 0u; k < l_len; k++) tm.gap_buf[tm.gap_pos++] = tm.line_buf[k];
-                    tm.gap_buf[tm.gap_pos++] = '\n';
-                    if (tm.num_chunks < tm.max_chunks) {
-                        PpChunk ch;
-                        ch.tu_id     = tu_id;
-                        ch.gap_off   = gs;
-                        ch.gap_len   = tm.gap_pos - gs;
-                        ch.epoch     = tm.epoch;
-                        ch.base_line = l_line;
-                        ch.file_id   = (ifr.file_id >= 0) ? (uint32_t)ifr.file_id : 0u;
-                        ch.out_off   = 0u;
-                        ch.out_len   = 0u;
-                        ch.flags     = 1u; // verbatim!
-                        tm.chunks[tm.num_chunks++] = ch;
-                    }
-                    cur_gap_start = tm.gap_pos;
-                }
+        if (d.kind == VDIR_PRAGMA_ONCE) {
+            if (ifr.file_id >= 0) {
+                uint32_t ow = (uint32_t)ifr.file_id >> 5;
+                if (ow < tm.once_words) tm.once_bits[ow] |= (1u << ((uint32_t)ifr.file_id & 31u));
             }
             continue;
         }
-        // Other directives (#line, #warning, #error, etc.): skip gracefully
+        if (d.kind == VDIR_PRAGMA_PACK) {
+            pp_flush_gap_chunk(tm, tu_id, cur_gap_start, cur_gap_line, cur_gap_fid);
+            if (tm.gap_pos + l_len + 2u <= tm.gap_cap) {
+                uint32_t gs = tm.gap_pos;
+                tm.gap_buf[tm.gap_pos++] = '\n';
+                for (uint32_t k = 0u; k < l_len; k++) tm.gap_buf[tm.gap_pos++] = tm.line_buf[k];
+                tm.gap_buf[tm.gap_pos++] = '\n';
+                if (tm.num_chunks < tm.max_chunks) {
+                    PpChunk ch;
+                    ch.tu_id     = tu_id;
+                    ch.gap_off   = gs;
+                    ch.gap_len   = tm.gap_pos - gs;
+                    ch.epoch     = tm.epoch;
+                    ch.base_line = l_line;
+                    ch.file_id   = (uint32_t)ifr.file_id;
+                    ch.out_off   = 0u;
+                    ch.out_len   = 0u;
+                    ch.flags     = CHK_VERBATIM;
+                    tm.chunks[tm.num_chunks++] = ch;
+                }
+                cur_gap_start = tm.gap_pos;
+            }
+            continue;
+        }
     }
 }
 
@@ -1869,12 +2637,14 @@ inline void pp_process_file_stream(
 // Kernel 1: Pass 1 Skeleton (1 thread per TU, parallel across TUs)
 // ============================================================
 struct PpPass1Args {
-    GpuVfs                  vfs;
-    device TuDesc*          d_tus;
-    device PpTuMem*         d_tumems;
-    device PpWorkerScratch* d_ws;
-    uint32_t                num_tus;
-    uint32_t                _pad;
+    GpuVfs                     vfs;
+    device TuDesc*             d_tus;
+    device PpTuMem*            d_tumems;
+    device PpWorkerScratch*    d_ws;
+    device const VfsDirEntry*  d_dirs;
+    device const VfsFileIndex* d_file_index;
+    uint32_t                   num_tus;
+    uint32_t                   _pad;
 };
 
 kernel void k_pp_tu_skeleton(
@@ -1885,7 +2655,6 @@ kernel void k_pp_tu_skeleton(
     device PpTuMem& tm = a.d_tumems[tu];
     device PpWorkerScratch& ws = a.d_ws[tu];
 
-    // Clear hash_head, bloom, once_bits
     for (uint32_t i = 0u; i < PP_HASH_CAP; i++) tm.hash_head[i] = PP_HASH_EMPTY;
     for (uint32_t i = 0u; i < PP_BLOOM_WORDS; i++) tm.bloom[i] = 0u;
     for (uint32_t i = 0u; i < tm.once_words; i++) tm.once_bits[i] = 0u;
@@ -1924,19 +2693,120 @@ kernel void k_pp_tu_skeleton(
     for (uint32_t k = 0u; k < local_vfs.num_force_inc; k++) {
         int32_t ffid = local_vfs.force_inc_fids[k];
         if (ffid >= 0 && (uint32_t)ffid < local_vfs.num_files) {
-            pp_process_file_stream(tm, local_vfs, tu, ffid, nullptr, 0u, ws);
+            pp_process_file_stream(tm, local_vfs, a.d_dirs, a.d_file_index, tu, ffid, ws);
         }
     }
 
     // 3. Process the TU source file itself
     int32_t fid = a.d_tus[tu].vfs_file_id;
     if (fid >= 0 && (uint32_t)fid < local_vfs.num_files) {
-        pp_process_file_stream(tm, local_vfs, tu, fid, nullptr, 0u, ws);
+        pp_process_file_stream(tm, local_vfs, a.d_dirs, a.d_file_index, tu, fid, ws);
     } else {
         tm.err_code = 1;
     }
 
     if (tm.err_code != 0) a.d_tus[tu].error_code = tm.err_code;
+}
+
+// ============================================================
+// Pass 1.5: Parallel Large-Gap Splitter (splits VFS gaps into ~4KB chunks!)
+// ============================================================
+inline uint32_t pp_split_vfs_chunk_impl(
+    device const char* data, const PpChunk ch,
+    bool emit, uint32_t out_base, device PpChunk* out_chunks)
+{
+    uint32_t gs = ch.gap_off;
+    uint32_t ge = ch.gap_off + ch.gap_len;
+    bool is_clean = (ch.flags & CHK_CLEAN) != 0u;
+    uint32_t cur_s = gs;
+    uint32_t cur_line = ch.base_line;
+    uint32_t line_no = ch.base_line;
+    uint8_t st = S_CODE;
+    int32_t paren_depth = 0;
+    uint32_t cnt = 0u;
+
+    for (uint32_t i = gs; i < ge; i++) {
+        uchar c = (uchar)data[i];
+        if (!is_clean) {
+            if (st == S_CODE) {
+                if (c == '(') paren_depth++;
+                else if (c == ')' && paren_depth > 0) paren_depth--;
+            }
+            st = dfa_apply(dfa_char_trans(c), st);
+        } else {
+            if (st == S_CODE) {
+                if (c == '(') paren_depth++;
+                else if (c == ')' && paren_depth > 0) paren_depth--;
+                else if (c == '"') st = S_STR;
+                else if (c == '\'') st = S_CHR;
+            } else if (st == S_STR && c == '"') st = S_CODE;
+            else if (st == S_CHR && c == '\'') st = S_CODE;
+        }
+        if (c == '\n') {
+            line_no++;
+            bool is_cont = !is_clean && (i > gs && (data[i - 1u] == '\\' || (i > gs + 1u && data[i - 1u] == '\r' && data[i - 2u] == '\\')));
+            if (!is_cont && st == S_CODE && paren_depth == 0 && (i + 1u - cur_s) >= PP_CHUNK_TARGET) {
+                if (emit) {
+                    PpChunk sc = ch;
+                    sc.gap_off   = cur_s;
+                    sc.gap_len   = (i + 1u) - cur_s;
+                    sc.base_line = cur_line;
+                    out_chunks[out_base + cnt] = sc;
+                }
+                cnt++;
+                cur_s = i + 1u;
+                cur_line = line_no;
+            }
+        }
+    }
+    if (cur_s < ge || cnt == 0u) {
+        if (emit) {
+            PpChunk sc = ch;
+            sc.gap_off   = cur_s;
+            sc.gap_len   = ge - cur_s;
+            sc.base_line = cur_line;
+            out_chunks[out_base + cnt] = sc;
+        }
+        cnt++;
+    }
+    return cnt;
+}
+
+struct PpSplitArgs {
+    device const char*     data;
+    device const PpChunk*  raw_chunks;
+    device uint32_t*       split_cnt;
+    device const uint32_t* split_off;
+    device PpChunk*        out_chunks;
+    uint32_t               num_raw;
+    uint32_t               _pad;
+};
+
+kernel void k_pp_split_count(
+    constant PpSplitArgs& a [[buffer(0)]],
+    uint rid [[thread_position_in_grid]])
+{
+    if (rid >= a.num_raw) return;
+    PpChunk ch = a.raw_chunks[rid];
+    if (!(ch.flags & CHK_IN_VFS) || ch.gap_len <= PP_CHUNK_TARGET) {
+        a.split_cnt[rid] = 1u;
+        return;
+    }
+    a.split_cnt[rid] = pp_split_vfs_chunk_impl(a.data, ch, false, 0u, nullptr);
+}
+
+kernel void k_pp_split_emit(
+    constant PpSplitArgs& a [[buffer(0)]],
+    uint rid [[thread_position_in_grid]])
+{
+    if (rid >= a.num_raw) return;
+    PpChunk ch = a.raw_chunks[rid];
+    uint32_t ob = a.split_off[rid];
+    if (!(ch.flags & CHK_IN_VFS) || ch.gap_len <= PP_CHUNK_TARGET) {
+        a.out_chunks[ob] = ch;
+        return;
+    }
+    pp_split_vfs_chunk_impl(a.data, ch, true, ob, a.out_chunks);
 }
 
 // ============================================================
@@ -1965,8 +2835,23 @@ kernel void k_pp_expand_chunks(
 
         PpChunk ch = a.d_flat_chunks[cid];
         device const PpTuMem& tm = a.d_tumems[ch.tu_id];
-        device const char* src = tm.gap_buf + ch.gap_off;
+        device const char* src = nullptr;
         uint32_t slen = ch.gap_len;
+        if (slen == 0u) {
+            a.d_flat_chunks[cid].out_off = 0u;
+            a.d_flat_chunks[cid].out_len = 0u;
+            continue;
+        }
+        if (ch.flags & CHK_IN_VFS) {
+            if (ch.flags & CHK_CLEAN) {
+                src = a.vfs.d_data + ch.gap_off;
+            } else {
+                slen = pp_clean_gap_preserve_nl(a.vfs.d_data + ch.gap_off, ch.gap_len, ws.clean_buf, ws.clean_cap);
+                src = ws.clean_buf;
+            }
+        } else {
+            src = tm.gap_buf + ch.gap_off;
+        }
         if (slen == 0u) {
             a.d_flat_chunks[cid].out_off = 0u;
             a.d_flat_chunks[cid].out_len = 0u;
@@ -1975,8 +2860,7 @@ kernel void k_pp_expand_chunks(
 
         uint32_t elen = 0u;
         device const char* final_ptr = src;
-        if (ch.flags & 1u) {
-            // Verbatim chunk (e.g. #pragma pack)
+        if (ch.flags & CHK_VERBATIM) {
             elen = slen;
             final_ptr = src;
         } else {
@@ -2029,7 +2913,15 @@ kernel void k_pp_expand_chunks(
         if (off16 + units <= a.stage_cap_16) {
             uint32_t byte_off = off16 << 4;
             device char* dst = a.d_stage_buf + byte_off;
-            for (uint32_t i = 0u; i < elen; i++) dst[i] = final_ptr[i];
+            if ((((uintptr_t)final_ptr) & 3u) == 0u) {
+                device const uint32_t* s32 = (device const uint32_t*)final_ptr;
+                device uint32_t* d32 = (device uint32_t*)dst;
+                uint32_t nw = elen >> 2;
+                for (uint32_t i = 0u; i < nw; i++) d32[i] = s32[i];
+                for (uint32_t i = nw << 2; i < elen; i++) dst[i] = final_ptr[i];
+            } else {
+                for (uint32_t i = 0u; i < elen; i++) dst[i] = final_ptr[i];
+            }
             a.d_flat_chunks[cid].out_off = byte_off;
             a.d_flat_chunks[cid].out_len = elen;
         } else {

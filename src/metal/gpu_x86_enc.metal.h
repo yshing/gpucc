@@ -291,6 +291,7 @@ struct X64Asm {
         int32_t rel = (int32_t)target_pos - (int32_t)(disp_at + 4u);
         patch32(disp_at, (uint32_t)rel);
     }
+    inline bool is_branch_unresolved(uint32_t) const { return false; }
     inline void call_sym(uint32_t sym_id) { emit8(0xE8); add_reloc(pos, sym_id, -4, R_X86_64_PLT32, REL_SYM); emit32(0u); }
     inline void call_r64(uint8_t r) { rex(false, 0u, 0u, r); emit8(0xFF); modrm(3u, 2u, r); }
 

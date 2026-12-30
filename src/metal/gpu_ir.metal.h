@@ -266,6 +266,9 @@ struct X64IrRec {
     inline void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {
         if (br_idx < cap) ops[br_idx].imm = uint64_t(target_ir_idx);
     }
+    inline bool is_branch_unresolved(uint32_t br_idx) const {
+        return br_idx < cap && ops[br_idx].imm == uint64_t(UINT32_MAX);
+    }
     inline void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0u, 0u, uint64_t(sym_id)); }
     inline void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
     inline void rep_movsb() { emit_ir(IR_REP_MOVSB); }
