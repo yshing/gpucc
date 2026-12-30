@@ -229,8 +229,16 @@ GPUCC_NOINLINE void emit_one_arm64_op(IrOp o, IrFuncMeta fm, device const TuEnv&
         case IR_IMUL_RR32: { uint8_t d = a64_map_reg(o.r1), s = a64_map_reg(o.r2); a.emit32(0x1B007C00u | (uint32_t(s) << 16) | (uint32_t(d) << 5) | d); break; }
         case IR_IMUL_RRI64: {
             uint8_t d = a64_map_reg(o.r1), s = a64_map_reg(o.r2);
-            a.mov_imm64(A64_X16, uint64_t(int64_t(int32_t(int64_t(o.imm)))));
-            a.emit32(0x9B107C00u | (uint32_t(s) << 5) | d);
+            if (o.imm > 0ull && (o.imm & (o.imm - 1ull)) == 0ull) {
+                uint32_t sh = 0u;
+                uint64_t v = o.imm;
+                while ((v & 1ull) == 0ull && sh < 63u) { v >>= 1; sh++; }
+                if (sh == 0u) a.mov_rr64(d, s);
+                else a.emit32(0xD3400000u | (((64u - sh) & 63u) << 16) | ((63u - sh) << 10) | (uint32_t(s) << 5) | d);
+            } else {
+                a.mov_imm64(A64_X16, uint64_t(int64_t(int32_t(int64_t(o.imm)))));
+                a.emit32(0x9B107C00u | (uint32_t(s) << 5) | d);
+            }
             break;
         }
         case IR_IDIV64: {
@@ -291,7 +299,14 @@ GPUCC_NOINLINE void emit_one_arm64_op(IrOp o, IrFuncMeta fm, device const TuEnv&
         case IR_CALL_R64: a.blr(a64_map_reg(o.r1)); break;
 
         case IR_REP_MOVSB:
-            // while (x9 != 0) { *x12++ = *x11++; x9--; }
+            // 8-byte word loop while x9 >= 8
+            a.emit32(0xF100213Fu); // cmp x9, #8
+            a.emit32(0x540000A3u); // b.lo +20
+            a.emit32(0xF8408570u); // ldr x16, [x11], #8
+            a.emit32(0xF8008590u); // str x16, [x12], #8
+            a.emit32(0xD1002129u); // sub x9, x9, #8
+            a.emit32(0x17FFFFFBu); // b -20
+            // 1-byte tail while (x9 != 0) { *x12++ = *x11++; x9--; }
             a.emit32(0xB40000A9u); // cbz x9, +20
             a.emit32(0x38401570u); // ldrb w16, [x11], #1
             a.emit32(0x38001590u); // strb w16, [x12], #1
@@ -299,7 +314,18 @@ GPUCC_NOINLINE void emit_one_arm64_op(IrOp o, IrFuncMeta fm, device const TuEnv&
             a.emit32(0x54FFFFA1u); // b.ne -12
             break;
         case IR_REP_STOSB:
-            // while (x9 != 0) { *x12++ = w0; x9--; }
+            // 8-byte broadcast + word loop while x9 >= 8
+            a.emit32(0xF100213Fu); // cmp x9, #8
+            a.emit32(0x54000123u); // b.lo +36
+            a.emit32(0xD3401C10u); // uxtb x16, w0
+            a.emit32(0xAA102210u); // orr x16, x16, x16, lsl #8
+            a.emit32(0xAA104210u); // orr x16, x16, x16, lsl #16
+            a.emit32(0xAA108210u); // orr x16, x16, x16, lsl #32
+            a.emit32(0xF8008590u); // str x16, [x12], #8
+            a.emit32(0xD1002129u); // sub x9, x9, #8
+            a.emit32(0xF100213Fu); // cmp x9, #8
+            a.emit32(0x54FFFFA2u); // b.hs -12
+            // 1-byte tail while (x9 != 0) { *x12++ = w0; x9--; }
             a.emit32(0xB4000089u); // cbz x9, +16
             a.emit32(0x38001580u); // strb w0, [x12], #1
             a.emit32(0xF1000529u); // subs x9, x9, #1
