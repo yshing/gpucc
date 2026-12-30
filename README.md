@@ -60,18 +60,25 @@ make test-native && make test-sqlite-native
 python3 scripts/bench_metal_native.py
 ```
 
-Measured on **Apple M4 Max** (macOS 27.3.1, Apple clang 21.0.0) compiling SQLite 3.47 (`sqlite3.c + shell.c`, 3,111 functions, 808K tokens, median of 5 runs):
+Measured on **Apple M4 Max** (40 GPU cores, Apple clang) at HEAD:
 
-| Metric | `gpucc` (Metal + ARM64) | `clang -O0` | Comparison |
+**SQLite 3.47** (`sqlite3.c + shell.c`, 2 TUs, ~808K tokens, 3,111 ARM64 / 2,978 x86-64 functions, Warm Daemon best):
+
+| Metric | `gpucc` (Metal) | `clang -O0` | Comparison |
 |---|---:|---:|---|
-| Compile-only (`-c`, daemon) | **442.5 ms** | 832.0 ms (`-j2`: 639.2 ms) | **1.88× faster** (`-j2`: **1.44×**) |
-| Compile + link (daemon) | **473.2 ms** | 840.6 ms (`-j2`: 669.4 ms) | **1.78× faster** (`-j2`: **1.41×**) |
-| Runtime: 10K insert + scan + `ORDER BY` | **15.3 ms** | 15.4 ms | **0.99×** (bit-identical) |
-| Runtime: 30K + `CREATE INDEX` + `GROUP BY` | **65.8 ms** | 60.8 ms | **1.08×** (bit-identical) |
-| Runtime: `scripts/sqlite_verify.sql` | **32.3 ms** | 29.0 ms | **1.12×** (bit-identical) |
-| Runtime: 100K recursive CTE CPU loop | **43.1 ms** | 38.4 ms | **1.12×** (bit-identical) |
+| Native ARM64 compile-only (`-c`, daemon) | **308.8 ms** client *(282.7 ms GPU)* | 820.0 ms *(`-j2`: 629.5 ms)* | **2.66× faster** *(`-j2`: **2.04×**)* |
+| Native ARM64 compile + link (daemon) | **346.1 ms** client *(281.3 ms GPU)* | 807.7 ms | **2.33× faster** |
+| x86-64 ELF64 cross-target (`-c`, daemon) | **277.8 ms** client *(259.1 ms GPU)* | — | Bit-identical vs `gcc -O2` |
+| Runtime: `scripts/sqlite_verify.sql` (ARM64) | **30.9–32.4 ms** | 27.4–27.8 ms *(`-O2`: 12.2–13.2 ms)* | **~1.13×** (bit-identical) |
 
-See [docs/metal.md](docs/metal.md) for architecture details (zero-recursion Continuation-VM, `soft_f64`, parallel PP/Decl/giant-function splitting, O(1) switch jump tables, 9-register ARM64 RegAlloc `x19–x27`, `CBZ`/`CBNZ` fusion), full `clang -O2` comparisons, and known limitations.
+**Linux 6.12.6 UP (`x86_64`) on Apple Metal** (`--batch-size 128`, Multi-PCH `K=20`):
+
+| Workload | Files | Tokens | Live Funcs | Cold Multi-PCH | **Warm Daemon** | Verification |
+|---|---:|---:|---:|---:|---:|---|
+| `vmlinux.a` | 543 | 38.3M | 42,333 | — | **2.65 s** *(`PP` 1.02s, `Decl` 0.51s, `IR` 0.51s)* | — |
+| Full bootable kernel (`vmlinux.a` + `lib.a`) | 596 | 44.2M | 44,184 | **3.55 s** | **2.72 s** | Live QEMU boot (`GPUCC_METAL_LINUX_BOOT_OK`) |
+
+See [docs/metal.md](docs/metal.md) for architecture details: zero-recursion Continuation-VM, `soft_f64`, Multi-PCH (`K=20`) with Tier-1/2 Daemon VFS+PCH caching, cross-TU `PpHdrCacheDev` (95–96% hit on Linux), Pass-0 `VfsSubChunk` pre-splitting + `PpCallCache` + `threadgroup` `s_stk`, `threadgroup DeclHotCacheTG` + `GIANT_W=16` giant-TU parallel pre-scan, slim `threadgroup FuncTgCache`, concurrent zero-recursion lean parser (`k_arch_d_parse_lean`), parallel ARM64 Mach-O emitter (`~1.0 ms`), GNU extended inline assembly, and Linux 6.12.6 UP QEMU boot.
 
 ---
 
@@ -142,7 +149,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **GPU backends**: Supports **NVIDIA CUDA** on Linux (`sm_75`+ tested; auto-detected by `Makefile`) and **Apple Metal** on Apple Silicon (native ARM64 Mach-O + optional x86-64 ELF64 cross-target; inline asm / Linux kernel boot remain CUDA-only).
+- **GPU backends**: Supports **NVIDIA CUDA** on Linux (`sm_75`+ tested; auto-detected by `Makefile`) and **Apple Metal** on Apple Silicon (native ARM64 Mach-O, x86-64 ELF64 cross-target, GNU extended inline assembly, and compiling + live-booting Linux 6.12.6 UP `596/596` C files in QEMU).
 
 ---
 
