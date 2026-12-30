@@ -26,6 +26,13 @@ constant constexpr uint32_t PP_GIANT_MAX_SPLITS = 64u;
 constant constexpr uint32_t PP_MAX_GIANT_CHUNKS = 512u;
 constant constexpr uint32_t PP_LARGE_GAP_THRESH = 8192u;
 constant constexpr uint32_t PP_GIANT_SPLIT_THRESH = 16384u;
+constant constexpr uint32_t PP_GIANT_TILE_BYTES = 32768u;
+constant constexpr uint32_t PP_MAX_TILE_CUTS    = 128u;
+constant constexpr uint32_t PP_CCACHE_SIZE      = 128u;
+constant constexpr uint32_t PP_CCACHE_MASK      = 127u;
+constant constexpr uint32_t PP_CCACHE_TEXT_CAP  = 32768u;
+constant constexpr uint32_t PP_HOT_STK_CAP      = 32u;
+constant constexpr uint32_t PP_CC_REC_CAP       = 8u;
 
 enum VfsDirKind : uint8_t {
     VDIR_EOF          = 0,
@@ -57,6 +64,7 @@ constant constexpr uint32_t CHK_IN_VFS      = 1u << 1;
 constant constexpr uint32_t CHK_CLEAN       = 1u << 2;
 constant constexpr uint32_t CHK_PASSTHROUGH = 1u << 3;
 constant constexpr uint32_t CHK_HCACHE      = 1u << 4;
+constant constexpr uint32_t CHK_RAW_SAFE    = 1u << 5;
 constant constexpr uint32_t PP_MAX_CACHE_DEPS = 256u;
 
 enum VmdFlags : uint8_t {
@@ -150,6 +158,71 @@ struct PpChunk {
     uint32_t out_off;      // byte offset in d_stage_buf (or 16-byte unit * 16)
     uint32_t out_len;
     uint32_t flags;        // bit 0: verbatim (e.g. #pragma pack), bit 1: in gap_buf
+    uint32_t dir_id;       // Pass-0 VFS gap id (UINT32_MAX if not a direct VFS gap)
+};
+
+struct VfsSubChunk {
+    uint32_t src_off;
+    uint32_t src_len;
+    uint32_t line_start;
+    uint32_t flags;        // CHK_IN_VFS | optional CHK_CLEAN
+};
+
+struct GiantTileDesc {
+    uint32_t gi;
+    uint32_t gid;
+    uint32_t tidx;
+    uint32_t ts;
+    uint32_t te;
+};
+
+struct GiantTileScan {
+    int32_t  uc;
+    int32_t  uo;
+    uint32_t flags;        // bit0=dfa_bad
+};
+
+struct GiantGapMeta {
+    uint32_t gs;
+    uint32_t ge;
+    uint32_t line0;
+    uint32_t fbase;
+    uint32_t target;
+    uint32_t flags;        // bit0=dfa_bad, bit1=parent_clean
+};
+
+struct PpCallCacheEntry {
+    uint64_t h1;
+    uint64_t h2;
+    uint64_t exp_bloom[4]; // 256-bit 2-hash bloom of macro `mid`s expanded inside call
+    uint32_t def_id;
+    uint32_t arg_len;      // UINT32_MAX for object-like macros
+    uint32_t out_off;      // bit 31 = 1 -> out_buf + (off & 0x7FFFFFFF), bit 31 = 0 -> cc_text + off
+    uint32_t out_len;
+    uint32_t tag;          // chunk sequence counter -> O(1) invalidation between chunks!
+    uint32_t _pad;
+};
+
+struct PpCallCache {
+    PpCallCacheEntry entries[PP_CCACHE_SIZE];
+    uint32_t         seq;
+    uint32_t         text_pos;
+};
+
+struct PpCcRec {
+    uint64_t h1;
+    uint64_t h2;
+    uint64_t exp_bloom[4];
+    uint32_t def_id;
+    uint32_t arg_len;
+    uint32_t slot;
+    uint32_t res_start;
+    uint32_t res_frame_sp;  // frame stack depth `sp` of substitution result frame (UINT32_MAX while pre-expanding args)
+    uint32_t caller_max_f;  // hides at frame index <= caller_max_f are OUTER hides
+    uint32_t call_idx;      // owning call_idx in ws.calls[] (UINT32_MAX for object-like / after arg pre-exp)
+    uint8_t  is_out_buf;    // 1 if emitting to out_buf, 0 if emitting to work_buf
+    uint8_t  dirty;         // 1 if uncacheable
+    uint8_t  _pad[2];
 };
 
 struct PpIncFrame {
@@ -560,6 +633,240 @@ inline bool pp_hides_contains(device const PpExpFrame* frames, int sp, uint32_t 
     return false;
 }
 
+// Hot threadgroup stack accessors (spills to ws.frames[] when idx >= PP_HOT_STK_CAP)
+inline void pp_stk_load_frame(
+    bool use_tg, threadgroup const PpExpFrame* tg_stk, device const PpExpFrame* dev_stk,
+    int idx, thread PpExpFrame& dst)
+{
+    if (use_tg && idx < (int)PP_HOT_STK_CAP) dst = tg_stk[idx];
+    else dst = dev_stk[idx];
+}
+
+inline void pp_stk_store_frame(
+    bool use_tg, threadgroup PpExpFrame* tg_stk, device PpExpFrame* dev_stk,
+    int idx, thread const PpExpFrame& src)
+{
+    if (use_tg && idx < (int)PP_HOT_STK_CAP) tg_stk[idx] = src;
+    else dev_stk[idx] = src;
+}
+
+inline void pp_stk_set_pos(
+    bool use_tg, threadgroup PpExpFrame* tg_stk, device PpExpFrame* dev_stk,
+    int idx, uint32_t pos)
+{
+    if (use_tg && idx < (int)PP_HOT_STK_CAP) tg_stk[idx].pos = pos;
+    else dev_stk[idx].pos = pos;
+}
+
+inline void pp_stk_set_arg_out_pos(
+    bool use_tg, threadgroup PpExpFrame* tg_stk, device PpExpFrame* dev_stk,
+    int idx, uint32_t opos)
+{
+    if (use_tg && idx < (int)PP_HOT_STK_CAP) tg_stk[idx].arg_out_pos = opos;
+    else dev_stk[idx].arg_out_pos = opos;
+}
+
+inline int pp_hides_find_stk(
+    bool use_tg, threadgroup const PpExpFrame* tg_stk, device const PpExpFrame* dev_stk,
+    int sp, uint32_t mid)
+{
+    for (int f = 0; f < sp; f++) {
+        if (use_tg && f < (int)PP_HOT_STK_CAP) {
+            uint8_t nh = tg_stk[f].num_hides;
+            for (uint8_t k = 0u; k < nh; k++) {
+                if (tg_stk[f].hides[k] == mid) return f;
+            }
+        } else {
+            uint8_t nh = dev_stk[f].num_hides;
+            for (uint8_t k = 0u; k < nh; k++) {
+                if (dev_stk[f].hides[k] == mid) return f;
+            }
+        }
+    }
+    return -1;
+}
+
+// Per-worker hideset-independent macro call memoization helpers (PpCallCache)
+inline void pp_exp_bloom_clear_tg(threadgroup uint64_t* eb) {
+    eb[0] = 0ull; eb[1] = 0ull; eb[2] = 0ull; eb[3] = 0ull;
+}
+
+inline void pp_exp_bloom_set_tg(threadgroup uint64_t* eb, uint32_t mid) {
+    uint32_t b1 = mid & 255u;
+    uint32_t b2 = ((mid * 2654435761u) >> 24) & 255u;
+    eb[b1 >> 6] |= (1ull << (b1 & 63u));
+    eb[b2 >> 6] |= (1ull << (b2 & 63u));
+}
+
+inline bool pp_exp_bloom_test_dev(device const uint64_t* eb, uint32_t mid) {
+    uint32_t b1 = mid & 255u;
+    uint32_t b2 = ((mid * 2654435761u) >> 24) & 255u;
+    return (((eb[b1 >> 6] >> (b1 & 63u)) & 1ull) != 0ull) &&
+           (((eb[b2 >> 6] >> (b2 & 63u)) & 1ull) != 0ull);
+}
+
+inline void pp_cc_mark_all_dirty(threadgroup PpCcRec* recs, int cc_sp) {
+    for (int r = 0; r < cc_sp; r++) recs[r].dirty = 1u;
+}
+
+inline void pp_cc_bloom_set_all(threadgroup PpCcRec* recs, int cc_sp, uint32_t mid) {
+    for (int r = 0; r < cc_sp; r++) pp_exp_bloom_set_tg(recs[r].exp_bloom, mid);
+}
+
+inline void pp_cc_bloom_or_all(threadgroup PpCcRec* recs, int cc_sp, device const uint64_t* eb) {
+    for (int r = 0; r < cc_sp; r++) {
+        recs[r].exp_bloom[0] |= eb[0];
+        recs[r].exp_bloom[1] |= eb[1];
+        recs[r].exp_bloom[2] |= eb[2];
+        recs[r].exp_bloom[3] |= eb[3];
+    }
+}
+
+inline void pp_cc_bloom_or_tg_all(threadgroup PpCcRec* recs, int cc_sp, threadgroup const uint64_t* eb, uint8_t dirty) {
+    for (int r = 0; r < cc_sp; r++) {
+        recs[r].exp_bloom[0] |= eb[0];
+        recs[r].exp_bloom[1] |= eb[1];
+        recs[r].exp_bloom[2] |= eb[2];
+        recs[r].exp_bloom[3] |= eb[3];
+        if (dirty) recs[r].dirty = 1u;
+    }
+}
+
+inline void pp_cc_check_outer_hide(threadgroup PpCcRec* recs, int cc_sp, int hide_f) {
+    for (int r = 0; r < cc_sp; r++) {
+        if (hide_f <= (int)recs[r].caller_max_f) recs[r].dirty = 1u;
+    }
+}
+
+inline void pp_cc_hash_obj(uint32_t def_id, thread uint64_t& out_h1, thread uint64_t& out_h2, thread uint32_t& out_slot) {
+    uint32_t a1 = 2166136261u ^ def_id;
+    uint32_t a2 = 5381u ^ 0xFFFFFFFFu;
+    uint32_t b1 = 0x9e3779b9u ^ def_id;
+    uint32_t b2 = 0x85ebca6bu ^ (def_id * 2654435761u);
+    out_h1 = ((uint64_t)a1 << 32) | (uint64_t)a2;
+    out_h2 = ((uint64_t)b1 << 32) | (uint64_t)b2;
+    out_slot = (a1 ^ a2 ^ (def_id * 2654435761u)) & PP_CCACHE_MASK;
+}
+
+inline void pp_cc_hash_call(
+    uint32_t def_id, uint32_t max_arg, device const char* wb, device const uint32_t* arg_offs,
+    thread uint64_t& out_h1, thread uint64_t& out_h2, thread uint32_t& out_arg_len,
+    thread uint32_t& out_slot)
+{
+    uint32_t a1 = 2166136261u ^ max_arg;
+    uint32_t a2 = 5381u ^ (max_arg * 131u);
+    uint32_t b1 = 0x9e3779b9u ^ def_id;
+    uint32_t b2 = 0x85ebca6bu ^ (max_arg * 2654435761u);
+    uint32_t total_len = 0u;
+    for (uint32_t k = 0u; k < max_arg; k++) {
+        uint32_t ao = arg_offs[k * 2u];
+        uint32_t al = arg_offs[k * 2u + 1u];
+        total_len += al;
+        // Delimit each arg with its length and a sentinel byte so (a,bc) != (ab,c)
+        uint32_t d = al ^ 0xA5A5u;
+        a1 = (a1 ^ d) * 16777619u;
+        a2 = ((a2 << 5) + a2) ^ d;
+        b1 = d + (b1 << 6) + (b1 << 16) - b1;
+        b2 = (b2 ^ (d * 0x27d4eb2du)) * 2246822519u;
+        for (uint32_t q = 0u; q < al; q++) {
+            uint32_t ch = (uint32_t)(uchar)wb[ao + q];
+            a1 = (a1 ^ ch) * 16777619u;
+            a2 = ((a2 << 5) + a2) ^ ch;
+            b1 = ch + (b1 << 6) + (b1 << 16) - b1;
+            b2 = (b2 ^ (ch * 0x27d4eb2du)) * 2246822519u;
+        }
+    }
+    out_h1 = ((uint64_t)a1 << 32) | (uint64_t)a2;
+    out_h2 = ((uint64_t)b1 << 32) | (uint64_t)b2;
+    out_arg_len = (total_len & 0x000FFFFFu) | (max_arg << 20);
+    if (out_arg_len == UINT32_MAX) out_arg_len = UINT32_MAX - 1u;
+    out_slot = (a1 ^ a2 ^ (def_id * 2654435761u)) & PP_CCACHE_MASK;
+}
+
+inline bool pp_cc_hideset_ok(
+    bool use_tg, threadgroup const PpExpFrame* tg_stk, device const PpExpFrame* dev_stk,
+    int sp, device const uint64_t* exp_bloom)
+{
+    for (int f = 0; f < sp; f++) {
+        if (use_tg && f < (int)PP_HOT_STK_CAP) {
+            uint8_t nh = tg_stk[f].num_hides;
+            for (uint8_t k = 0u; k < nh; k++) {
+                if (pp_exp_bloom_test_dev(exp_bloom, tg_stk[f].hides[k])) return false;
+            }
+        } else {
+            uint8_t nh = dev_stk[f].num_hides;
+            for (uint8_t k = 0u; k < nh; k++) {
+                if (pp_exp_bloom_test_dev(exp_bloom, dev_stk[f].hides[k])) return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool pp_ccache_lookup_hit(
+    device const PpCallCache* cc, device const char* cc_text, device const char* root_out,
+    uint32_t slot, uint64_t h1, uint64_t h2, uint32_t def_id, uint32_t arg_len,
+    bool use_tg, threadgroup const PpExpFrame* tg_stk, device const PpExpFrame* dev_stk, int sp,
+    thread device const char*& out_ptr, thread uint32_t& out_len)
+{
+    device const PpCallCacheEntry& ce = cc->entries[slot];
+    if (ce.tag != cc->seq || ce.def_id != def_id || ce.arg_len != arg_len || ce.h1 != h1 || ce.h2 != h2) {
+        return false;
+    }
+    if (!pp_cc_hideset_ok(use_tg, tg_stk, dev_stk, sp, ce.exp_bloom)) {
+        return false;
+    }
+    if (ce.out_len == 0u) {
+        out_ptr = cc_text;
+        out_len = 0u;
+        return true;
+    }
+    if (ce.out_off & 0x80000000u) {
+        if (!root_out) return false;
+        out_ptr = root_out + (ce.out_off & 0x7FFFFFFFu);
+    } else {
+        if (!cc_text) return false;
+        out_ptr = cc_text + ce.out_off;
+    }
+    out_len = ce.out_len;
+    return true;
+}
+
+inline void pp_ccache_store_tg(
+    device PpCallCache* cc, device char* cc_text, device const char* root_out,
+    threadgroup const PpCcRec& rec, device const char* src_buf, uint32_t out_len)
+{
+    if (!cc) return;
+    uint32_t stored_off = 0u;
+    if (out_len == 0u) {
+        stored_off = 0u;
+    } else if (cc_text && out_len <= 1024u && cc->text_pos + out_len <= PP_CCACHE_TEXT_CAP) {
+        uint32_t tp = cc->text_pos;
+        device const char* sp = src_buf + rec.res_start;
+        device char* dp = cc_text + tp;
+        for (uint32_t k = 0u; k < out_len; k++) dp[k] = sp[k];
+        cc->text_pos = (tp + out_len + 3u) & ~3u;
+        stored_off = tp;
+    } else if (rec.is_out_buf && root_out && rec.res_start < 0x80000000u) {
+        stored_off = rec.res_start | 0x80000000u;
+    } else {
+        return;
+    }
+    device PpCallCacheEntry& ce = cc->entries[rec.slot];
+    ce.h1 = rec.h1;
+    ce.h2 = rec.h2;
+    ce.exp_bloom[0] = rec.exp_bloom[0];
+    ce.exp_bloom[1] = rec.exp_bloom[1];
+    ce.exp_bloom[2] = rec.exp_bloom[2];
+    ce.exp_bloom[3] = rec.exp_bloom[3];
+    ce.def_id  = rec.def_id;
+    ce.arg_len = rec.arg_len;
+    ce.out_off = stored_off;
+    ce.out_len = out_len;
+    ce.tag     = cc->seq;
+    ce._pad    = 0u;
+}
+
 inline uint32_t pp_u32_to_str(uint32_t v, thread char* buf) {
     if (v == 0u) { buf[0] = '0'; return 1u; }
     char tmp[16];
@@ -838,7 +1145,12 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
     device char* out,
     uint32_t out_cap,
     device PpDepLog* dlog = nullptr,
-    device const uint32_t* gbloom = nullptr)
+    device const uint32_t* gbloom = nullptr,
+    bool use_tg_stk = false,
+    threadgroup PpExpFrame* tg_stk = nullptr,
+    device PpCallCache* cc = nullptr,
+    device char* cc_text = nullptr,
+    threadgroup PpCcRec* cc_recs = nullptr)
 {
     uint32_t wb_pos = 0u;
     uint32_t out_pos = 0u;
@@ -855,14 +1167,23 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
     for (uint32_t i = 0u; i < src_len; i++) ws.work_buf[i] = src[i];
     wb_pos = src_len;
 
+    const bool use_cc = (cc != nullptr && cc_recs != nullptr && use_tg_stk);
     int sp = 1;
     int call_sp = 0;
-    ws.frames[0].src_off = 0u;
-    ws.frames[0].src_len = src_len;
-    ws.frames[0].pos = 0u;
-    ws.frames[0].num_hides = 0u;
-    ws.frames[0].mode = 0u;
-    ws.frames[0].call_idx = -1;
+    int cc_sp = 0;
+    {
+        PpExpFrame f0;
+        f0.src_off = 0u;
+        f0.src_len = src_len;
+        f0.pos = 0u;
+        f0.num_hides = 0u;
+        f0.mode = 0u;
+        f0._pad[0] = 0u; f0._pad[1] = 0u;
+        f0.arg_out_start = 0u;
+        f0.arg_out_pos = 0u;
+        f0.call_idx = -1;
+        pp_stk_store_frame(use_tg_stk, tg_stk, ws.frames, 0, f0);
+    }
 
     bool expect_defined_arg = false;
     int iter_guard = 0;
@@ -870,7 +1191,8 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
     while (sp > 0 && iter_guard < 3000000) {
         iter_guard++;
         if (sp == 1 && call_sp == 0) wb_pos = src_len;
-        device PpExpFrame& fr = ws.frames[sp - 1];
+        PpExpFrame fr;
+        pp_stk_load_frame(use_tg_stk, tg_stk, ws.frames, sp - 1, fr);
         device char* cur_out = (fr.mode == 0u) ? out : ws.work_buf;
         uint32_t cur_cap = (fr.mode == 0u) ? out_cap : (wb_limit + ((uint32_t)fr.call_idx + 1u) * PP_ARG_SLOT_SZ);
         uint32_t cur_opos = (fr.mode == 0u) ? out_pos : fr.arg_out_pos;
@@ -880,9 +1202,21 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             int32_t cidx = fr.call_idx;
             uint32_t arg_s = fr.arg_out_start;
             uint32_t arg_e = fr.arg_out_pos;
+            int popped_sp = sp - 1;
             sp--;
+            // Finalize any memoized macro call whose substitution frame just completed
+            if (use_cc && cc_sp > 0 && cc_recs[cc_sp - 1].res_frame_sp == (uint32_t)popped_sp) {
+                cc_sp--;
+                threadgroup PpCcRec& rec = cc_recs[cc_sp];
+                uint32_t res_end = rec.is_out_buf ? out_pos : arg_e;
+                if (!rec.dirty && res_end >= rec.res_start) {
+                    device const char* src_buf = rec.is_out_buf ? out : ws.work_buf;
+                    pp_ccache_store_tg(cc, cc_text, out, rec, src_buf, res_end - rec.res_start);
+                }
+                pp_cc_bloom_or_tg_all(cc_recs, cc_sp, rec.exp_bloom, rec.dirty);
+            }
             if (fmode == 2u) {
-                if (sp > 0) ws.frames[sp - 1].arg_out_pos = arg_e;
+                if (sp > 0) pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, arg_e);
                 continue;
             }
             if (fmode == 1u && cidx >= 0 && cidx < call_sp) {
@@ -897,6 +1231,7 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                     pc.arg_exp_offs[finished_arg * 2u] = copy_off;
                     pc.arg_exp_offs[finished_arg * 2u + 1u] = alen;
                 } else {
+                    if (alen > 0u && use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     pc.arg_exp_offs[finished_arg * 2u] = arg_s;
                     pc.arg_exp_offs[finished_arg * 2u + 1u] = 0u;
                 }
@@ -906,17 +1241,21 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                 if (nx < pc.max_arg && sp < (int)PP_MAX_EXP_FRAMES && wb_pos + 128u < wb_limit) {
                     uint32_t slot_s = wb_limit + (uint32_t)cidx * PP_ARG_SLOT_SZ;
                     pc.next_arg = nx;
-                    ws.frames[sp].src_off = pc.arg_offs[nx * 2u];
-                    ws.frames[sp].src_len = pc.arg_offs[nx * 2u + 1u];
-                    ws.frames[sp].pos = 0u;
-                    ws.frames[sp].num_hides = 0u;
-                    ws.frames[sp].mode = 1u;
-                    ws.frames[sp].arg_out_start = slot_s;
-                    ws.frames[sp].arg_out_pos = slot_s;
-                    ws.frames[sp].call_idx = cidx;
+                    PpExpFrame nf;
+                    nf.src_off = pc.arg_offs[nx * 2u];
+                    nf.src_len = pc.arg_offs[nx * 2u + 1u];
+                    nf.pos = 0u;
+                    nf.num_hides = 0u;
+                    nf.mode = 1u;
+                    nf._pad[0] = 0u; nf._pad[1] = 0u;
+                    nf.arg_out_start = slot_s;
+                    nf.arg_out_pos = slot_s;
+                    nf.call_idx = cidx;
+                    pp_stk_store_frame(use_tg_stk, tg_stk, ws.frames, sp, nf);
                     sp++;
                 } else {
                     // All args pre-expanded! Substitute body into immutable [0, wb_limit) & push frame
+                    if (nx < pc.max_arg && use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     uint32_t sub_off = pp_substitute_func_call(tm, pool, pc, ws, wb_pos, wb_limit);
                     uint32_t sub_len = wb_pos - sub_off;
                     uint32_t p_mid = pc.mid;
@@ -929,25 +1268,48 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                     for (uint8_t q = 0u; q < p_nh; q++) p_hides[q] = pc.saved_hides[q];
                     call_sp--;
                     if (sub_len > 0u && sp < (int)PP_MAX_EXP_FRAMES) {
-                        if (sp > 0 && ws.frames[sp - 1].mode == 0u && out_pos > 0u && out_pos < out_cap &&
+                        uint8_t prev_mode = 1u;
+                        if (sp > 0) {
+                            prev_mode = (use_tg_stk && (sp - 1) < (int)PP_HOT_STK_CAP)
+                                        ? tg_stk[sp - 1].mode : ws.frames[sp - 1].mode;
+                        }
+                        if (sp > 0 && prev_mode == 0u && out_pos > 0u && out_pos < out_cap &&
                             is_ident_cont_ch((uchar)out[out_pos - 1u]) &&
                             is_ident_cont_ch((uchar)ws.work_buf[sub_off])) {
                             out[out_pos++] = ' ';
                         }
-                        ws.frames[sp].src_off = sub_off;
-                        ws.frames[sp].src_len = sub_len;
-                        ws.frames[sp].pos = 0u;
-                        uint8_t nh = 0u;
-                        ws.frames[sp].hides[nh++] = p_mid;
-                        for (uint8_t q = 0u; q < p_nh && nh < PP_MAX_HIDESET; q++) {
-                            ws.frames[sp].hides[nh++] = p_hides[q];
+                        uint32_t call_res_start = (p_cmode == 0u) ? out_pos : p_cpos;
+                        if (use_cc && cc_sp > 0 && cc_recs[cc_sp - 1].call_idx == (uint32_t)cidx) {
+                            cc_recs[cc_sp - 1].res_start = call_res_start;
+                            cc_recs[cc_sp - 1].res_frame_sp = (uint32_t)sp;
+                            cc_recs[cc_sp - 1].call_idx = UINT32_MAX;
                         }
-                        ws.frames[sp].num_hides = nh;
-                        ws.frames[sp].mode = (p_cmode == 0u) ? 0u : 2u;
-                        ws.frames[sp].arg_out_start = p_cstart;
-                        ws.frames[sp].arg_out_pos = p_cpos;
-                        ws.frames[sp].call_idx = p_ccidx;
+                        PpExpFrame nf;
+                        nf.src_off = sub_off;
+                        nf.src_len = sub_len;
+                        nf.pos = 0u;
+                        uint8_t nh = 0u;
+                        nf.hides[nh++] = p_mid;
+                        for (uint8_t q = 0u; q < p_nh && nh < PP_MAX_HIDESET; q++) {
+                            nf.hides[nh++] = p_hides[q];
+                        }
+                        nf.num_hides = nh;
+                        nf.mode = (p_cmode == 0u) ? 0u : 2u;
+                        nf._pad[0] = 0u; nf._pad[1] = 0u;
+                        nf.arg_out_start = p_cstart;
+                        nf.arg_out_pos = call_res_start;
+                        nf.call_idx = p_ccidx;
+                        pp_stk_store_frame(use_tg_stk, tg_stk, ws.frames, sp, nf);
                         sp++;
+                    } else if (use_cc && cc_sp > 0 && cc_recs[cc_sp - 1].call_idx == (uint32_t)cidx) {
+                        cc_sp--;
+                        threadgroup PpCcRec& rec = cc_recs[cc_sp];
+                        if (sub_len == 0u && !rec.dirty) {
+                            pp_ccache_store_tg(cc, cc_text, out, rec, out, 0u);
+                        } else if (sub_len > 0u) {
+                            rec.dirty = 1u;
+                        }
+                        pp_cc_bloom_or_tg_all(cc_recs, cc_sp, rec.exp_bloom, rec.dirty);
                     }
                 }
             }
@@ -962,28 +1324,34 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
         if (c == '\n') {
             if (fr.mode == 0u && sp == 1) cur_line++;
             if (cur_opos < cur_cap) cur_out[cur_opos++] = '\n';
-            fr.pos = p + 1u;
-            if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+            else if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
+            pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p + 1u);
+            if (fr.mode == 0u) out_pos = cur_opos;
+            else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
             continue;
         }
         if (c == '"' || c == '\'') {
             uchar q = c;
             if (cur_opos < cur_cap) cur_out[cur_opos++] = (char)q;
+            else if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
             p++;
             while (p < n) {
-                uchar cc = (uchar)cur_s[p++];
-                if (cur_opos < cur_cap) cur_out[cur_opos++] = (char)cc;
-                if (cc == '\n' && fr.mode == 0u && sp == 1) cur_line++;
-                if (cc == '\\' && p < n) {
+                uchar cc_ch = (uchar)cur_s[p++];
+                if (cur_opos < cur_cap) cur_out[cur_opos++] = (char)cc_ch;
+                else if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
+                if (cc_ch == '\n' && fr.mode == 0u && sp == 1) cur_line++;
+                if (cc_ch == '\\' && p < n) {
                     uchar esc = (uchar)cur_s[p++];
                     if (cur_opos < cur_cap) cur_out[cur_opos++] = (char)esc;
+                    else if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     if (esc == '\n' && fr.mode == 0u && sp == 1) cur_line++;
-                } else if (cc == q) {
+                } else if (cc_ch == q) {
                     break;
                 }
             }
-            fr.pos = p;
-            if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+            pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+            if (fr.mode == 0u) out_pos = cur_opos;
+            else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
             continue;
         }
         if (is_ident_start_ch(c)) {
@@ -999,34 +1367,41 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             if (protect_defined && fr.mode == 0u) {
                 if (id_l == 7u && cur_s[id_s] == 'd' && dev_streq_cstr(cur_s + id_s, 7u, "defined")) {
                     for (uint32_t k = 0u; k < id_l && cur_opos < cur_cap; k++) cur_out[cur_opos++] = cur_s[id_s + k];
-                    fr.pos = p; out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    out_pos = cur_opos;
                     expect_defined_arg = true;
                     continue;
                 }
                 if (expect_defined_arg) {
                     for (uint32_t k = 0u; k < id_l && cur_opos < cur_cap; k++) cur_out[cur_opos++] = cur_s[id_s + k];
-                    fr.pos = p; out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    out_pos = cur_opos;
                     expect_defined_arg = false;
                     continue;
                 }
             }
 
-            // Dynamic built-in macros
+            // Dynamic built-in macros (mark all active memoized calls dirty!)
             if (id_l >= 8u && cur_s[id_s] == '_' && cur_s[id_s + 1u] == '_') {
                 if (id_l == 8u && dev_streq_cstr(cur_s + id_s, 8u, "__LINE__")) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     char nb[16]; uint32_t nl = pp_u32_to_str(cur_line, nb);
                     for (uint32_t k = 0u; k < nl && cur_opos < cur_cap; k++) cur_out[cur_opos++] = nb[k];
-                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 if (id_l == 11u && dev_streq_cstr(cur_s + id_s, 11u, "__COUNTER__")) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     if (dlog) dlog->overflow = 1u;
                     char nb[16]; uint32_t nl = pp_u32_to_str(ws.counter++, nb);
                     for (uint32_t k = 0u; k < nl && cur_opos < cur_cap; k++) cur_out[cur_opos++] = nb[k];
-                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 if (id_l == 8u && dev_streq_cstr(cur_s + id_s, 8u, "__FILE__")) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     if (cur_opos < cur_cap) cur_out[cur_opos++] = '"';
                     if (file_id < vfs.num_files) {
                         VfsFileEntry fe = vfs.d_files[file_id];
@@ -1037,24 +1412,31 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                         }
                     }
                     if (cur_opos < cur_cap) cur_out[cur_opos++] = '"';
-                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 if (id_l == 14u && dev_streq_cstr(cur_s + id_s, 14u, "__GPUCC_STEM__")) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     cur_opos = pp_emit_gpucc_stem(vfs.d_files, vfs.d_paths, vfs.num_files, file_id, cur_out, cur_opos, cur_cap);
-                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 if (id_l == 8u && dev_streq_cstr(cur_s + id_s, 8u, "__DATE__")) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     constant const char* dt = "\"Dec 30 2026\"";
                     for (uint32_t k = 0u; k < 13u && cur_opos < cur_cap; k++) cur_out[cur_opos++] = dt[k];
-                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 if (id_l == 8u && dev_streq_cstr(cur_s + id_s, 8u, "__TIME__")) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     constant const char* tm_s = "\"00:00:00\"";
                     for (uint32_t k = 0u; k < 10u && cur_opos < cur_cap; k++) cur_out[cur_opos++] = tm_s[k];
-                    fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
             }
@@ -1064,19 +1446,23 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                 if (mid >= 0) dlog->record(h, tm.vers[mid].def_id);
                 else if (gbloom && pp_gbloom_test(gbloom, h)) dlog->record(h, UINT32_MAX);
             }
-            if (mid < 0 || pp_hides_contains(ws.frames, sp, (uint32_t)mid)) {
+            int hide_f = (mid >= 0) ? pp_hides_find_stk(use_tg_stk, tg_stk, ws.frames, sp, (uint32_t)mid) : -1;
+            if (mid < 0 || hide_f >= 0) {
+                if (use_cc && hide_f >= 0) pp_cc_check_outer_hide(cc_recs, cc_sp, hide_f);
                 for (uint32_t k = 0u; k < id_l && cur_opos < cur_cap; k++) cur_out[cur_opos++] = cur_s[id_s + k];
-                fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                 continue;
             }
 
             PpMacroVer mv = tm.vers[mid];
             VfsMacroDef md = pool.defs[mv.def_id];
             if (md.num_params < 0) {
-                fr.pos = p;
+                pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                if (use_cc) pp_cc_bloom_set_all(cc_recs, cc_sp, (uint32_t)mid);
                 if ((md.flags & VMD_EMPTY) || md.body_len == 0u) {
                     if (cur_opos < cur_cap && cur_opos > 0u && cur_out[cur_opos - 1u] != ' ') cur_out[cur_opos++] = ' ';
-                    if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 // Fast path: VMD_SIMPLE_LIT — direct emit, zero frame push, zero rescan!
@@ -1086,12 +1472,38 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                         cur_out[cur_opos++] = ' ';
                     }
                     for (uint32_t k = 0u; k < md.body_len && cur_opos < cur_cap; k++) cur_out[cur_opos++] = pool.text[md.body_off + k];
-                    if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
+                // Probe PpCallCache for non-simple object-like macros
+                uint64_t oh1 = 0ull, oh2 = 0ull; uint32_t oslot = 0u;
+                if (use_cc) {
+                    pp_cc_hash_obj(mv.def_id, oh1, oh2, oslot);
+                    device const char* hit_ptr = nullptr;
+                    uint32_t hit_len = 0u;
+                    if (pp_ccache_lookup_hit(cc, cc_text, out, oslot, oh1, oh2, mv.def_id, UINT32_MAX,
+                                             use_tg_stk, tg_stk, ws.frames, sp, hit_ptr, hit_len)) {
+                        pp_cc_bloom_or_all(cc_recs, cc_sp, cc->entries[oslot].exp_bloom);
+                        if (hit_len > 0u) {
+                            if (cur_opos > 0u && cur_opos < cur_cap && is_ident_cont_ch((uchar)cur_out[cur_opos - 1u]) &&
+                                is_ident_cont_ch((uchar)hit_ptr[0])) {
+                                cur_out[cur_opos++] = ' ';
+                            }
+                            if (cur_opos + hit_len <= cur_cap) {
+                                for (uint32_t k = 0u; k < hit_len; k++) cur_out[cur_opos++] = hit_ptr[k];
+                            } else {
+                                for (uint32_t k = 0u; k < hit_len && cur_opos < cur_cap; k++) cur_out[cur_opos++] = hit_ptr[k];
+                                pp_cc_mark_all_dirty(cc_recs, cc_sp);
+                            }
+                        }
+                        if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
+                        continue;
+                    }
+                }
                 if (sp >= (int)PP_MAX_EXP_FRAMES || wb_pos + md.body_len + 64u > wb_limit) {
+                    if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                     for (uint32_t k = 0u; k < md.body_len && cur_opos < cur_cap; k++) cur_out[cur_opos++] = pool.text[md.body_off + k];
-                    if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                    if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                     continue;
                 }
                 uint32_t new_off = wb_pos;
@@ -1115,16 +1527,35 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                     new_len > 0u && is_ident_cont_ch((uchar)ws.work_buf[new_off])) {
                     cur_out[cur_opos++] = ' ';
                 }
-                if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
-                ws.frames[sp].src_off = new_off;
-                ws.frames[sp].src_len = new_len;
-                ws.frames[sp].pos = 0u;
-                ws.frames[sp].num_hides = 1u;
-                ws.frames[sp].hides[0] = (uint32_t)mid;
-                ws.frames[sp].mode = (fr.mode == 0u) ? 0u : 2u;
-                ws.frames[sp].arg_out_start = fr.arg_out_start;
-                ws.frames[sp].arg_out_pos = fr.arg_out_pos;
-                ws.frames[sp].call_idx = fr.call_idx;
+                if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
+                if (use_cc && cc_sp < (int)PP_CC_REC_CAP) {
+                    threadgroup PpCcRec& rec = cc_recs[cc_sp++];
+                    rec.h1 = oh1; rec.h2 = oh2;
+                    pp_exp_bloom_clear_tg(rec.exp_bloom);
+                    pp_exp_bloom_set_tg(rec.exp_bloom, (uint32_t)mid);
+                    rec.def_id = mv.def_id;
+                    rec.arg_len = UINT32_MAX;
+                    rec.slot = oslot;
+                    rec.res_start = cur_opos;
+                    rec.res_frame_sp = (uint32_t)sp;
+                    rec.caller_max_f = (uint32_t)(sp - 1);
+                    rec.call_idx = UINT32_MAX;
+                    rec.is_out_buf = (fr.mode == 0u) ? 1u : 0u;
+                    rec.dirty = 0u;
+                    rec._pad[0] = 0u; rec._pad[1] = 0u;
+                }
+                PpExpFrame nf;
+                nf.src_off = new_off;
+                nf.src_len = new_len;
+                nf.pos = 0u;
+                nf.num_hides = 1u;
+                nf.hides[0] = (uint32_t)mid;
+                nf.mode = (fr.mode == 0u) ? 0u : 2u;
+                nf._pad[0] = 0u; nf._pad[1] = 0u;
+                nf.arg_out_start = fr.arg_out_start;
+                nf.arg_out_pos = cur_opos;
+                nf.call_idx = fr.call_idx;
+                pp_stk_store_frame(use_tg_stk, tg_stk, ws.frames, sp, nf);
                 sp++;
                 continue;
             }
@@ -1137,10 +1568,12 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             uint32_t saved_parent_pos = 0u;
             if (!found_lp && lp >= n) {
                 for (int pf = sp - 2; pf >= 0; pf--) {
-                    if ((ws.frames[pf].mode == 0u) != (fr.mode == 0u) || ws.frames[pf].call_idx != fr.call_idx) break;
-                    device const char* ps = ws.work_buf + ws.frames[pf].src_off;
-                    uint32_t pp = ws.frames[pf].pos;
-                    uint32_t pn = ws.frames[pf].src_len;
+                    PpExpFrame pfr;
+                    pp_stk_load_frame(use_tg_stk, tg_stk, ws.frames, pf, pfr);
+                    if ((pfr.mode == 0u) != (fr.mode == 0u) || pfr.call_idx != fr.call_idx) break;
+                    device const char* ps = ws.work_buf + pfr.src_off;
+                    uint32_t pp = pfr.pos;
+                    uint32_t pn = pfr.src_len;
                     while (pp < pn && is_space_ch((uchar)ps[pp])) pp++;
                     if (pp < pn) {
                         if (ps[pp] == '(') {
@@ -1154,13 +1587,16 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             }
             if (!found_lp) {
                 for (uint32_t k = 0u; k < id_l && cur_opos < cur_cap; k++) cur_out[cur_opos++] = cur_s[id_s + k];
-                fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                 continue;
             }
 
             if (call_sp >= 16 || sp >= (int)PP_MAX_EXP_FRAMES - 1) {
+                if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                 for (uint32_t k = 0u; k < id_l && cur_opos < cur_cap; k++) cur_out[cur_opos++] = cur_s[id_s + k];
-                fr.pos = p; if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+                pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p);
+                if (fr.mode == 0u) out_pos = cur_opos; else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
                 continue;
             }
 
@@ -1168,9 +1604,10 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
             uint8_t call_mode = fr.mode;
             int32_t call_parent_cidx = fr.call_idx;
             uint32_t call_arg_out_start = fr.arg_out_start;
-            uint32_t call_arg_out_pos = fr.arg_out_pos;
-            uint32_t arg_src_off = ws.frames[lp_frame].src_off;
-            uint32_t arg_src_len = ws.frames[lp_frame].src_len;
+            PpExpFrame lpf;
+            pp_stk_load_frame(use_tg_stk, tg_stk, ws.frames, lp_frame, lpf);
+            uint32_t arg_src_off = lpf.src_off;
+            uint32_t arg_src_len = lpf.src_len;
             device const char* asrc = ws.work_buf + arg_src_off;
             uint32_t ap = (lp_frame == sp - 1) ? (lp + 1u) : (saved_parent_pos + 1u);
 
@@ -1242,22 +1679,64 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                 ap++;
             }
 
+            bool crossed_parent = (lp_frame < sp - 1);
             pc.saved_nh = 0u;
-            if (lp_frame < sp - 1) {
+            if (crossed_parent) {
+                if (use_cc) {
+                    while (cc_sp > 0 && cc_recs[cc_sp - 1].res_frame_sp > (uint32_t)lp_frame &&
+                           cc_recs[cc_sp - 1].res_frame_sp != UINT32_MAX) {
+                        cc_sp--;
+                        pp_cc_bloom_or_tg_all(cc_recs, cc_sp, cc_recs[cc_sp].exp_bloom, 1u);
+                    }
+                    pp_cc_mark_all_dirty(cc_recs, cc_sp);
+                }
                 for (int f = sp - 1; f > lp_frame; f--) {
-                    for (uint8_t h_i = 0u; h_i < ws.frames[f].num_hides && pc.saved_nh < PP_MAX_HIDESET; h_i++) {
-                        pc.saved_hides[pc.saved_nh++] = ws.frames[f].hides[h_i];
+                    PpExpFrame hf;
+                    pp_stk_load_frame(use_tg_stk, tg_stk, ws.frames, f, hf);
+                    for (uint8_t h_i = 0u; h_i < hf.num_hides && pc.saved_nh < PP_MAX_HIDESET; h_i++) {
+                        pc.saved_hides[pc.saved_nh++] = hf.hides[h_i];
                     }
                 }
                 sp = lp_frame + 1;
             }
-            ws.frames[lp_frame].pos = ap;
-            if (call_mode == 0u) out_pos = cur_opos; else ws.frames[lp_frame].arg_out_pos = cur_opos;
+            pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, lp_frame, ap);
+            if (call_mode == 0u) out_pos = cur_opos;
+            else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, lp_frame, cur_opos);
 
             pc.caller_mode = call_mode;
             pc.caller_cidx = call_parent_cidx;
             pc.caller_arg_start = call_arg_out_start;
             pc.caller_arg_pos = cur_opos;
+
+            if (use_cc) pp_cc_bloom_set_all(cc_recs, cc_sp, (uint32_t)mid);
+
+            // Probe per-worker PpCallCache (only for non-cross-frame, well-formed calls)
+            bool can_cc = (use_cc && !crossed_parent && pd == 0 && arg_idx < PP_MAX_PARAMS);
+            uint64_t ch1 = 0ull, ch2 = 0ull; uint32_t carg_len = 0u, cslot = 0u;
+            if (can_cc) {
+                pp_cc_hash_call(mv.def_id, max_arg, ws.work_buf, pc.arg_offs, ch1, ch2, carg_len, cslot);
+                device const char* hit_ptr = nullptr;
+                uint32_t hit_len = 0u;
+                if (pp_ccache_lookup_hit(cc, cc_text, out, cslot, ch1, ch2, mv.def_id, carg_len,
+                                         use_tg_stk, tg_stk, ws.frames, sp, hit_ptr, hit_len)) {
+                    pp_cc_bloom_or_all(cc_recs, cc_sp, cc->entries[cslot].exp_bloom);
+                    if (hit_len > 0u) {
+                        if (cur_opos > 0u && cur_opos < cur_cap && is_ident_cont_ch((uchar)cur_out[cur_opos - 1u]) &&
+                            is_ident_cont_ch((uchar)hit_ptr[0])) {
+                            cur_out[cur_opos++] = ' ';
+                        }
+                        if (cur_opos + hit_len <= cur_cap) {
+                            for (uint32_t k = 0u; k < hit_len; k++) cur_out[cur_opos++] = hit_ptr[k];
+                        } else {
+                            for (uint32_t k = 0u; k < hit_len && cur_opos < cur_cap; k++) cur_out[cur_opos++] = hit_ptr[k];
+                            pp_cc_mark_all_dirty(cc_recs, cc_sp);
+                        }
+                    }
+                    if (call_mode == 0u) out_pos = cur_opos;
+                    else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, lp_frame, cur_opos);
+                    continue;
+                }
+            }
 
             // Check which args contain expandable identifiers (supports nested calls up to call_sp < 15!)
             uint32_t first_exp = max_arg;
@@ -1273,24 +1752,45 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
 
             if (first_exp < max_arg && wb_pos + 256u < wb_limit) {
                 int cidx = call_sp++;
+                if (can_cc && cc_sp < (int)PP_CC_REC_CAP) {
+                    threadgroup PpCcRec& rec = cc_recs[cc_sp++];
+                    rec.h1 = ch1; rec.h2 = ch2;
+                    pp_exp_bloom_clear_tg(rec.exp_bloom);
+                    pp_exp_bloom_set_tg(rec.exp_bloom, (uint32_t)mid);
+                    rec.def_id = mv.def_id;
+                    rec.arg_len = carg_len;
+                    rec.slot = cslot;
+                    rec.res_start = UINT32_MAX;
+                    rec.res_frame_sp = UINT32_MAX;
+                    rec.caller_max_f = (uint32_t)(sp - 1);
+                    rec.call_idx = (uint32_t)cidx;
+                    rec.is_out_buf = (call_mode == 0u) ? 1u : 0u;
+                    rec.dirty = 0u;
+                    rec._pad[0] = 0u; rec._pad[1] = 0u;
+                }
                 uint32_t slot_s = wb_limit + (uint32_t)cidx * PP_ARG_SLOT_SZ;
                 pc.next_arg = first_exp;
-                ws.frames[sp].src_off = pc.arg_offs[first_exp * 2u];
-                ws.frames[sp].src_len = pc.arg_offs[first_exp * 2u + 1u];
-                ws.frames[sp].pos = 0u;
-                ws.frames[sp].num_hides = 0u;
-                ws.frames[sp].mode = 1u;
-                ws.frames[sp].arg_out_start = slot_s;
-                ws.frames[sp].arg_out_pos = slot_s;
-                ws.frames[sp].call_idx = cidx;
+                PpExpFrame nf;
+                nf.src_off = pc.arg_offs[first_exp * 2u];
+                nf.src_len = pc.arg_offs[first_exp * 2u + 1u];
+                nf.pos = 0u;
+                nf.num_hides = 0u;
+                nf.mode = 1u;
+                nf._pad[0] = 0u; nf._pad[1] = 0u;
+                nf.arg_out_start = slot_s;
+                nf.arg_out_pos = slot_s;
+                nf.call_idx = cidx;
+                pp_stk_store_frame(use_tg_stk, tg_stk, ws.frames, sp, nf);
                 sp++;
                 continue;
             }
 
             // No pre-expansion needed: substitute immediately into immutable [0, wb_limit)!
             if (wb_pos + md.body_len + 256u > wb_limit) {
+                if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
                 for (uint32_t k = 0u; k < md.body_len && cur_opos < cur_cap; k++) cur_out[cur_opos++] = pool.text[md.body_off + k];
-                if (call_mode == 0u) out_pos = cur_opos; else ws.frames[lp_frame].arg_out_pos = cur_opos;
+                if (call_mode == 0u) out_pos = cur_opos;
+                else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, lp_frame, cur_opos);
                 continue;
             }
             uint32_t sub_off = pp_substitute_func_call(tm, pool, pc, ws, wb_pos, wb_limit);
@@ -1299,22 +1799,49 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
                 sub_len > 0u && is_ident_cont_ch((uchar)ws.work_buf[sub_off])) {
                 cur_out[cur_opos++] = ' ';
             }
-            if (call_mode == 0u) out_pos = cur_opos; else ws.frames[lp_frame].arg_out_pos = cur_opos;
+            if (call_mode == 0u) out_pos = cur_opos;
+            else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, lp_frame, cur_opos);
             if (sub_len > 0u) {
-                ws.frames[sp].src_off = sub_off;
-                ws.frames[sp].src_len = sub_len;
-                ws.frames[sp].pos = 0u;
-                uint8_t nh = 0u;
-                ws.frames[sp].hides[nh++] = (uint32_t)mid;
-                for (uint8_t h_i = 0u; h_i < pc.saved_nh && nh < PP_MAX_HIDESET; h_i++) {
-                    ws.frames[sp].hides[nh++] = pc.saved_hides[h_i];
+                if (can_cc && cc_sp < (int)PP_CC_REC_CAP) {
+                    threadgroup PpCcRec& rec = cc_recs[cc_sp++];
+                    rec.h1 = ch1; rec.h2 = ch2;
+                    pp_exp_bloom_clear_tg(rec.exp_bloom);
+                    pp_exp_bloom_set_tg(rec.exp_bloom, (uint32_t)mid);
+                    rec.def_id = mv.def_id;
+                    rec.arg_len = carg_len;
+                    rec.slot = cslot;
+                    rec.res_start = cur_opos;
+                    rec.res_frame_sp = (uint32_t)sp;
+                    rec.caller_max_f = (uint32_t)(sp - 1);
+                    rec.call_idx = UINT32_MAX;
+                    rec.is_out_buf = (call_mode == 0u) ? 1u : 0u;
+                    rec.dirty = 0u;
+                    rec._pad[0] = 0u; rec._pad[1] = 0u;
                 }
-                ws.frames[sp].num_hides = nh;
-                ws.frames[sp].mode = (call_mode == 0u) ? 0u : 2u;
-                ws.frames[sp].arg_out_start = call_arg_out_start;
-                ws.frames[sp].arg_out_pos = cur_opos;
-                ws.frames[sp].call_idx = call_parent_cidx;
+                PpExpFrame nf;
+                nf.src_off = sub_off;
+                nf.src_len = sub_len;
+                nf.pos = 0u;
+                uint8_t nh = 0u;
+                nf.hides[nh++] = (uint32_t)mid;
+                for (uint8_t h_i = 0u; h_i < pc.saved_nh && nh < PP_MAX_HIDESET; h_i++) {
+                    nf.hides[nh++] = pc.saved_hides[h_i];
+                }
+                nf.num_hides = nh;
+                nf.mode = (call_mode == 0u) ? 0u : 2u;
+                nf._pad[0] = 0u; nf._pad[1] = 0u;
+                nf.arg_out_start = call_arg_out_start;
+                nf.arg_out_pos = cur_opos;
+                nf.call_idx = call_parent_cidx;
+                pp_stk_store_frame(use_tg_stk, tg_stk, ws.frames, sp, nf);
                 sp++;
+            } else if (can_cc) {
+                // Store empty function-like expansion immediately
+                device PpCallCacheEntry& ce = cc->entries[cslot];
+                ce.h1 = ch1; ce.h2 = ch2;
+                ce.exp_bloom[0] = 0ull; ce.exp_bloom[1] = 0ull; ce.exp_bloom[2] = 0ull; ce.exp_bloom[3] = 0ull;
+                ce.def_id = mv.def_id; ce.arg_len = carg_len;
+                ce.out_off = 0u; ce.out_len = 0u; ce.tag = cc->seq; ce._pad = 0u;
             }
             continue;
         }
@@ -1324,8 +1851,10 @@ GPUCC_NOINLINE uint32_t pp_expand_iterative(
         }
 
         if (cur_opos < cur_cap) cur_out[cur_opos++] = (char)c;
-        fr.pos = p + 1u;
-        if (fr.mode == 0u) out_pos = cur_opos; else fr.arg_out_pos = cur_opos;
+        else if (use_cc) pp_cc_mark_all_dirty(cc_recs, cc_sp);
+        pp_stk_set_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, p + 1u);
+        if (fr.mode == 0u) out_pos = cur_opos;
+        else pp_stk_set_arg_out_pos(use_tg_stk, tg_stk, ws.frames, sp - 1, cur_opos);
     }
     return out_pos;
 }
@@ -2307,6 +2836,7 @@ inline void pp_flush_gap_chunk(
         ch.out_off   = 0u;
         ch.out_len   = 0u;
         ch.flags     = 0u;
+        ch.dir_id    = UINT32_MAX;
         tm.chunks[tm.num_chunks++] = ch;
     } else {
         tm.err_code = 12;
@@ -3360,7 +3890,7 @@ kernel void k_vfs_classify_gaps_large(
 inline void pp_emit_vfs_gap_chunk(
     device PpTuMem& tm, uint32_t tu_id,
     uint32_t gap_off, uint32_t gap_len,
-    uint32_t base_line, uint32_t file_id, uint8_t gap_flags)
+    uint32_t base_line, uint32_t file_id, uint8_t gap_flags, uint32_t dir_id)
 {
     if (gap_len == 0u) return;
     if (tm.num_chunks < tm.max_chunks) {
@@ -3374,6 +3904,7 @@ inline void pp_emit_vfs_gap_chunk(
         ch.out_off   = 0u;
         ch.out_len   = 0u;
         ch.flags     = CHK_IN_VFS | ((gap_flags & GAP_CLEAN) ? CHK_CLEAN : 0u);
+        ch.dir_id    = dir_id;
         tm.chunks[tm.num_chunks++] = ch;
     } else {
         tm.err_code = 12;
@@ -3438,7 +3969,7 @@ inline void pp_process_file_stream(
             uint32_t g_line = 1u + (ifr.prev_nl - ifr.base_nl);
             uint32_t g_fid  = (uint32_t)ifr.file_id;
             if (paren_depth == 0 && tm.gap_pos == cur_gap_start && !(d.gap_flags & GAP_UNBAL_PAREN)) {
-                pp_emit_vfs_gap_chunk(tm, tu_id, g_off, g_len, g_line, g_fid, d.gap_flags);
+                pp_emit_vfs_gap_chunk(tm, tu_id, g_off, g_len, g_line, g_fid, d.gap_flags, ifr.dir_idx);
             } else {
                 if (tm.gap_pos == cur_gap_start) {
                     cur_gap_line = g_line;
@@ -3734,6 +4265,7 @@ inline void pp_process_file_stream(
                     ch.out_off   = 0u;
                     ch.out_len   = 0u;
                     ch.flags     = CHK_VERBATIM;
+                    ch.dir_id    = UINT32_MAX;
                     tm.chunks[tm.num_chunks++] = ch;
                 }
                 cur_gap_start = tm.gap_pos;
@@ -4146,6 +4678,588 @@ kernel void k_pp_split_emit(
 }
 
 // ============================================================
+// Pass 0 Static VFS Gap Pre-Splitting + O(1) Zero-Scan Pass 1.5
+// ============================================================
+inline uint32_t pp_vfs_line_at(
+    device const char* data, device const uint32_t* d_chunk_nl_pre,
+    uint32_t file_base_nl, uint32_t g_off)
+{
+    uint32_t cid = g_off >> 8;
+    uint32_t nl = d_chunk_nl_pre[cid];
+    uint32_t base = cid << 8;
+    for (uint32_t p = base; p < g_off; p++) {
+        if (data[p] == '\n') nl++;
+    }
+    return (nl - file_base_nl) + 1u;
+}
+
+inline uint8_t pp_vfs_dfa_state_at(
+    device const char* data, device const uint8_t* d_chunk_st, uint32_t g_off)
+{
+    uint32_t cid = g_off >> 8;
+    uint8_t st = d_chunk_st[cid];
+    uint32_t base = cid << 8;
+    for (uint32_t p = base; p < g_off; p++) {
+        st = dfa_apply(dfa_char_trans((uchar)data[p]), st);
+    }
+    return st;
+}
+
+inline uint32_t pp_subchunk_classify_flags(
+    device const char* data, uint32_t s, uint32_t e,
+    bool parent_clean, bool gbloom_complete, device const uint32_t* d_gbloom)
+{
+    bool is_clean = parent_clean;
+    if (!is_clean) {
+        is_clean = true;
+        for (uint32_t p = s; p < e; p++) {
+            uchar c = (uchar)data[p];
+            if (c == '/' || c == '\\' || c == '\r' || c == '\0') { is_clean = false; break; }
+        }
+    }
+    uint32_t fl = CHK_IN_VFS | (is_clean ? CHK_CLEAN : 0u);
+    if (is_clean && gbloom_complete && d_gbloom != nullptr) {
+        bool raw_safe = true;
+        uint32_t p = s;
+        while (p < e) {
+            uchar c = (uchar)data[p];
+            if (c == '"' || c == '\'') {
+                uchar q = c; p++;
+                while (p < e && (uchar)data[p] != q) {
+                    if (data[p] == '\\' && p + 1u < e) p += 2u;
+                    else p++;
+                }
+                if (p < e) p++;
+                continue;
+            }
+            if (is_ident_start_ch(c)) {
+                uint32_t id_s = p;
+                uint64_t h = 14695981039346656037ull;
+                while (p < e && is_ident_cont_ch((uchar)data[p])) {
+                    h ^= (uchar)data[p++];
+                    h *= 1099511628211ull;
+                }
+                if (h == 0ull) h = 1ull;
+                uint32_t id_l = p - id_s;
+                if ((id_l >= 8u && data[id_s] == '_' && data[id_s + 1u] == '_') ||
+                    pp_gbloom_test(d_gbloom, h)) {
+                    raw_safe = false;
+                    break;
+                }
+                continue;
+            }
+            p++;
+        }
+        if (raw_safe) fl |= CHK_RAW_SAFE;
+    }
+    return fl;
+}
+
+inline uint32_t pp_vfs_split_small_scan(
+    device const char* data, uint32_t gs, uint32_t ge, uint32_t line0,
+    bool is_clean, bool gbloom_complete, device const uint32_t* d_gbloom,
+    bool emit, uint32_t out_base, device VfsSubChunk* out)
+{
+    uint32_t cur_s = gs;
+    uint32_t cur_line = line0;
+    uint32_t line_no = line0;
+    uint8_t st = S_CODE;
+    int32_t paren_depth = 0;
+    uint32_t cnt = 0u;
+
+    for (uint32_t i = gs; i < ge; i++) {
+        uchar c = (uchar)data[i];
+        if (!is_clean) {
+            if (st == S_CODE) {
+                if (c == '(') paren_depth++;
+                else if (c == ')' && paren_depth > 0) paren_depth--;
+            }
+            st = dfa_apply(dfa_char_trans(c), st);
+        } else {
+            if (st == S_CODE) {
+                if (c == '(') paren_depth++;
+                else if (c == ')' && paren_depth > 0) paren_depth--;
+                else if (c == '"') st = S_STR;
+                else if (c == '\'') st = S_CHR;
+            } else if (st == S_STR && c == '"') st = S_CODE;
+            else if (st == S_CHR && c == '\'') st = S_CODE;
+        }
+        if (c == '\n') {
+            line_no++;
+            bool is_cont = !is_clean && (i > gs && (data[i - 1u] == '\\' || (i > gs + 1u && data[i - 1u] == '\r' && data[i - 2u] == '\\')));
+            if (!is_cont && st == S_CODE && paren_depth == 0 && (i + 1u - cur_s) >= PP_CHUNK_TARGET) {
+                if (emit) {
+                    uint32_t se = i + 1u;
+                    uint32_t fl = pp_subchunk_classify_flags(data, cur_s, se, is_clean, gbloom_complete, d_gbloom);
+                    out[out_base + cnt] = VfsSubChunk{cur_s, se - cur_s, cur_line, fl};
+                }
+                cnt++;
+                cur_s = i + 1u;
+                cur_line = line_no;
+            }
+        }
+    }
+    if (cur_s < ge || cnt == 0u) {
+        if (emit) {
+            uint32_t fl = pp_subchunk_classify_flags(data, cur_s, ge, is_clean, gbloom_complete, d_gbloom);
+            out[out_base + cnt] = VfsSubChunk{cur_s, ge - cur_s, cur_line, fl};
+        }
+        cnt++;
+    }
+    return cnt;
+}
+
+struct VfsPresplitArgs {
+    device const char*          data;
+    device const VfsDirEntry*   d_dirs;
+    device const uint32_t*      d_dir_gap_start;
+    device const int32_t*       d_dir_fid;
+    device const VfsFileIndex*  d_file_index;
+    device const uint8_t*       d_chunk_st;
+    device const uint32_t*      d_chunk_nl_pre;
+    device const uint32_t*      d_gbloom;
+    device const uint32_t*      d_num_defs;
+    device uint32_t*            d_gap_sub_cnt;
+    device const uint32_t*      d_gap_sub_off;
+    device uint32_t*            d_giant_gids;
+    device uint32_t*            d_num_giants;
+    device VfsSubChunk*         d_subchunks;
+    uint32_t                    num_gaps;
+    uint32_t                    max_defs;
+};
+
+kernel void k_vfs_presplit_small_count(
+    constant VfsPresplitArgs& a [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= a.num_gaps) return;
+    int32_t fid = a.d_dir_fid[gid];
+    if (fid < 0) { a.d_gap_sub_cnt[gid] = 0u; return; }
+    uint32_t gs = a.d_dir_gap_start[gid];
+    VfsDirEntry d = a.d_dirs[gid];
+    uint32_t ge = d.global_start;
+    if (ge <= gs || (d.gap_flags & GAP_WS_ONLY) || (d.gap_flags & GAP_UNBAL_PAREN)) {
+        a.d_gap_sub_cnt[gid] = 0u;
+        return;
+    }
+    uint32_t glen = ge - gs;
+    if (glen <= PP_CHUNK_TARGET) {
+        a.d_gap_sub_cnt[gid] = 1u;
+        return;
+    }
+    if (glen > PP_GIANT_SPLIT_THRESH) {
+        a.d_gap_sub_cnt[gid] = 0u;
+        uint32_t gi = atomicAdd(a.d_num_giants, 1u);
+        a.d_giant_gids[gi] = gid;
+        return;
+    }
+    VfsFileIndex fi = a.d_file_index[fid];
+    uint32_t line0 = (gid == fi.dir_start) ? 1u : (1u + (a.d_dirs[gid - 1u].end_global_nl - fi.base_nl));
+    bool is_clean = (d.gap_flags & GAP_CLEAN) != 0u;
+    a.d_gap_sub_cnt[gid] = pp_vfs_split_small_scan(a.data, gs, ge, line0, is_clean, false, nullptr, false, 0u, nullptr);
+}
+
+kernel void k_vfs_presplit_small_emit(
+    constant VfsPresplitArgs& a [[buffer(0)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= a.num_gaps) return;
+    int32_t fid = a.d_dir_fid[gid];
+    if (fid < 0) return;
+    uint32_t gs = a.d_dir_gap_start[gid];
+    VfsDirEntry d = a.d_dirs[gid];
+    uint32_t ge = d.global_start;
+    if (ge <= gs || (d.gap_flags & GAP_WS_ONLY) || (d.gap_flags & GAP_UNBAL_PAREN)) return;
+    uint32_t glen = ge - gs;
+    if (glen > PP_GIANT_SPLIT_THRESH) return;
+
+    VfsFileIndex fi = a.d_file_index[fid];
+    uint32_t line0 = (gid == fi.dir_start) ? 1u : (1u + (a.d_dirs[gid - 1u].end_global_nl - fi.base_nl));
+    bool is_clean = (d.gap_flags & GAP_CLEAN) != 0u;
+    bool gbloom_complete = (a.d_num_defs != nullptr && (*a.d_num_defs < a.max_defs));
+    uint32_t out_base = a.d_gap_sub_off[gid];
+    if (glen <= PP_CHUNK_TARGET) {
+        uint32_t fl = pp_subchunk_classify_flags(a.data, gs, ge, is_clean, gbloom_complete, a.d_gbloom);
+        a.d_subchunks[out_base] = VfsSubChunk{gs, glen, line0, fl};
+        return;
+    }
+    pp_vfs_split_small_scan(a.data, gs, ge, line0, is_clean, gbloom_complete, a.d_gbloom, true, out_base, a.d_subchunks);
+}
+
+struct VfsGiantArgs {
+    device const char*          data;
+    device const VfsDirEntry*   d_dirs;
+    device const uint32_t*      d_dir_gap_start;
+    device const int32_t*       d_dir_fid;
+    device const VfsFileIndex*  d_file_index;
+    device const uint8_t*       d_chunk_st;
+    device const uint32_t*      d_chunk_nl_pre;
+    device const uint32_t*      d_gbloom;
+    device const uint32_t*      d_num_defs;
+    device const uint32_t*      d_giant_gids;
+    device uint32_t*            d_gtile_cnt;
+    device const uint32_t*      d_gtile_off;
+    device GiantGapMeta*        d_ggap_meta;
+    device GiantTileDesc*       d_tiles;
+    device GiantTileScan*       d_scans;
+    device int32_t*             d_tile_pbal;
+    device uint32_t*            d_tile_cut_cnt;
+    device const uint32_t*      d_tile_cut_off;
+    device uint32_t*            d_tile_cuts;
+    device uint32_t*            d_flat_cuts;
+    device uint32_t*            d_gap_sub_cnt;
+    device const uint32_t*      d_gap_sub_off;
+    device VfsSubChunk*         d_subchunks;
+    uint32_t                    num_giants;
+    uint32_t                    num_tiles;
+    uint32_t                    max_defs;
+    uint32_t                    _pad;
+};
+
+kernel void k_vfs_giant_count_tiles(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint gi [[thread_position_in_grid]])
+{
+    if (gi >= a.num_giants) return;
+    uint32_t gid = a.d_giant_gids[gi];
+    int32_t fid = a.d_dir_fid[gid];
+    uint32_t gs = a.d_dir_gap_start[gid];
+    VfsDirEntry d = a.d_dirs[gid];
+    uint32_t ge = d.global_start;
+    VfsFileIndex fi = a.d_file_index[fid];
+    uint32_t line0 = (gid == fi.dir_start) ? 1u : (1u + (a.d_dirs[gid - 1u].end_global_nl - fi.base_nl));
+    uint32_t L = (ge > gs) ? (ge - gs) : 0u;
+    bool dfa_ok = (L > 0u) && (pp_vfs_dfa_state_at(a.data, a.d_chunk_st, gs) == S_CODE);
+    uint32_t nt = 1u;
+    if (dfa_ok) {
+        nt = (L + PP_GIANT_TILE_BYTES - 1u) / PP_GIANT_TILE_BYTES;
+        if (nt < 1u) nt = 1u;
+        if (nt > 256u) nt = 256u;
+    }
+    uint32_t fl = (dfa_ok ? 0u : 1u) | ((d.gap_flags & GAP_CLEAN) ? 2u : 0u);
+    a.d_gtile_cnt[gi] = nt;
+    a.d_ggap_meta[gi] = GiantGapMeta{gs, ge, line0, fi.base_nl, PP_CHUNK_TARGET, fl};
+}
+
+kernel void k_vfs_giant_build_tiles(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint gi [[thread_position_in_grid]])
+{
+    if (gi >= a.num_giants) return;
+    uint32_t gid = a.d_giant_gids[gi];
+    uint32_t nt  = a.d_gtile_cnt[gi];
+    uint32_t off = a.d_gtile_off[gi];
+    GiantGapMeta gm = a.d_ggap_meta[gi];
+    uint32_t L = gm.ge - gm.gs;
+    uint32_t step = ((L + nt - 1u) / nt + 255u) & ~255u;
+    if (step < 256u) step = 256u;
+    for (uint32_t t = 0u; t < nt; t++) {
+        uint32_t ts = (t == 0u) ? gm.gs : ((gm.gs + t * step) & ~255u);
+        if (ts < gm.gs) ts = gm.gs;
+        if (ts > gm.ge) ts = gm.ge;
+        uint32_t te = (t + 1u == nt) ? gm.ge : ((gm.gs + (t + 1u) * step) & ~255u);
+        if (te < ts) te = ts;
+        if (te > gm.ge) te = gm.ge;
+        a.d_tiles[off + t] = GiantTileDesc{gi, gid, t, ts, te};
+    }
+}
+
+kernel void k_vfs_giant_tile_scan(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup int32_t s_uc[128];
+    threadgroup int32_t s_uo[128];
+    if (ti >= a.num_tiles) return;
+
+    GiantTileDesc td = a.d_tiles[ti];
+    GiantGapMeta  gm = a.d_ggap_meta[td.gi];
+    if (gm.flags & 1u) {
+        if (tid == 0u) a.d_scans[ti] = GiantTileScan{0, 0, 1u};
+        return;
+    }
+
+    uint32_t ts = td.ts, te = td.te;
+    uint32_t L = (te > ts) ? (te - ts) : 0u;
+    uint32_t step = (L + 127u) >> 7;
+    if (step < 256u) step = 256u;
+    step = (step + 255u) & ~255u;
+    uint32_t s_t = (tid == 0u) ? ts : ((ts + tid * step) & ~255u);
+    if (s_t < ts) s_t = ts;
+    if (s_t > te) s_t = te;
+    uint32_t e_t = (tid == 127u) ? te : ((ts + (tid + 1u) * step) & ~255u);
+    if (e_t < s_t) e_t = s_t;
+    if (e_t > te) e_t = te;
+
+    uint8_t entry_st = (s_t == gm.gs) ? S_CODE : a.d_chunk_st[s_t >> 8];
+    int32_t uc = 0, uo = 0;
+    uint8_t st = entry_st;
+    for (uint32_t p = s_t; p < e_t; p++) {
+        uchar ch = (uchar)a.data[p];
+        if (st == S_CODE) {
+            if (ch == '(') uo++;
+            else if (ch == ')') { if (uo > 0) uo--; else uc++; }
+        }
+        st = dfa_apply(dfa_char_trans(ch), st);
+    }
+    s_uc[tid] = uc;
+    s_uo[tid] = uo;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        int32_t t_uc = 0, t_uo = 0;
+        for (int k = 0; k < 128; k++) {
+            int32_t m = (t_uo < s_uc[k]) ? t_uo : s_uc[k];
+            t_uc += (s_uc[k] - m);
+            t_uo = (t_uo - m) + s_uo[k];
+        }
+        a.d_scans[ti] = GiantTileScan{t_uc, t_uo, 0u};
+    }
+}
+
+kernel void k_vfs_giant_reduce(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint gi [[thread_position_in_grid]])
+{
+    if (gi >= a.num_giants) return;
+    GiantGapMeta gm = a.d_ggap_meta[gi];
+    uint32_t nt  = a.d_gtile_cnt[gi];
+    uint32_t off = a.d_gtile_off[gi];
+    if (gm.flags & 1u) {
+        a.d_tile_pbal[off] = 0;
+        return;
+    }
+    int32_t bal = 0;
+    for (uint32_t t = 0u; t < nt; t++) {
+        a.d_tile_pbal[off + t] = bal;
+        GiantTileScan sc = a.d_scans[off + t];
+        bal -= sc.uc;
+        if (bal < 0) bal = 0;
+        bal += sc.uo;
+    }
+    gm.target = PP_CHUNK_TARGET;
+    a.d_ggap_meta[gi] = gm;
+}
+
+kernel void k_vfs_giant_tile_split(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup int32_t  s_uc[64];
+    threadgroup int32_t  s_uo[64];
+    threadgroup int32_t  s_pbal[64];
+    threadgroup uint32_t s_cnt[64];
+    threadgroup uint32_t s_off[64];
+    if (ti >= a.num_tiles) return;
+
+    GiantTileDesc td = a.d_tiles[ti];
+    GiantGapMeta  gm = a.d_ggap_meta[td.gi];
+    device uint32_t* my_cuts_out = a.d_tile_cuts + (size_t)ti * PP_MAX_TILE_CUTS;
+    if (gm.flags & 1u) {
+        if (tid == 0u) a.d_tile_cut_cnt[ti] = 0u;
+        return;
+    }
+
+    uint32_t ts = td.ts, te = td.te;
+    uint32_t L = (te > ts) ? (te - ts) : 0u;
+    uint32_t target = gm.target;
+    uint32_t step = (L + 63u) >> 6;
+    if (step < target) step = target;
+    step = (step + 255u) & ~255u;
+    uint32_t s_t = (tid == 0u) ? ts : ((ts + tid * step) & ~255u);
+    if (s_t < ts) s_t = ts;
+    if (s_t > te) s_t = te;
+    uint32_t e_t = (tid == 63u) ? te : ((ts + (tid + 1u) * step) & ~255u);
+    if (e_t < s_t) e_t = s_t;
+    if (e_t > te) e_t = te;
+
+    uint8_t entry_st = (s_t == gm.gs) ? S_CODE : a.d_chunk_st[s_t >> 8];
+    int32_t uc = 0, uo = 0;
+    {
+        uint8_t st = entry_st;
+        for (uint32_t p = s_t; p < e_t; p++) {
+            uchar ch = (uchar)a.data[p];
+            if (st == S_CODE) {
+                if (ch == '(') uo++;
+                else if (ch == ')') { if (uo > 0) uo--; else uc++; }
+            }
+            st = dfa_apply(dfa_char_trans(ch), st);
+        }
+    }
+    s_uc[tid] = uc;
+    s_uo[tid] = uo;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        int32_t bal = a.d_tile_pbal[ti];
+        for (int k = 0; k < 64; k++) {
+            s_pbal[k] = bal;
+            bal -= s_uc[k];
+            if (bal < 0) bal = 0;
+            bal += s_uo[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool is_clean = (gm.flags & 2u) != 0u;
+    uint32_t my_sp[16];
+    uint32_t my_cnt = 0u;
+    if (s_t < e_t) {
+        uint8_t st = entry_st;
+        int32_t pdepth = s_pbal[tid];
+        uint32_t last_cut = s_t;
+        bool allow_first = (s_t > gm.gs);
+        for (uint32_t p = s_t; p < e_t; p++) {
+            uchar ch = (uchar)a.data[p];
+            if (st == S_CODE) {
+                if (ch == '(') pdepth++;
+                else if (ch == ')' && pdepth > 0) pdepth--;
+            }
+            st = dfa_apply(dfa_char_trans(ch), st);
+            if (ch == '\n') {
+                bool is_cont = !is_clean && (p > gm.gs && (a.data[p - 1u] == '\\' || (p > gm.gs + 1u && a.data[p - 1u] == '\r' && a.data[p - 2u] == '\\')));
+                if (!is_cont && st == S_CODE && pdepth == 0 && (p + 1u) < gm.ge &&
+                    (allow_first || (p + 1u - last_cut >= target))) {
+                    if (my_cnt < 16u) my_sp[my_cnt++] = p + 1u;
+                    last_cut = p + 1u;
+                    allow_first = false;
+                }
+            }
+        }
+    }
+    s_cnt[tid] = my_cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint32_t acc = 0u;
+        for (int k = 0; k < 64; k++) {
+            s_off[k] = acc;
+            acc += s_cnt[k];
+        }
+        if (acc > PP_MAX_TILE_CUTS) acc = PP_MAX_TILE_CUTS;
+        a.d_tile_cut_cnt[ti] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t wbase = s_off[tid];
+    for (uint32_t k = 0u; k < my_cnt; k++) {
+        if (wbase + k < PP_MAX_TILE_CUTS) my_cuts_out[wbase + k] = my_sp[k];
+    }
+}
+
+kernel void k_vfs_giant_fill_gap_cnt(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint gi [[thread_position_in_grid]])
+{
+    if (gi >= a.num_giants) return;
+    uint32_t t0 = a.d_gtile_off[gi];
+    uint32_t t1 = t0 + a.d_gtile_cnt[gi];
+    uint32_t ncuts = a.d_tile_cut_off[t1] - a.d_tile_cut_off[t0];
+    a.d_gap_sub_cnt[a.d_giant_gids[gi]] = ncuts + 1u;
+}
+
+kernel void k_vfs_giant_compact_cuts(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (ti >= a.num_tiles) return;
+    uint32_t cnt = a.d_tile_cut_cnt[ti];
+    uint32_t dst = a.d_tile_cut_off[ti];
+    device const uint32_t* src = a.d_tile_cuts + (size_t)ti * PP_MAX_TILE_CUTS;
+    for (uint32_t i = tid; i < cnt; i += 64u) {
+        a.d_flat_cuts[dst + i] = src[i];
+    }
+}
+
+kernel void k_vfs_giant_tile_emit(
+    constant VfsGiantArgs& a [[buffer(0)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (ti >= a.num_tiles) return;
+    GiantTileDesc td = a.d_tiles[ti];
+    GiantGapMeta  gm = a.d_ggap_meta[td.gi];
+    uint32_t nt       = a.d_gtile_cnt[td.gi];
+    uint32_t gap_t0   = a.d_gtile_off[td.gi];
+    uint32_t gap_c0   = a.d_tile_cut_off[gap_t0];
+    uint32_t gap_c1   = a.d_tile_cut_off[gap_t0 + nt];
+    uint32_t total_c  = gap_c1 - gap_c0;
+    uint32_t my_c0    = a.d_tile_cut_off[ti] - gap_c0;
+    uint32_t my_cnt   = a.d_tile_cut_cnt[ti];
+    bool is_last_tile = (td.tidx + 1u == nt);
+    uint32_t emit_n   = my_cnt + (is_last_tile ? 1u : 0u);
+    uint32_t out_base = a.d_gap_sub_off[td.gid];
+    bool parent_clean = (gm.flags & 2u) != 0u;
+    bool gbloom_complete = (a.d_num_defs != nullptr && (*a.d_num_defs < a.max_defs));
+
+    for (uint32_t j = tid; j < emit_n; j += 64u) {
+        uint32_t k = my_c0 + j;
+        uint32_t ss = (k == 0u) ? gm.gs : a.d_flat_cuts[gap_c0 + k - 1u];
+        uint32_t se = (k == total_c) ? gm.ge : a.d_flat_cuts[gap_c0 + k];
+        uint32_t ls = (k == 0u) ? gm.line0 : pp_vfs_line_at(a.data, a.d_chunk_nl_pre, gm.fbase, ss);
+        uint32_t fl = pp_subchunk_classify_flags(a.data, ss, se, parent_clean, gbloom_complete, a.d_gbloom);
+        a.d_subchunks[out_base + k] = VfsSubChunk{ss, (se > ss) ? (se - ss) : 0u, ls, fl};
+    }
+}
+
+// Zero-scan O(1) Pass 1.5: expand raw VFS gaps using Pass-0 pre-split VfsSubChunk table!
+struct PpPresplitLookupArgs {
+    device const PpChunk*     d_raw_chunks;
+    device const uint32_t*    d_gap_sub_cnt;
+    device const uint32_t*    d_gap_sub_off;
+    device const VfsSubChunk* d_vfs_subchunks;
+    device uint32_t*          d_split_cnt;
+    device const uint32_t*    d_split_off;
+    device PpChunk*           d_out_chunks;
+    uint32_t                  num_raw;
+    uint32_t                  num_gaps;
+};
+
+kernel void k_pp_presplit_count(
+    constant PpPresplitLookupArgs& a [[buffer(0)]],
+    uint rid [[thread_position_in_grid]])
+{
+    if (rid >= a.num_raw) return;
+    PpChunk ch = a.d_raw_chunks[rid];
+    bool use_pre = (ch.dir_id < a.num_gaps) && (ch.flags & CHK_IN_VFS) && !(ch.flags & CHK_VERBATIM);
+    uint32_t sc = use_pre ? a.d_gap_sub_cnt[ch.dir_id] : 1u;
+    a.d_split_cnt[rid] = (sc > 0u) ? sc : 1u;
+}
+
+kernel void k_pp_presplit_emit(
+    constant PpPresplitLookupArgs& a [[buffer(0)]],
+    uint rid [[thread_position_in_grid]])
+{
+    if (rid >= a.num_raw) return;
+    PpChunk ch = a.d_raw_chunks[rid];
+    uint32_t ob = a.d_split_off[rid];
+    bool use_pre = (ch.dir_id < a.num_gaps) && (ch.flags & CHK_IN_VFS) && !(ch.flags & CHK_VERBATIM);
+    if (!use_pre) {
+        a.d_out_chunks[ob] = ch;
+        return;
+    }
+    uint32_t scnt = a.d_gap_sub_cnt[ch.dir_id];
+    if (scnt == 0u) {
+        a.d_out_chunks[ob] = ch;
+        return;
+    }
+    uint32_t soff = a.d_gap_sub_off[ch.dir_id];
+    for (uint32_t k = 0u; k < scnt; k++) {
+        VfsSubChunk sc = a.d_vfs_subchunks[soff + k];
+        PpChunk pc = ch;
+        pc.gap_off   = sc.src_off;
+        pc.gap_len   = sc.src_len;
+        pc.base_line = sc.line_start;
+        pc.flags     = sc.flags;
+        pc.dir_id    = UINT32_MAX;
+        a.d_out_chunks[ob + k] = pc;
+    }
+}
+
+// ============================================================
 // Header Cache Validation Helpers (Dependency-Tracked, 100% Sound)
 // ============================================================
 inline bool hc_bloom_test_dev(device const uint32_t* bloom, uint64_t h) {
@@ -4293,6 +5407,14 @@ kernel void k_pp_fast_resolve(
         bool is_vfs   = (ch.flags & CHK_IN_VFS) != 0u;
         bool is_clean = (ch.flags & CHK_CLEAN) != 0u;
         bool is_verb  = (ch.flags & CHK_VERBATIM) != 0u;
+
+        if (is_vfs && (ch.flags & CHK_RAW_SAFE)) {
+            a.d_flat_chunks[cid].out_off = ch.gap_off;
+            a.d_flat_chunks[cid].out_len = slen;
+            a.d_flat_chunks[cid].flags = ch.flags | CHK_PASSTHROUGH;
+            if (a.d_stats) atomicAdd(a.d_stats + 1, 1u);
+            continue;
+        }
 
         if (is_vfs && is_clean && is_verb) {
             a.d_flat_chunks[cid].out_off = ch.gap_off;
@@ -4519,6 +5641,8 @@ struct PpPass2Args {
     device const char*        d_vmd_text;
     device const uint32_t*    d_num_defs;
     device const uint32_t*    d_work_cids;     // TU-sorted miss cids
+    device PpCallCache*       d_ccache_all;    // per-worker macro call cache
+    device char*              d_cc_text_all;   // per-worker 32KB call cache text pool
     PpHdrCacheDev             hc;
     device uint32_t*          d_stats;
     uint32_t                  num_work;
@@ -4531,7 +5655,12 @@ kernel void k_pp_expand_chunks(
     constant PpPass2Args& a [[buffer(0)]],
     uint wid [[threadgroup_position_in_grid]])
 {
+    threadgroup PpExpFrame s_stk[PP_HOT_STK_CAP];   // 32 * 92B = 2,944B (<< 16 KB!)
+    threadgroup PpCcRec    s_cc_recs[PP_CC_REC_CAP]; // 8 * 80B = 640B
+
     device PpWorkerScratch& ws = a.d_ws[wid];
+    device PpCallCache* my_cc = a.d_ccache_all ? (a.d_ccache_all + wid) : nullptr;
+    device char* my_cc_text = a.d_cc_text_all ? (a.d_cc_text_all + (size_t)wid * PP_CCACHE_TEXT_CAP) : nullptr;
     uint32_t nd = *a.d_num_defs;
     if (nd > a.max_defs) nd = a.max_defs;
     PpSharedPool pool{a.d_defs, a.d_params, a.d_vmd_text, nd, 0u};
@@ -4668,10 +5797,20 @@ kernel void k_pp_expand_chunks(
                 elen = slen;
                 final_ptr = src;
             } else {
+                if (my_cc) {
+                    uint32_t ns = my_cc->seq + 1u;
+                    if (ns == 0u) {
+                        for (uint32_t q = 0u; q < PP_CCACHE_SIZE; q++) my_cc->entries[q].tag = 0u;
+                        ns = 1u;
+                    }
+                    my_cc->seq = ns;
+                    my_cc->text_pos = 0u;
+                }
                 GpuVfs local_vfs = a.vfs;
                 elen = pp_expand_iterative(
                     tm, pool, local_vfs, src, slen, ch.epoch, ch.base_line, ch.file_id,
-                    false, ws, ws.out_buf, ws.out_cap, dlog, a.hc.global_bloom);
+                    false, ws, ws.out_buf, ws.out_cap, dlog, a.hc.global_bloom,
+                    true, s_stk, my_cc, my_cc_text, s_cc_recs);
                 final_ptr = ws.out_buf;
             }
         }

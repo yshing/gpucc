@@ -26,6 +26,10 @@ static constexpr uint32_t PP_GIANT_MAX_SPLITS = 64u;
 static constexpr uint32_t PP_MAX_GIANT_CHUNKS = 512u;
 static constexpr uint32_t PP_MAX_LARGE_GAPS   = 1024u;
 static constexpr uint32_t PP_MAX_PREDEFS      = 2048u;
+static constexpr uint32_t PP_GIANT_TILE_BYTES = 32768u;
+static constexpr uint32_t PP_MAX_TILE_CUTS    = 128u;
+static constexpr uint32_t PP_CCACHE_SIZE      = 128u;
+static constexpr uint32_t PP_CCACHE_TEXT_CAP  = 32768u;
 static constexpr uint32_t LEX_CHUNK         = 32u;
 static constexpr uint32_t LEX_BLOCK         = 128u;
 static constexpr uint32_t IDX_THREADS       = 256u;
@@ -79,7 +83,63 @@ struct PpChunk {
     uint32_t out_off;
     uint32_t out_len;
     uint32_t flags;
+    uint32_t dir_id;
 };
+static_assert(sizeof(PpChunk) == 40, "PpChunk size mismatch");
+
+struct VfsSubChunk {
+    uint32_t src_off;
+    uint32_t src_len;
+    uint32_t line_start;
+    uint32_t flags;
+};
+static_assert(sizeof(VfsSubChunk) == 16, "VfsSubChunk size mismatch");
+
+struct GiantTileDesc {
+    uint32_t gi;
+    uint32_t gid;
+    uint32_t tidx;
+    uint32_t ts;
+    uint32_t te;
+};
+static_assert(sizeof(GiantTileDesc) == 20, "GiantTileDesc size mismatch");
+
+struct GiantTileScan {
+    int32_t  uc;
+    int32_t  uo;
+    uint32_t flags;
+};
+static_assert(sizeof(GiantTileScan) == 12, "GiantTileScan size mismatch");
+
+struct GiantGapMeta {
+    uint32_t gs;
+    uint32_t ge;
+    uint32_t line0;
+    uint32_t fbase;
+    uint32_t target;
+    uint32_t flags;
+};
+static_assert(sizeof(GiantGapMeta) == 24, "GiantGapMeta size mismatch");
+
+struct PpCallCacheEntry {
+    uint64_t h1;
+    uint64_t h2;
+    uint64_t exp_bloom[4];
+    uint32_t def_id;
+    uint32_t arg_len;
+    uint32_t out_off;
+    uint32_t out_len;
+    uint32_t tag;
+    uint32_t _pad;
+};
+static_assert(sizeof(PpCallCacheEntry) == 72, "PpCallCacheEntry size mismatch");
+
+struct PpCallCache {
+    PpCallCacheEntry entries[PP_CCACHE_SIZE];
+    uint32_t         seq;
+    uint32_t         text_pos;
+};
+static_assert(sizeof(PpCallCache) == 9224, "PpCallCache size mismatch");
 
 struct VfsDirEntry {
     uint64_t arg_hash;
@@ -379,6 +439,67 @@ struct PpSplitArgs {
     uint32_t        max_giants;
 };
 
+struct VfsPresplitArgs {
+    const char*         data;
+    const VfsDirEntry*  d_dirs;
+    const uint32_t*     d_dir_gap_start;
+    const int32_t*      d_dir_fid;
+    const VfsFileIndex* d_file_index;
+    const uint8_t*      d_chunk_st;
+    const uint32_t*     d_chunk_nl_pre;
+    const uint32_t*     d_gbloom;
+    const uint32_t*     d_num_defs;
+    uint32_t*           d_gap_sub_cnt;
+    const uint32_t*     d_gap_sub_off;
+    uint32_t*           d_giant_gids;
+    uint32_t*           d_num_giants;
+    VfsSubChunk*        d_subchunks;
+    uint32_t            num_gaps;
+    uint32_t            max_defs;
+};
+
+struct VfsGiantArgs {
+    const char*         data;
+    const VfsDirEntry*  d_dirs;
+    const uint32_t*     d_dir_gap_start;
+    const int32_t*      d_dir_fid;
+    const VfsFileIndex* d_file_index;
+    const uint8_t*      d_chunk_st;
+    const uint32_t*     d_chunk_nl_pre;
+    const uint32_t*     d_gbloom;
+    const uint32_t*     d_num_defs;
+    const uint32_t*     d_giant_gids;
+    uint32_t*           d_gtile_cnt;
+    const uint32_t*     d_gtile_off;
+    GiantGapMeta*       d_ggap_meta;
+    GiantTileDesc*      d_tiles;
+    GiantTileScan*      d_scans;
+    int32_t*            d_tile_pbal;
+    uint32_t*           d_tile_cut_cnt;
+    const uint32_t*     d_tile_cut_off;
+    uint32_t*           d_tile_cuts;
+    uint32_t*           d_flat_cuts;
+    uint32_t*           d_gap_sub_cnt;
+    const uint32_t*     d_gap_sub_off;
+    VfsSubChunk*        d_subchunks;
+    uint32_t            num_giants;
+    uint32_t            num_tiles;
+    uint32_t            max_defs;
+    uint32_t            _pad;
+};
+
+struct PpPresplitLookupArgs {
+    const PpChunk*     d_raw_chunks;
+    const uint32_t*    d_gap_sub_cnt;
+    const uint32_t*    d_gap_sub_off;
+    const VfsSubChunk* d_vfs_subchunks;
+    uint32_t*          d_split_cnt;
+    const uint32_t*    d_split_off;
+    PpChunk*           d_out_chunks;
+    uint32_t           num_raw;
+    uint32_t           num_gaps;
+};
+
 struct PpPass1Args {
     GpuVfs              vfs;
     TuDesc*             d_tus;
@@ -422,6 +543,11 @@ struct MetalPpCache {
     uint32_t*     d_pool_cnt     = nullptr;
     uint8_t*      d_v_st         = nullptr;
     uint32_t*     d_gbloom       = nullptr;
+
+    uint32_t      num_vfs_gaps    = 0u;
+    uint32_t*     d_gap_sub_cnt   = nullptr;
+    uint32_t*     d_gap_sub_off   = nullptr;
+    VfsSubChunk*  d_vfs_subchunks = nullptr;
 
     uint32_t*     d_hc_state     = nullptr;
     HdrCacheMeta* d_hc_meta      = nullptr;
@@ -471,6 +597,10 @@ struct MetalPpCache {
         if (d_pool_cnt)   { metal_free(d_pool_cnt);   d_pool_cnt   = nullptr; }
         if (d_v_st)       { metal_free(d_v_st);       d_v_st       = nullptr; }
         if (d_gbloom)     { metal_free(d_gbloom);     d_gbloom     = nullptr; }
+        if (d_gap_sub_cnt)   { metal_free(d_gap_sub_cnt);   d_gap_sub_cnt   = nullptr; }
+        if (d_gap_sub_off)   { metal_free(d_gap_sub_off);   d_gap_sub_off   = nullptr; }
+        if (d_vfs_subchunks) { metal_free(d_vfs_subchunks); d_vfs_subchunks = nullptr; }
+        num_vfs_gaps = 0u;
         if (d_hc_state)   { metal_free(d_hc_state);   d_hc_state   = nullptr; }
         if (d_hc_meta)    { metal_free(d_hc_meta);    d_hc_meta    = nullptr; }
         if (d_hc_deps)    { metal_free(d_hc_deps);    d_hc_deps    = nullptr; }
@@ -626,6 +756,132 @@ static void ensure_metal_pp_pass0(const GpuVfs& vfs, double& p0_ms) {
     } else {
         METAL_CHECK(metal_sync());
     }
+
+    // Pass-0 static VFS gap pre-splitting (cached once per VFS -> O(1) zero-scan Pass 1.5!)
+    uint32_t*    d_gap_sub_cnt   = nullptr;
+    uint32_t*    d_gap_sub_off   = nullptr;
+    VfsSubChunk* d_vfs_subchunks = nullptr;
+    if (total_dirs > 0u) {
+        METAL_CHECK(metal_malloc_typed(&d_gap_sub_cnt, (size_t)(total_dirs + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_malloc_typed(&d_gap_sub_off, (size_t)(total_dirs + 1u) * sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_gap_sub_cnt + total_dirs, 0, sizeof(uint32_t)));
+        METAL_CHECK(metal_memset(d_pool_cnt + 5, 0, sizeof(uint32_t)));
+
+        uint32_t* d_giant_gids = nullptr;
+        METAL_CHECK(metal_malloc_typed(&d_giant_gids, (size_t)(total_dirs + 1u) * sizeof(uint32_t)));
+
+        uint32_t pgrid = (total_dirs + 127u) / 128u;
+        VfsPresplitArgs psa{
+            vfs.d_data, d_dirs, d_dir_gap_start, d_dir_fid, d_file_index,
+            d_v_st, d_v_nlpre, d_gbloom, d_pool_cnt + 0,
+            d_gap_sub_cnt, d_gap_sub_off, d_giant_gids, d_pool_cnt + 5, nullptr,
+            total_dirs, MAX_DEFS
+        };
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_presplit_small_count", pgrid, 128u, psa));
+        METAL_CHECK(metal_sync());
+
+        uint32_t num_vfs_giants = 0u;
+        METAL_CHECK(metal_memcpy(&num_vfs_giants, d_pool_cnt + 5, sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+        uint32_t total_gtiles = 0u;
+        uint32_t*      d_gt_cnt  = nullptr;
+        uint32_t*      d_gt_off  = nullptr;
+        GiantGapMeta*  d_gg_meta = nullptr;
+        GiantTileDesc* d_gt_desc = nullptr;
+        GiantTileScan* d_gt_scan = nullptr;
+        int32_t*       d_gt_pbal = nullptr;
+        uint32_t*      d_gt_ccnt = nullptr;
+        uint32_t*      d_gt_coff = nullptr;
+        uint32_t*      d_gt_cuts = nullptr;
+        uint32_t*      d_gflat   = nullptr;
+
+        if (num_vfs_giants > 0u) {
+            METAL_CHECK(metal_malloc_typed(&d_gt_cnt,  (size_t)(num_vfs_giants + 1u) * sizeof(uint32_t)));
+            METAL_CHECK(metal_malloc_typed(&d_gt_off,  (size_t)(num_vfs_giants + 1u) * sizeof(uint32_t)));
+            METAL_CHECK(metal_malloc_typed(&d_gg_meta, (size_t)num_vfs_giants * sizeof(GiantGapMeta)));
+            METAL_CHECK(metal_memset(d_gt_cnt + num_vfs_giants, 0, sizeof(uint32_t)));
+
+            uint32_t gng = (num_vfs_giants + 63u) / 64u;
+            VfsGiantArgs ga{};
+            ga.data = vfs.d_data; ga.d_dirs = d_dirs; ga.d_dir_gap_start = d_dir_gap_start;
+            ga.d_dir_fid = d_dir_fid; ga.d_file_index = d_file_index;
+            ga.d_chunk_st = d_v_st; ga.d_chunk_nl_pre = d_v_nlpre;
+            ga.d_gbloom = d_gbloom; ga.d_num_defs = d_pool_cnt + 0;
+            ga.d_giant_gids = d_giant_gids; ga.d_gtile_cnt = d_gt_cnt;
+            ga.d_gtile_off = d_gt_off; ga.d_ggap_meta = d_gg_meta;
+            ga.num_giants = num_vfs_giants; ga.max_defs = MAX_DEFS;
+
+            METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_count_tiles", gng, 64u, ga));
+            metal_exclusive_sum_u32(d_gt_cnt, d_gt_off, num_vfs_giants + 1u);
+            METAL_CHECK(metal_memcpy(&total_gtiles, d_gt_off + num_vfs_giants, sizeof(uint32_t), metalMemcpyDeviceToHost));
+
+            if (total_gtiles > 0u) {
+                METAL_CHECK(metal_malloc_typed(&d_gt_desc, (size_t)total_gtiles * sizeof(GiantTileDesc)));
+                METAL_CHECK(metal_malloc_typed(&d_gt_scan, (size_t)total_gtiles * sizeof(GiantTileScan)));
+                METAL_CHECK(metal_malloc_typed(&d_gt_pbal, (size_t)total_gtiles * sizeof(int32_t)));
+                METAL_CHECK(metal_malloc_typed(&d_gt_ccnt, (size_t)(total_gtiles + 1u) * sizeof(uint32_t)));
+                METAL_CHECK(metal_malloc_typed(&d_gt_coff, (size_t)(total_gtiles + 1u) * sizeof(uint32_t)));
+                METAL_CHECK(metal_malloc_typed(&d_gt_cuts, (size_t)total_gtiles * PP_MAX_TILE_CUTS * sizeof(uint32_t)));
+                METAL_CHECK(metal_memset(d_gt_ccnt + total_gtiles, 0, sizeof(uint32_t)));
+
+                ga.d_tiles = d_gt_desc; ga.d_scans = d_gt_scan; ga.d_tile_pbal = d_gt_pbal;
+                ga.d_tile_cut_cnt = d_gt_ccnt; ga.d_tile_cut_off = d_gt_coff; ga.d_tile_cuts = d_gt_cuts;
+                ga.num_tiles = total_gtiles;
+
+                METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_build_tiles", gng, 64u, ga));
+                METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_tile_scan", total_gtiles, 128u, ga));
+                METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_reduce", gng, 64u, ga));
+                METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_tile_split", total_gtiles, 64u, ga));
+
+                metal_exclusive_sum_u32(d_gt_ccnt, d_gt_coff, total_gtiles + 1u);
+                uint32_t total_gcuts = 0u;
+                METAL_CHECK(metal_memcpy(&total_gcuts, d_gt_coff + total_gtiles, sizeof(uint32_t), metalMemcpyDeviceToHost));
+                METAL_CHECK(metal_malloc_typed(&d_gflat, (size_t)std::max(1u, total_gcuts) * sizeof(uint32_t)));
+                ga.d_flat_cuts = d_gflat;
+                ga.d_gap_sub_cnt = d_gap_sub_cnt;
+                if (total_gcuts > 0u) {
+                    METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_compact_cuts", total_gtiles, 64u, ga));
+                }
+                METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_fill_gap_cnt", gng, 64u, ga));
+            }
+        }
+
+        metal_exclusive_sum_u32(d_gap_sub_cnt, d_gap_sub_off, total_dirs + 1u);
+        uint32_t total_vfs_sub = 0u;
+        METAL_CHECK(metal_memcpy(&total_vfs_sub, d_gap_sub_off + total_dirs, sizeof(uint32_t), metalMemcpyDeviceToHost));
+        METAL_CHECK(metal_malloc_typed(&d_vfs_subchunks, (size_t)std::max(1u, total_vfs_sub) * sizeof(VfsSubChunk)));
+
+        psa.d_subchunks = d_vfs_subchunks;
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_presplit_small_emit", pgrid, 128u, psa));
+
+        if (total_gtiles > 0u) {
+            VfsGiantArgs ga{};
+            ga.data = vfs.d_data; ga.d_dirs = d_dirs; ga.d_dir_gap_start = d_dir_gap_start;
+            ga.d_dir_fid = d_dir_fid; ga.d_file_index = d_file_index;
+            ga.d_chunk_st = d_v_st; ga.d_chunk_nl_pre = d_v_nlpre;
+            ga.d_gbloom = d_gbloom; ga.d_num_defs = d_pool_cnt + 0;
+            ga.d_giant_gids = d_giant_gids; ga.d_gtile_cnt = d_gt_cnt;
+            ga.d_gtile_off = d_gt_off; ga.d_ggap_meta = d_gg_meta;
+            ga.d_tiles = d_gt_desc; ga.d_tile_cut_cnt = d_gt_ccnt;
+            ga.d_tile_cut_off = d_gt_coff; ga.d_flat_cuts = d_gflat;
+            ga.d_gap_sub_off = d_gap_sub_off; ga.d_subchunks = d_vfs_subchunks;
+            ga.num_giants = num_vfs_giants; ga.num_tiles = total_gtiles; ga.max_defs = MAX_DEFS;
+            METAL_CHECK(metal_launch("gpu_preprocess", "k_vfs_giant_tile_emit", total_gtiles, 64u, ga));
+        }
+        METAL_CHECK(metal_sync());
+
+        if (d_gflat)   METAL_CHECK(metal_free(d_gflat));
+        if (d_gt_cuts) METAL_CHECK(metal_free(d_gt_cuts));
+        if (d_gt_coff) METAL_CHECK(metal_free(d_gt_coff));
+        if (d_gt_ccnt) METAL_CHECK(metal_free(d_gt_ccnt));
+        if (d_gt_pbal) METAL_CHECK(metal_free(d_gt_pbal));
+        if (d_gt_scan) METAL_CHECK(metal_free(d_gt_scan));
+        if (d_gt_desc) METAL_CHECK(metal_free(d_gt_desc));
+        if (d_gg_meta) METAL_CHECK(metal_free(d_gg_meta));
+        if (d_gt_off)  METAL_CHECK(metal_free(d_gt_off));
+        if (d_gt_cnt)  METAL_CHECK(metal_free(d_gt_cnt));
+        METAL_CHECK(metal_free(d_giant_gids));
+    }
     p0_ms = now_ms() - tp0;
 
     METAL_CHECK(metal_free(d_v_trans));
@@ -673,6 +929,10 @@ static void ensure_metal_pp_pass0(const GpuVfs& vfs, double& p0_ms) {
     g_pp_cache.d_pool_cnt     = d_pool_cnt;
     g_pp_cache.d_v_st         = d_v_st;
     g_pp_cache.d_gbloom       = d_gbloom;
+    g_pp_cache.num_vfs_gaps    = total_dirs;
+    g_pp_cache.d_gap_sub_cnt   = d_gap_sub_cnt;
+    g_pp_cache.d_gap_sub_off   = d_gap_sub_off;
+    g_pp_cache.d_vfs_subchunks = d_vfs_subchunks;
     g_pp_cache.d_hc_state     = d_hc_state;
     g_pp_cache.d_hc_meta      = d_hc_meta;
     g_pp_cache.d_hc_deps      = d_hc_deps;
@@ -780,6 +1040,8 @@ struct PpPass2Args {
     const char*        d_vmd_text;
     const uint32_t*    d_num_defs;
     const uint32_t*    d_work_cids;
+    PpCallCache*       d_ccache_all;
+    char*              d_cc_text_all;
     PpHdrCacheDev      hc;
     uint32_t*          d_stats;
     uint32_t           num_work;
@@ -831,7 +1093,7 @@ struct PpPoolBuf {
 
 struct MetalPpPool {
     PpPoolBuf vers, hash, bloom, once, gap, chunks, inc, ifs, line, tmp, tumems;
-    PpPoolBuf w_work, w_out, w_clean, w_fr, w_calls, w_dlog, ws;
+    PpPoolBuf w_work, w_out, w_clean, w_fr, w_calls, w_dlog, w_cc, w_cc_text, ws;
     PpPoolBuf raw_tu_coff, raw_chunks, split_cnt, split_off, giant_rids, raw_giant_ix, giant_splits;
     PpPoolBuf tu_coff, flat_chunks, stage, bumps, dst_off;
     PpPoolBuf miss_cids, dedup_ht, uniq_cids, dup_cids, rem_cids, sorted_cids, tu_mcnt, tu_moff, tu_mpos, hc_stats;
@@ -841,7 +1103,7 @@ struct MetalPpPool {
         gap.release(); chunks.release(); inc.release(); ifs.release();
         line.release(); tmp.release(); tumems.release();
         w_work.release(); w_out.release(); w_clean.release();
-        w_fr.release(); w_calls.release(); w_dlog.release(); ws.release();
+        w_fr.release(); w_calls.release(); w_dlog.release(); w_cc.release(); w_cc_text.release(); ws.release();
         raw_tu_coff.release(); raw_chunks.release(); split_cnt.release();
         split_off.release(); giant_rids.release(); raw_giant_ix.release();
         giant_splits.release(); tu_coff.release(); flat_chunks.release();
@@ -1033,6 +1295,12 @@ static void run_metal_preprocessor(
     PpExpFrame*      d_w_fr    = g_pp_pool.w_fr.ensure<PpExpFrame>((size_t)num_workers * PP_MAX_EXP_FRAMES);
     PpPendingCall*   d_w_calls = g_pp_pool.w_calls.ensure<PpPendingCall>((size_t)num_workers * 16u);
     PpDepLog*        d_w_dlog  = g_pp_pool.w_dlog.ensure<PpDepLog>((size_t)num_workers);
+    size_t prev_cc_cap = g_pp_pool.w_cc.cap;
+    PpCallCache*     d_w_cc    = g_pp_pool.w_cc.ensure<PpCallCache>((size_t)num_workers);
+    if (g_pp_pool.w_cc.cap > prev_cc_cap) {
+        METAL_CHECK(metal_memset(d_w_cc, 0, g_pp_pool.w_cc.cap));
+    }
+    char*            d_w_cct   = g_pp_pool.w_cc_text.ensure<char>((size_t)num_workers * PP_CCACHE_TEXT_CAP);
     PpWorkerScratch* d_ws      = g_pp_pool.ws.ensure<PpWorkerScratch>((size_t)num_workers);
 
     std::vector<PpWorkerScratch> h_ws(num_workers);
@@ -1098,35 +1366,25 @@ static void run_metal_preprocessor(
         PpCompactChunksArgs ca{d_tumems, d_raw_tu_coff, d_raw_chunks, num_tus, 0u};
         METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_compact_chunks", num_tus, 128u, ca));
 
-        // Pass 1.5: Parallel large-gap splitter (64-thread giant tile plan + inline small!)
-        uint32_t*      d_split_cnt    = g_pp_pool.split_cnt.ensure<uint32_t>((size_t)(num_raw_chunks + 1u));
-        uint32_t*      d_split_off    = g_pp_pool.split_off.ensure<uint32_t>((size_t)(num_raw_chunks + 1u));
-        uint32_t*      d_giant_rids   = g_pp_pool.giant_rids.ensure<uint32_t>((size_t)PP_MAX_GIANT_CHUNKS);
-        uint32_t*      d_raw_giant_ix = g_pp_pool.raw_giant_ix.ensure<uint32_t>((size_t)num_raw_chunks);
-        GiantSplitRec* d_giant_splits = g_pp_pool.giant_splits.ensure<GiantSplitRec>((size_t)PP_MAX_GIANT_CHUNKS * PP_GIANT_MAX_SPLITS);
+        // O(1) Zero-scan Pass 1.5: look up Pass-0 pre-split VfsSubChunk table!
+        uint32_t* d_split_cnt = g_pp_pool.split_cnt.ensure<uint32_t>((size_t)(num_raw_chunks + 1u));
+        uint32_t* d_split_off = g_pp_pool.split_off.ensure<uint32_t>((size_t)(num_raw_chunks + 1u));
         METAL_CHECK(metal_memset(d_split_cnt + num_raw_chunks, 0, sizeof(uint32_t)));
 
-        uint32_t sgrid = (num_raw_chunks + 63u) / 64u;
-        METAL_CHECK(metal_memset(d_pool_cnt + 5, 0, sizeof(uint32_t)));
-        PpSplitArgs sa{vfs.d_data, d_v_st, d_raw_chunks, d_split_cnt, d_split_off, nullptr,
-                       d_giant_rids, d_raw_giant_ix, d_pool_cnt + 5, d_giant_splits, num_raw_chunks, PP_MAX_GIANT_CHUNKS};
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_split_count", sgrid, 64u, sa));
-        METAL_CHECK(metal_sync());
-
-        uint32_t num_giants = 0u;
-        METAL_CHECK(metal_memcpy(&num_giants, d_pool_cnt + 5, sizeof(uint32_t), metalMemcpyDeviceToHost));
-        if (num_giants > PP_MAX_GIANT_CHUNKS) num_giants = PP_MAX_GIANT_CHUNKS;
-        if (num_giants > 0u) {
-            METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_split_giant_plan", num_giants, 64u, sa));
-        }
-
+        uint32_t sgrid = (num_raw_chunks + 127u) / 128u;
+        PpPresplitLookupArgs pla{
+            d_raw_chunks, g_pp_cache.d_gap_sub_cnt, g_pp_cache.d_gap_sub_off,
+            g_pp_cache.d_vfs_subchunks, d_split_cnt, d_split_off, nullptr,
+            num_raw_chunks, g_pp_cache.num_vfs_gaps
+        };
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_presplit_count", sgrid, 128u, pla));
         metal_exclusive_sum_u32(d_split_cnt, d_split_off, num_raw_chunks + 1u);
 
         METAL_CHECK(metal_memcpy(&total_chunks, d_split_off + num_raw_chunks, sizeof(uint32_t), metalMemcpyDeviceToHost));
         d_flat_chunks = g_pp_pool.flat_chunks.ensure<PpChunk>((size_t)std::max(1u, total_chunks));
 
-        sa.out_chunks = d_flat_chunks;
-        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_split_emit", sgrid, 64u, sa));
+        pla.d_out_chunks = d_flat_chunks;
+        METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_presplit_emit", sgrid, 128u, pla));
 
         // Remap per-TU chunk offsets through split_off
         std::vector<uint32_t> h_split_off(num_raw_chunks + 1u);
@@ -1194,7 +1452,7 @@ static void run_metal_preprocessor(
                 PpPass2Args p2a{
                     vfs, d_tumems, d_flat_chunks, d_ws, d_stage, d_bumps, d_next_ctr,
                     d_defs, d_vparams, d_vmd_text, d_pool_cnt + 0,
-                    d_feed, hc, tr ? d_hc_stats : nullptr,
+                    d_feed, d_w_cc, d_w_cct, hc, tr ? d_hc_stats : nullptr,
                     n_cids, stage_cap_16, MAX_DEFS, 0u
                 };
                 METAL_CHECK(metal_launch("gpu_preprocess", "k_pp_expand_chunks", p2_w, 1u, p2a));
